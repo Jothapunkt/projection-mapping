@@ -1,0 +1,476 @@
+'use strict';
+// Calibration pipeline: webcam frames of the coded dot grid + webcam landmarks -> projector pose and lens.
+//
+// 1. Find the dots in the webcam frames and decode which projector dot each one is.
+// 2. Solve the webcam's pose and field of view from the landmarks (model corners clicked in the
+//    webcam image).
+// 3. Cast a ray from the webcam through every decoded dot onto the modeled shapes (and the floor).
+//    That gives a 3D point on the model for each projector dot.
+// 4. Solve the projector pose and lens from those 3D <-> projector pixel pairs (RANSAC + least squares).
+
+const M = require('./math');
+const { landmarkPoints, raycast } = require('./model');
+const { signal, ratio, detectBlobs, decodeBlobs } = require('./dots');
+
+const CAMERA_POSE = ['position.x', 'position.y', 'position.z', 'rotation.x', 'rotation.y', 'rotation.z'];
+
+const r4 = (x) => Math.round(x * 1e4) / 1e4;
+const r3 = (x) => Math.round(x * 1e3) / 1e3;
+const roundView = (v) => ({
+  position: { x: r4(v.position.x), y: r4(v.position.y), z: r4(v.position.z) },
+  rotation: { x: r3(v.rotation.x), y: r3(v.rotation.y), z: r3(v.rotation.z) },
+  fov: r3(v.fov),
+  lensShift: { x: r4(v.lensShift?.x || 0), y: r4(v.lensShift?.y || 0) },
+});
+
+/** Detect and decode the dots. frames = { black, white, all, bits: [{ on, off }] } (RGBA images). */
+function findDots(frames, layout, opts = {}) {
+  const { width, height } = frames.all;
+  const whiteSig = signal(frames.white, frames.black, layout.color);
+  const allSig = signal(frames.all, frames.black, layout.color);
+  const { blobs, threshold } = detectBlobs(ratio(allSig, whiteSig), width, height, { threshold: opts.threshold, maxArea: (width * height) / Math.max(8, layout.dots.length / 2) });
+  const pairs = frames.bits.map((p) => ({ on: signal(p.on, frames.black, layout.color), off: signal(p.off, frames.black, layout.color) }));
+  const decoded = decodeBlobs(blobs, allSig, pairs, layout.dots.length, { minConfidence: opts.minConfidence ?? 0.2 });
+  return { blobs: decoded, threshold };
+}
+
+/** Solve the webcam view from landmarks [{ point, x, y }] (pixels in a width x height frame). */
+function solveCamera(state, landmarks, width, height, { previous } = {}) {
+  const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
+  const used = landmarks.filter((l) => named.has(l.point));
+  const unknown = landmarks.filter((l) => !named.has(l.point)).map((l) => l.point);
+  const P3 = used.map((l) => named.get(l.point));
+  const P2 = used.map((l) => ({ x: l.x, y: l.y }));
+  const n = used.length;
+  const candidates = [];
+  const prev = previous && previous.position ? { ...previous, width, height } : null;
+  const flat = M.planarity(P3) < 0.02;
+  if (n >= 6 && !flat) {
+    const d = M.dlt(P3, P2, width, height);
+    if (d) candidates.push({ ...d, lensShift: { x: 0, y: 0 } });
+  }
+  if (prev) candidates.push(prev);
+  if (!candidates.length) {
+    throw Object.assign(
+      new Error(
+        n < 6
+          ? `Need at least 6 webcam landmarks (have ${n}${unknown.length ? `; unknown names: ${unknown.join(', ')}` : ''}). Set them with "pm landmarks set".`
+          : 'The landmarks all lie on one plane. Add corners from another face (e.g. the top and the front of a box).'
+      ),
+      { status: 400 }
+    );
+  }
+  const free = n >= 5 ? [...CAMERA_POSE, 'fov'] : CAMERA_POSE;
+  let best = null;
+  for (const c of candidates) {
+    let v = M.refineView(c, P3, P2, { free: CAMERA_POSE }).view;
+    const res = M.refineView(v, P3, P2, { free });
+    if (!best || res.rms < best.rms) best = res;
+  }
+  const errors = M.reprojectionErrors(best.view, P3, P2);
+  return {
+    view: best.view,
+    rms: best.rms,
+    landmarks: used.map((l, i) => ({ point: l.point, x: r3(l.x), y: r3(l.y), ...(l.snappedPx !== undefined ? { snappedPx: l.snappedPx } : {}), errorPx: r3(errors[i]) })),
+    unknown,
+    stats: M.stats(errors),
+  };
+}
+
+/**
+ * Full solve.
+ * input: { state, frames, layout, landmarks: [{ point, u, v }] (0..1), options }
+ * options: { floor: true, floorExtent: 1, edgeMargin: 0.008, fix: [], threshold }
+ */
+function calibrate({ state, frames, layout, landmarks, options = {} }) {
+  const warnings = [];
+  const { width: cw, height: ch } = frames.all;
+  const dots = findDots(frames, layout, options);
+  const decoded = dots.blobs.filter((b) => b.id >= 0);
+  if (decoded.length < 6) {
+    throw Object.assign(
+      new Error(
+        `Only ${decoded.length} of ${layout.dots.length} dots were found and decoded in the webcam image (${dots.blobs.length} bright spots). ` +
+          'Check that the webcam sees the projection, lock its exposure if you can, try a longer --settle, bigger dots (--size) or fewer dots.'
+      ),
+      { status: 422, details: { dots: summarizeDots(dots, layout) } }
+    );
+  }
+
+  // Webcam pose from the landmarks.
+  let lms = (landmarks || []).map((l) => ({ point: l.point, x: l.u * cw, y: l.v * ch }));
+  // Snap clicked landmarks to the nearest image corner (default radius: 1.2% of the image width).
+  const snap = options.snap === false ? 0 : options.snap === true || options.snap === undefined ? 0.012 * cw : Number(options.snap);
+  if (snap > 0) lms = snapLandmarks(frames.white, lms, snap);
+  let camera = solveCamera(state, lms, cw, ch, { previous: state.calibration?.camera });
+  if (camera.unknown.length) warnings.push(`Unknown landmark names ignored: ${camera.unknown.join(', ')}`);
+  const camDiag = Math.hypot(cw, ch);
+  if (camera.stats.rms > 0.01 * camDiag) {
+    warnings.push(`Webcam landmarks fit poorly (rms ${camera.stats.rms} px). Check the landmark with the largest errorPx, or the shape sizes.`);
+  }
+
+  // Dots -> 3D points on the model.
+  const cam = M.prepared(camera.view);
+  // A dot cut by a face border has a shifted center, so skip dots closer to a border than their size.
+  // Dot radius on a surface ~ radius in px * distance * (2 tan(fov/2) / height), from the current projector estimate.
+  const pixelAngle = (2 * Math.tan((state.projector.fov * M.DEG) / 2)) / layout.height;
+  const pairs = [];
+  for (const b of decoded) {
+    const ray = M.pixelRay(cam, b.x, b.y);
+    const hit = raycast(state, ray.origin, ray.dir, { floor: options.floor !== false, floorExtent: options.floorExtent ?? 1 });
+    if (!hit) continue;
+    const dotRadius = layout.radius * pixelAngle * M.len(M.sub(hit.point, state.projector.position));
+    if (hit.edgeDistance < (options.edgeMargin ?? 0.003) + 1.5 * dotRadius) continue;
+    if (Math.abs(M.dot(hit.normal, ray.dir)) < 0.2) continue; // grazing
+    const d = layout.dots[b.id];
+    pairs.push({ id: b.id, cam: { x: b.x, y: b.y }, world: hit.point, proj: { x: d.x, y: d.y }, surface: hit.surface });
+  }
+  if (pairs.length < 6) {
+    throw Object.assign(
+      new Error(`Only ${pairs.length} decoded dots land on the modeled shapes or floor as seen from the solved webcam pose. Check the landmarks and the shape positions.`),
+      { status: 422, details: { dots: summarizeDots(dots, layout), camera: cameraSummary(camera) } }
+    );
+  }
+
+  // Projector from the 3D <-> projector pixel pairs.
+  const P3 = pairs.map((p) => p.world);
+  const P2 = pairs.map((p) => p.proj);
+  const fix = new Set([].concat(options.fix || []).flatMap((f) => (f === 'lensShift' ? ['lensShift.x', 'lensShift.y'] : f === 'position' ? ['position.x', 'position.y', 'position.z'] : f === 'rotation' ? ['rotation.x', 'rotation.y', 'rotation.z'] : [f])));
+  const flatness = M.planarity(P3);
+  if (flatness < 0.02 && !fix.has('fov')) {
+    fix.add('fov').add('lensShift.x').add('lensShift.y');
+    warnings.push('All matched dots lie on one plane, so the lens (fov, lensShift) was kept and only the pose was solved. Project onto shapes with several faces in view for a full solve.');
+  }
+  const surfaces = new Set(pairs.map((p) => p.surface));
+  if (surfaces.size < 2) warnings.push(`All matched dots are on one surface (${[...surfaces][0]}).`);
+  const free = M.PARAMS.filter((p) => !fix.has(p));
+  const current = { ...state.projector, width: layout.width, height: layout.height };
+  const fovRange = options.fovRange || fovRangeFromThrowRatio(state.projector.throwRatio, layout.width / layout.height);
+  if (fovRange && (current.fov < fovRange[0] - 0.01 || current.fov > fovRange[1] + 0.01)) {
+    warnings.push(`The current fov ${current.fov} is outside the range the throw ratio allows (${fovRange.map((x) => x.toFixed(2)).join('-')}°).`);
+  }
+  // Dots on the modeled shapes are trusted more than floor dots (the floor model does not know where
+  // a wall starts), so a shapes-only solution is one of the starting points for the full robust fit.
+  const onShape = pairs.map((p) => p.surface !== 'floor');
+  const shapeCount = onShape.filter(Boolean).length;
+  const pick = (arr, mask) => arr.filter((_, i) => mask[i]);
+  const opts = { width: layout.width, height: layout.height, guesses: [current], free, fovRange };
+  if (shapeCount >= 12 && shapeCount < pairs.length && M.planarity(pick(P3, onShape)) >= 0.02) {
+    const first = M.solveViewRobust(pick(P3, onShape), pick(P2, onShape), opts);
+    if (first) opts.guesses.push(first.view);
+  }
+  const solved = M.solveViewRobust(P3, P2, opts);
+  if (!solved) throw Object.assign(new Error('Could not solve the projector pose from the matched dots.'), { status: 422 });
+  // Fixed parameters keep their current values.
+  let view = solved.view;
+  for (const p of M.PARAMS) {
+    if (!fix.has(p)) continue;
+    const [a, b] = p.split('.');
+    if (b) view[a][b] = current[a][b];
+    else view[a] = current[a];
+  }
+  let inliers = solved.inliers;
+  // Joint refinement: adjust webcam and projector together, so the many dots also correct small
+  // errors in the clicked landmarks.
+  if (options.joint !== false) {
+    const all = decoded.map((b) => ({ cam: { x: b.x, y: b.y }, proj: layout.dots[b.id] }));
+    const joint = jointRefine({ state, camera, lms, pairs, inliers, view, free, all, fovRange });
+    if (joint) {
+      view = joint.projector;
+      camera = joint.camera;
+      pairs.forEach((p, i) => (p.world = joint.worlds[i] || p.world));
+      P3.splice(0, P3.length, ...pairs.map((p) => p.world));
+    }
+  }
+  const errors = M.reprojectionErrors(view, P3, P2);
+  {
+    const t = Math.max(1, 3 * 1.4826 * M.median(errors.filter((_, i) => inliers[i])));
+    inliers = errors.map((e) => e < t);
+  }
+  const perSurface = {};
+  const beforeErr = M.reprojectionErrors(current, P3, P2);
+  pairs.forEach((p, i) => {
+    const s = (perSurface[p.surface] ||= { dots: 0, inliers: 0, errs: [], before: [] });
+    s.dots++;
+    if (Number.isFinite(beforeErr[i])) s.before.push(beforeErr[i]);
+    if (inliers[i]) {
+      s.inliers++;
+      s.errs.push(errors[i]);
+    }
+  });
+  const rmsOf = (e) => (e.length ? r3(Math.sqrt(e.reduce((a, x) => a + x * x, 0) / e.length)) : null);
+  for (const [name, s] of Object.entries(perSurface)) {
+    s.rmsPx = rmsOf(s.errs);
+    s.beforeRmsPx = rmsOf(s.before); // with the projector as it was: shows which shape is off
+    delete s.errs;
+    delete s.before;
+    if (s.dots >= 5 && s.inliers < 0.7 * s.dots) {
+      warnings.push(`${name}: only ${s.inliers} of ${s.dots} dots agree with the solution. That shape is probably modeled in the wrong place, rotation or size.`);
+    }
+  }
+  const projStats = M.stats(errors, inliers);
+  const beforeStats = M.stats(M.reprojectionErrors(current, P3, P2), inliers);
+  const inlierCount = inliers.filter(Boolean).length;
+  if (inlierCount < 0.6 * pairs.length) {
+    warnings.push(`Only ${inlierCount} of ${pairs.length} matched dots agree with the solution. A shape is probably modeled in the wrong place or size, or the floor option does not match your setup (try --no-floor).`);
+  }
+  if (inlierCount < 40) {
+    warnings.push(`Only ${inlierCount} dots support the solution, so it may be imprecise even with a small error. Use more dots (--cols/--rows) or get more of the shapes and floor into the projection.`);
+  }
+  const projector = roundView(view);
+  const prev = roundView(state.projector);
+  return {
+    projector,
+    previous: prev,
+    change: {
+      position: { x: r4(projector.position.x - prev.position.x), y: r4(projector.position.y - prev.position.y), z: r4(projector.position.z - prev.position.z) },
+      rotation: { x: r3(projector.rotation.x - prev.rotation.x), y: r3(projector.rotation.y - prev.rotation.y), z: r3(projector.rotation.z - prev.rotation.z) },
+      fov: r3(projector.fov - prev.fov),
+      lensShift: { x: r4(projector.lensShift.x - prev.lensShift.x), y: r4(projector.lensShift.y - prev.lensShift.y) },
+    },
+    error: { ...projStats, unit: 'projector px', inliers: inlierCount, matched: pairs.length },
+    // How far off the projector was before this calibration, on the same dots.
+    before: { rms: beforeStats.rms, median: beforeStats.median, max: beforeStats.max },
+    solved: free,
+    ...(fovRange ? { fovRange: fovRange.map(r3) } : {}),
+    perSurface,
+    dots: summarizeDots(dots, layout, pairs.length),
+    camera: cameraSummary(camera),
+    warnings,
+    // For the debug image (not returned over the API).
+    _debug: { blobs: dots.blobs, pairs, inliers, errors, cameraView: camera.view, landmarks: camera.landmarks, projectorView: view },
+  };
+}
+
+/**
+ * Move each landmark to the strongest corner within `radius` px in the image (a frame with the
+ * projector showing white, so the objects' corners stand out), with sub-pixel precision.
+ * Returns landmarks with { x, y, snappedPx } (snappedPx = how far it moved, null if no corner found).
+ */
+function snapLandmarks(img, lms, radius) {
+  const { width: W, height: H, data } = img;
+  const luma = (x, y) => {
+    const p = (y * W + x) * 4;
+    return 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+  };
+  return lms.map((l) => {
+    const r = Math.max(2, Math.round(radius));
+    const pad = r + 4;
+    const x0 = Math.max(1, Math.floor(l.x) - pad);
+    const y0 = Math.max(1, Math.floor(l.y) - pad);
+    const x1 = Math.min(W - 2, Math.floor(l.x) + pad);
+    const y1 = Math.min(H - 2, Math.floor(l.y) + pad);
+    const w = x1 - x0 + 1;
+    const h = y1 - y0 + 1;
+    if (w < 7 || h < 7) return { ...l, snappedPx: null };
+    const ixx = new Float64Array(w * h);
+    const iyy = new Float64Array(w * h);
+    const ixy = new Float64Array(w * h);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const gx = luma(x + 1, y - 1) + 2 * luma(x + 1, y) + luma(x + 1, y + 1) - luma(x - 1, y - 1) - 2 * luma(x - 1, y) - luma(x - 1, y + 1);
+        const gy = luma(x - 1, y + 1) + 2 * luma(x, y + 1) + luma(x + 1, y + 1) - luma(x - 1, y - 1) - 2 * luma(x, y - 1) - luma(x + 1, y - 1);
+        const i = (y - y0) * w + (x - x0);
+        ixx[i] = gx * gx;
+        iyy[i] = gy * gy;
+        ixy[i] = gx * gy;
+      }
+    }
+    const R = new Float64Array(w * h);
+    let best = -Infinity;
+    let bi = -1;
+    let maxR = 0;
+    for (let y = 2; y < h - 2; y++) {
+      for (let x = 2; x < w - 2; x++) {
+        let a = 0;
+        let b = 0;
+        let c = 0;
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+          const j = (y + dy) * w + x + dx;
+          a += ixx[j];
+          b += iyy[j];
+          c += ixy[j];
+        }
+        const v = a * b - c * c - 0.05 * (a + b) ** 2;
+        R[y * w + x] = v;
+        maxR = Math.max(maxR, v);
+        const px = x + x0 + 0.5;
+        const py = y + y0 + 0.5;
+        if (Math.hypot(px - l.x, py - l.y) <= r && v > best) {
+          best = v;
+          bi = y * w + x;
+        }
+      }
+    }
+    if (bi < 0 || best <= 1e6) return { ...l, snappedPx: null };
+    const bx = bi % w;
+    const by = (bi - bx) / w;
+    // Sub-pixel: fit a parabola through the response in x and y.
+    const sub1 = (m, c0, p) => {
+      const d = m - 2 * c0 + p;
+      return Math.abs(d) > 1e-12 ? Math.max(-0.5, Math.min(0.5, (0.5 * (m - p)) / d)) : 0;
+    };
+    const ox = bx > 2 && bx < w - 3 ? sub1(R[bi - 1], R[bi], R[bi + 1]) : 0;
+    const oy = by > 2 && by < h - 3 ? sub1(R[bi - w], R[bi], R[bi + w]) : 0;
+    let nx = bx + x0 + 0.5 + ox;
+    let ny = by + y0 + 0.5 + oy;
+    // Refine like OpenCV's cornerSubPix: at the true corner q, every image gradient g at p is
+    // perpendicular to (p - q), so solve sum(g g^T) q = sum(g g^T p) a few times.
+    const win = 5;
+    for (let iter = 0; iter < 8; iter++) {
+      let a = 0;
+      let b = 0;
+      let c = 0;
+      let bx2 = 0;
+      let by2 = 0;
+      const cx = Math.round(nx - 0.5);
+      const cy = Math.round(ny - 0.5);
+      for (let y = cy - win; y <= cy + win; y++) {
+        for (let x = cx - win; x <= cx + win; x++) {
+          if (x < x0 || y < y0 || x > x1 || y > y1) continue;
+          const i = (y - y0) * w + (x - x0);
+          const wt = Math.exp(-((x + 0.5 - nx) ** 2 + (y + 0.5 - ny) ** 2) / (2 * (win / 2) ** 2));
+          const gxx = ixx[i] * wt;
+          const gyy = iyy[i] * wt;
+          const gxy = ixy[i] * wt;
+          a += gxx;
+          b += gxy;
+          c += gyy;
+          bx2 += gxx * (x + 0.5) + gxy * (y + 0.5);
+          by2 += gxy * (x + 0.5) + gyy * (y + 0.5);
+        }
+      }
+      const det = a * c - b * b;
+      if (!(det > 1e-9 * (a + c) ** 2)) break;
+      const qx = (c * bx2 - b * by2) / det;
+      const qy = (a * by2 - b * bx2) / det;
+      if (Math.hypot(qx - l.x, qy - l.y) > r + 1) break;
+      const moved = Math.hypot(qx - nx, qy - ny);
+      nx = qx;
+      ny = qy;
+      if (moved < 0.01) break;
+    }
+    return { ...l, x: nx, y: ny, clicked: { x: l.x, y: l.y }, snappedPx: r3(Math.hypot(nx - l.x, ny - l.y)) };
+  });
+}
+
+function jointRefine({ state, camera, lms, pairs, inliers, view, free, all, fovRange }) {
+  const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
+  const L = lms.filter((l) => named.has(l.point));
+  const used = pairs.filter((_, i) => inliers[i]);
+  if (used.length < 10) return null;
+  // Each dot's surface as its tangent plane at the current hit (keeps the residual smooth).
+  const cam0 = M.prepared(camera.view);
+  const planes = used.map((p) => {
+    const ray = M.pixelRay(cam0, p.cam.x, p.cam.y);
+    const hit = raycast(state, ray.origin, ray.dir, { floor: true, floorExtent: 1e3 });
+    return { point: p.world, normal: hit ? hit.normal : { x: 0, y: 1, z: 0 } };
+  });
+  const sigmaL = 3 * Math.max(1, camera.stats.rms || 1);
+  const projErr = M.reprojectionErrors(view, used.map((p) => p.world), used.map((p) => p.proj));
+  const sigmaD = Math.max(0.3, Math.sqrt(projErr.reduce((a, e) => a + e * e, 0) / projErr.length));
+  const camFree = [...CAMERA_POSE, 'fov'].map((n) => M.PARAMS.indexOf(n));
+  const projFree = free.map((n) => M.PARAMS.indexOf(n) + 9);
+  const x0 = [...M.toVec(camera.view), ...M.toVec(view)];
+  // Every decoded dot, on the model or not (walls, other objects), also says that the webcam ray and the
+  // projector ray through it meet somewhere: the dot must lie on the epipolar line of the webcam ray in
+  // the projector image. That pins the webcam-projector geometry with hundreds of points.
+  const epiDist = (cam, proj, d) => {
+    const ray = M.pixelRay(cam, d.cam.x, d.cam.y);
+    const a = M.project(proj, M.add(ray.origin, M.scale(ray.dir, 0.2)));
+    const b = M.project(proj, M.add(ray.origin, M.scale(ray.dir, 8)));
+    if (!a || !b) return null;
+    const lx = b.x - a.x;
+    const ly = b.y - a.y;
+    const L = Math.hypot(lx, ly);
+    if (L < 1e-9) return null;
+    return ((d.proj.x - a.x) * ly - (d.proj.y - a.y) * lx) / L;
+  };
+  const epi0 = all.map((d) => epiDist(cam0, M.prepared(view), d));
+  const epiAbs = epi0.filter((e) => e !== null).map(Math.abs);
+  const epiThr = Math.max(2, 3 * 1.4826 * M.median(epiAbs));
+  const epiUse = all.filter((d, i) => epi0[i] !== null && Math.abs(epi0[i]) < epiThr);
+  const worldsFor = (cam) =>
+    used.map((p, i) => {
+      const ray = M.pixelRay(cam, p.cam.x, p.cam.y);
+      const pl = planes[i];
+      const den = M.dot(ray.dir, pl.normal);
+      if (Math.abs(den) < 1e-6) return null;
+      const t = M.dot(M.sub(pl.point, ray.origin), pl.normal) / den;
+      return t > 0 ? M.add(ray.origin, M.scale(ray.dir, t)) : null;
+    });
+  const residuals = (x) => {
+    const cam = M.prepared(M.fromVec(x.slice(0, 9), camera.view));
+    const proj = M.prepared(M.fromVec(x.slice(9), view));
+    if (!(cam.fov > 1 && cam.fov < 170 && proj.fov > 0.5 && proj.fov < 170)) return null;
+    const r = [];
+    for (const l of L) {
+      const q = M.project(cam, named.get(l.point));
+      r.push(q ? (q.x - l.x) / sigmaL : 1e4, q ? (q.y - l.y) / sigmaL : 1e4);
+    }
+    for (const d of epiUse) {
+      const e = epiDist(cam, proj, d);
+      r.push(e === null ? 0 : e / sigmaD);
+    }
+    if (fovRange) r.push(M.fovPenalty(proj.fov, fovRange));
+    worldsFor(cam).forEach((w, i) => {
+      const q = w && M.project(proj, w);
+      r.push(q ? (q.x - used[i].proj.x) / sigmaD : 1e4, q ? (q.y - used[i].proj.y) / sigmaD : 1e4);
+    });
+    return r;
+  };
+  const { x } = M.levenberg(residuals, x0, [...camFree, ...projFree], [...M.STEPS, ...M.STEPS], { maxIter: 100 });
+  const camView = M.fromVec(x.slice(0, 9), camera.view);
+  const projView = M.fromVec(x.slice(9), view);
+  delete camView._R;
+  delete projView._R;
+  // Re-cast all pairs (not just inliers) with the refined webcam.
+  const cam = M.prepared(camView);
+  const worlds = pairs.map((p) => {
+    const ray = M.pixelRay(cam, p.cam.x, p.cam.y);
+    const hit = raycast(state, ray.origin, ray.dir, { floor: true, floorExtent: 1e3 });
+    return hit ? hit.point : null;
+  });
+  const P3 = L.map((l) => named.get(l.point));
+  const errs = M.reprojectionErrors(camView, P3, L);
+  return {
+    projector: projView,
+    worlds,
+    camera: {
+      ...camera,
+      view: camView,
+      landmarks: camera.landmarks.map((l, i) => ({ ...l, errorPx: r3(errs[i]) })),
+      stats: M.stats(errs),
+    },
+  };
+}
+
+/** Vertical fov range (degrees) for a throw ratio range (distance / image width) and image aspect (w/h). */
+function fovRangeFromThrowRatio(tr, aspect) {
+  if (!tr) return null;
+  const fov = (t) => (2 * Math.atan(1 / (2 * t * aspect))) / M.DEG;
+  return [fov(tr.max), fov(tr.min)];
+}
+
+function summarizeDots(dots, layout, onModel) {
+  const out = {
+    projected: layout.dots.length,
+    detected: dots.blobs.length,
+    decoded: dots.blobs.filter((b) => b.id >= 0).length,
+    threshold: r3(dots.threshold),
+  };
+  if (onModel !== undefined) out.onModel = onModel;
+  return out;
+}
+
+function cameraSummary(camera) {
+  return {
+    ...roundView(camera.view),
+    width: camera.view.width,
+    height: camera.view.height,
+    error: { ...camera.stats, unit: 'webcam px' },
+    landmarks: camera.landmarks,
+  };
+}
+
+module.exports = { calibrate, findDots, solveCamera, snapLandmarks, roundView, fovRangeFromThrowRatio };

@@ -53,6 +53,7 @@ Pass after `npm start --` (or set the matching `PM_*` environment variable):
 | `--data DIR` | app data folder | Where `project.json` and `media/` live |
 | `--project FILE` | `DIR/project.json` | Scene file (autosaved on every change) |
 | `--fake-webcam` | off | Use Chromium's synthetic test video instead of a camera |
+| `--sim-camera` | off | Simulated webcam that sees the modeled scene lit by a hidden "true" projector, for testing calibration |
 
 Example: `npm start -- --display 2 --port 8000`
 
@@ -68,6 +69,24 @@ Example: `npm start -- --display 2 --port 8000`
   `lensShift.y` is typical for a table-mounted projector.
 
 ## Calibrating
+
+### Automatic (recommended)
+
+The app can measure the projector itself with the webcam:
+
+1. Model your objects roughly (position, rotation, size) and point the webcam at them.
+2. Once per webcam position, mark at least 6 corners of your shapes in the webcam image: in the config
+   window under **Auto calibration**, pick a corner (e.g. `box1:top-front-left`) and click it in the
+   Webcam view. Use corners of at least two faces. Clicks are snapped to the exact image corner.
+3. Press **Calibrate**. The projector shows a sequence of coded dot grids for about 10 seconds, then the
+   projector pose, field of view and lens shift are set. The result shows the remaining error in
+   projector pixels and warns about shapes that don't match.
+
+Dot density, size and colors are configurable; **Show dots** projects the grid by hand. Lock the webcam's
+exposure if your camera software allows it. From the command line: `pm calibrate`, `pm measure`
+(measure without changing anything), `pm dots suggest` (pick a dot color), see `pm help`. Agents: see [AGENTS.md](AGENTS.md).
+
+### By hand
 
 1. Measure roughly where the projector is relative to your objects and enter it under Projector,
    or use "Aim at selected shape".
@@ -99,6 +118,7 @@ src/main/main.js        Electron main process: windows, displays, IPC, services
 src/main/state.js       Scene model, validation, undo/redo, autosave
 src/main/media.js       Media library (images, GIFs, videos)
 src/main/api.js         HTTP API
+src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera
 src/preload.js          Bridge between windows and the main process
 src/renderer/shared/scene.js   Builds the three.js scene, GIF decoding, projector camera
 src/renderer/output/    Projector output window
@@ -109,6 +129,6 @@ test/                   Unit tests (npm test)
 
 ## Roadmap ideas
 
-- Automatic calibration from the webcam (detect test pattern corners, solve the projector pose).
+- Several cameras (e.g. a phone as a second close-up camera) combined in one calibration.
 - Corner-pin / mesh warp on top of the 3D mapping for fine correction.
 - More shapes (planes, spheres, imported meshes) and per-face effects.

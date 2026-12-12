@@ -18,7 +18,8 @@ started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`
 | POST | `/api/shapes/:id/faces` | `{ "faces": "all" \| ["front","top"], "content": {face} }` | shape |
 | GET / PATCH | `/api/projector` | partial projector | projector |
 | POST | `/api/projector/look-at` | `{ x, y, z }` | projector (rotation updated, roll kept) |
-| GET / PATCH | `/api/settings` | `{ testPattern, showEdges, blackout, background }` | settings |
+| GET / PATCH | `/api/settings` | `{ testPattern, showEdges, blackout, dots, background }` | settings |
+| POST | `/api/batch` | `[ops]` or `{ "ops": [...], "calibrate": {options} }` | `{ applied, results, calibration?, state }` |
 
 PATCH merges objects, so `{"position":{"x":0.1}}` changes only x. `null` removes a key (it then
 falls back to its default).
@@ -57,6 +58,95 @@ fraction of the image size. Face `kind`: `color`, `media` (falls back to `color`
 missing) or `off` (black). `fit`: `stretch`, `cover` (crop) or `contain` (letterbox).
 `brightness` 0–1 scales the face. `rotation` rotates the image on the face.
 
+### Batch
+
+Many changes in one call. They are applied together as **one undo step**; if any operation fails,
+nothing is applied and the error names the operation.
+
+```json
+{ "ops": [
+  { "op": "add", "type": "cuboid", "id": "box2", "position": { "x": 0.5, "y": 0.1 }, "size": { "x": 0.2, "y": 0.2, "z": 0.2 } },
+  { "op": "patch", "id": "box1", "rotation": { "y": 25 } },
+  { "op": "nudge", "id": "cyl1", "values": { "position.x": 0.005, "rotation.y": -1 } },
+  { "op": "nudge", "id": "projector", "values": { "rotation.x": -0.3 } },
+  { "op": "faces", "id": "box1", "faces": ["front", "top"], "content": { "kind": "color", "color": "#ff0000" } },
+  { "op": "remove", "id": "box3" },
+  { "op": "projector", "fov": 31 },
+  { "op": "settings", "testPattern": true },
+  { "op": "calibration", "dots": { "cols": 32 } }
+], "calibrate": { "apply": false } }
+```
+
+With `"calibrate"` the app measures right after applying (same options and result as
+`POST /api/calibration/run`, default `apply: false`), so one call does "change, wait, capture, measure".
+
+## Calibration
+
+The app measures the projector by itself: it projects a coded grid of dots, finds every dot in the
+webcam frames, and solves the projector pose and lens with a least-squares fit.
+
+How it works:
+1. **Dots.** A black frame, a white frame, all dots, then for every bit of the dot number one frame with
+   the dots whose bit is 1 and one with the dots whose bit is 0 (24×14 dots = 9 bits = 21 frames). Each
+   dot is found in the webcam image and identified by its on/off pattern. This is independent of surface
+   color, and dots on walls or unmodeled objects are fine.
+2. **Webcam pose.** Once per webcam position, mark at least 6 model corners in the webcam image
+   (*landmarks*, e.g. `box1:top-front-left`). Use corners from at least two faces. Clicks don't have to
+   be exact: each one is snapped to the nearest image corner with sub-pixel precision.
+3. **Solve.** Every dot seen on a modeled surface (or the floor y = 0) becomes a 3D point ↔ projector
+   pixel pair. The projector is solved with RANSAC + Levenberg-Marquardt. Then the webcam and the projector
+   are refined together, using all dots (also those on walls) and the landmarks.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/calibration` | | settings, landmarks, solved webcam pose, `last` result |
+| PATCH | `/api/calibration` | `{ dots: { cols, rows, size, margin, color, background }, settleMs }` | calibration settings |
+| POST | `/api/calibration/run` | options, see below | result, see below |
+| GET | `/api/calibration/points` | | model points usable as landmarks (with predicted webcam pixels once the webcam pose is known) |
+| GET | `/api/calibration/landmarks` | | `[{ point, u, v }]` (u, v = 0..1 across the frame) |
+| POST | `/api/calibration/landmarks` | `{ "landmarks": [{ "point": "box1:top-front-left", "x": 412, "y": 233 }], "imageWidth": 1280 }` | landmarks (merged by point) |
+| PUT | `/api/calibration/landmarks` | same | landmarks (replaced) |
+| DELETE | `/api/calibration/landmarks` | `?points=a,b` (none = all) | landmarks left |
+| GET | `/api/calibration/overlay` | `grid=100`, `maxWidth`, `crop=x,y,w,h`, `snap` | PNG: fresh webcam frame + landmarks + model wireframe from the solved webcam pose; grid labels are full-frame pixels |
+| GET | `/api/calibration/debug` | | PNG of the last run: dots (green = used, orange = rejected, blue = not on the model, red = not decoded), landmarks, wireframe |
+
+Landmark `x`/`y` are pixels in an image `imageWidth` × `imageHeight` wide (default: the full webcam
+frame; height defaults to the webcam aspect ratio). Point names: cuboid corners
+`<id>:<top|bottom>-<front|back>-<left|right>` (front = the shape's +Z side, left = −X), cylinders
+`<id>:<top|bottom>-<center|front|back|left|right>`.
+
+Run options (all optional): `apply` (default `true`; `false` = measure only), `dots` (overrides),
+`settleMs` (wait after each frame, default 400), `average` (frames averaged per pattern), `fix`
+(e.g. `["fov", "lensShift"]` keeps those), `floor` (default `true`: use dots on the floor y = 0),
+`snap` (`false` or a radius in px), `maxWidth` (webcam frame width used, default 1280), `fovRange`
+(`[min, max]` vertical fov in degrees; default from `projector.throwRatio`).
+
+Set `projector.throwRatio` (`{ "min": 1.96, "max": 2.15 }`, distance ÷ image width, from the spec
+sheet) and optionally `projector.model`, so the solver keeps the fov within what the lens can do.
+
+Result (abridged):
+
+```json
+{
+  "ok": true, "applied": true, "quality": "good",
+  "projector": { "position": {...}, "rotation": {...}, "fov": 26.9, "lensShift": {...} },
+  "change": { "position": { "x": 0.04, ... }, "rotation": {...}, "fov": -3.1, ... },
+  "error": { "rms": 0.16, "median": 0.08, "max": 0.98, "unit": "projector px", "inliers": 104, "matched": 127 },
+  "before": { "rms": 73.4, ... },
+  "perSurface": { "box1:front": { "dots": 12, "inliers": 12, "rmsPx": 0.06, "beforeRmsPx": 70.1 }, "floor": {...} },
+  "camera": { "position": {...}, "fov": 44.8, "error": { "rms": 1.5, "unit": "webcam px" }, "landmarks": [{ "point", "x", "y", "snappedPx", "errorPx" }] },
+  "dots": { "projected": 336, "detected": 335, "decoded": 307, "onModel": 127 },
+  "warnings": [], "seconds": { "capture": 9.8, "total": 10.0 }
+}
+```
+
+`quality` is `good` (≤ 1.5 px rms), `ok` (≤ 4 px) or `poor`. A surface with many rejected dots
+gets a warning: that shape is probably modeled in the wrong place or size. Applying stores the
+projector and the webcam pose as one undo step.
+
+`settings.dots: true` shows the dot grid by hand. Started with `--sim-camera`, the app replaces the webcam
+with a simulated one (hidden true projector = current + `PM_SIM_OFFSET`); `GET /api/sim` returns the truth.
+
 ## Media
 
 | Method | Path | |
@@ -73,10 +163,10 @@ Supported: png, jpg, gif (animated), webp, bmp, svg, mp4, webm, mov. Faces refer
 
 | Method | Path | Query | Returns |
 |---|---|---|---|
-| GET | `/api/webcam` | `format=jpeg\|png`, `quality=1-100`, `maxWidth=N` | current webcam frame (JPEG by default) |
+| GET | `/api/webcam` | `format=jpeg\|png`, `quality=1-100`, `maxWidth=N`, `crop=x,y,w,h`, `diff=1` (projection on minus off), `gain`, `settle=ms` (wait first) | current webcam frame (JPEG by default) |
 | GET | `/api/webcam/devices` | | `{ current, devices: [{ deviceId, label }] }` |
 | POST | `/api/webcam` | `{ deviceId, width, height }` | switches camera, returns its settings |
-| GET | `/api/screenshot` | `format=png\|jpeg`, `quality`, `maxWidth` | a freshly rendered frame of the output window (PNG by default) |
+| GET | `/api/screenshot` | `format=png\|jpeg`, `quality`, `maxWidth`, `crop=x,y,w,h` | a freshly rendered frame of the output window (PNG by default) |
 
 The webcam runs in the config window, so that window must stay open (it can be minimized).
 

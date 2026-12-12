@@ -73,11 +73,23 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     routes.push({ method, re, keys, handler });
   };
 
+  // crop=x,y,width,height in pixels of the full image
+  const parseCrop = (q) => {
+    if (!q.has('crop')) return null;
+    const [x, y, width, height] = q.get('crop').split(',').map(Number);
+    if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) throw httpError(400, 'crop must be x,y,width,height');
+    return { x, y, width, height };
+  };
   const imageOpts = (q) => ({
     format: q.get('format') === 'jpeg' || q.get('format') === 'jpg' ? 'jpeg' : 'png',
     quality: q.has('quality') ? parseInt(q.get('quality'), 10) : 85,
     maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0,
+    crop: parseCrop(q),
+    diff: q.get('diff') === '1' || q.get('diff') === 'true',
+    gain: q.has('gain') ? parseFloat(q.get('gain')) || 1 : 1,
+    settle: q.has('settle') ? parseInt(q.get('settle'), 10) || 0 : 0,
   });
+  const png = (buffer) => ({ type: 'image/png', buffer });
 
   route('GET', '/api', () => ({
     name: 'projection-mapping',
@@ -101,6 +113,40 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   // Output settings (test pattern, blackout, edges, background)
   route('GET', '/api/settings', () => store.get().settings);
   route('PATCH', '/api/settings', async (req) => store.patchSettings(await readJson(req)));
+
+  // Many changes in one call, one undo step. Optional "calibrate": { ...options } measures right after.
+  route('POST', '/api/batch', async (req) => {
+    const body = await readJson(req);
+    const result = store.batch(body);
+    const { state, ...rest } = result;
+    const out = { ...rest };
+    if (body && body.calibrate) {
+      const opts = body.calibrate === true ? {} : body.calibrate;
+      out.calibration = await services.calibrator.run({ apply: false, ...opts }).catch((err) => ({ ok: false, error: err.message, ...(err.details || {}) }));
+    }
+    out.state = state;
+    return out;
+  });
+
+  // Automatic calibration (see docs/API.md, "Calibration")
+  const cal = services.calibrator;
+  route('GET', '/api/calibration', () => ({ ...store.get().calibration, last: cal.last() }));
+  route('PATCH', '/api/calibration', async (req) => store.patchCalibration(await readJson(req)));
+  route('POST', '/api/calibration/run', async (req) => cal.run(await readJson(req)));
+  route('GET', '/api/calibration/points', () => cal.points());
+  route('POST', '/api/calibration/suggest-color', async (req) => cal.suggestColor(await readJson(req)));
+  route('GET', '/api/calibration/landmarks', () => store.get().calibration.landmarks);
+  route('PUT', '/api/calibration/landmarks', async (req) => {
+    const body = await readJson(req);
+    return cal.setLandmarks(Array.isArray(body) ? { landmarks: body, replace: true } : { ...body, replace: true });
+  });
+  route('POST', '/api/calibration/landmarks', async (req) => cal.setLandmarks(await readJson(req)));
+  route('DELETE', '/api/calibration/landmarks', (req, p, q) => cal.removeLandmarks(q.get('points') ? q.get('points').split(',') : []));
+  route('GET', '/api/calibration/debug', () => png(cal.debugImage()));
+  route('GET', '/api/calibration/overlay', async (req, p, q) =>
+    png(await cal.overlay({ grid: q.has('grid') ? parseInt(q.get('grid'), 10) || 100 : 0, maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0, crop: parseCrop(q), snap: q.has('snap') ? (parseFloat(q.get('snap')) || true) : false }))
+  );
+  route('GET', '/api/sim', () => services.simTruth() || { sim: false });
 
   // Shapes
   route('GET', '/api/shapes', () => store.get().shapes);
@@ -171,7 +217,7 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     } catch (err) {
       const status = err.status || 500;
       if (status === 500) console.error(err);
-      send(res, status, { error: err.message });
+      send(res, status, err.details ? { error: err.message, details: err.details } : { error: err.message });
     }
   });
 

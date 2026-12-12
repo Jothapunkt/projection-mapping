@@ -129,6 +129,10 @@ function renderProjectorPanel() {
     field('Lens shift',
       input('number', () => round(p().lensShift.x), (v) => set({ lensShift: { x: v } }), { step: 0.01, title: 'X' }),
       input('number', () => round(p().lensShift.y), (v) => set({ lensShift: { y: v } }), { step: 0.01, title: 'Y' })),
+    field('Model', input('text', () => p().model, (v) => set({ model: v }), { placeholder: 'e.g. Acer P1120' })),
+    field('Throw ratio',
+      input('number', () => p().throwRatio?.min ?? '', (v) => set({ throwRatio: { min: v, max: Math.max(v, p().throwRatio?.max ?? v) } }), { step: 0.01, title: 'Min (zoomed out)' }),
+      input('number', () => p().throwRatio?.max ?? '', (v) => set({ throwRatio: { min: Math.min(v, p().throwRatio?.min ?? v), max: v } }), { step: 0.01, title: 'Max (zoomed in)' })),
     h('div', { class: 'row' },
       h('button', {
         onclick: () => {
@@ -204,6 +208,7 @@ function render() {
   const key = JSON.stringify([
     selectedId, s?.type, s && Object.values(s.faces).map((f) => f.kind),
     mediaList.map((m) => m.name), displayList.map((d) => [d.id, d.output]),
+    state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible]),
   ]);
   renderShapeList();
   if (key !== structureKey) {
@@ -211,6 +216,7 @@ function render() {
     bindings = [];
     renderOutputPanel();
     renderProjectorPanel();
+    renderCalibPanel();
     renderInspector();
     renderMedia();
   } else {
@@ -361,18 +367,18 @@ canvas.addEventListener('pointerup', (e) => {
   if (hit) select_(hit.object.userData.shapeId);
 });
 
-document.querySelectorAll('.tabs button').forEach((b) =>
-  b.addEventListener('click', () => {
-    view = b.dataset.view;
-    document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x === b));
-    $('webcamLarge').style.display = view === 'webcam' ? 'block' : 'none';
-    canvas.style.display = view === 'webcam' ? 'none' : 'block';
-    controls.enabled = view === 'orbit';
-    $('viewHint').textContent =
-      view === 'orbit' ? 'Drag to orbit, right-drag to pan, scroll to zoom, click a shape to select it'
-      : view === 'projector' ? 'What the projector output shows' : 'Live webcam image';
-  })
-);
+function showView(v) {
+  view = v;
+  document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x.dataset.view === v));
+  $('webcamLarge').style.display = view === 'webcam' ? 'block' : 'none';
+  $('webcamMarks').style.display = view === 'webcam' ? 'block' : 'none';
+  canvas.style.display = view === 'webcam' ? 'none' : 'block';
+  controls.enabled = view === 'orbit';
+  $('viewHint').textContent =
+    view === 'orbit' ? 'Drag to orbit, right-drag to pan, scroll to zoom, click a shape to select it'
+    : view === 'projector' ? 'What the projector output shows' : 'Live webcam image · click to place the selected landmark';
+}
+document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
 
 // ---------------------------------------------------------------------------------------------
 // Webcam
@@ -428,10 +434,13 @@ async function refreshWebcamDevices() {
 $('webcamSelect').addEventListener('change', (e) => startWebcam({ deviceId: e.target.value }));
 navigator.mediaDevices.addEventListener('devicechange', refreshWebcamDevices);
 
-function grabWebcam({ format = 'jpeg', quality = 85, maxWidth = 0 } = {}) {
+function grabWebcam({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null } = {}) {
   if (!stream || !video.videoWidth) throw new Error('Webcam is not running');
-  let w = video.videoWidth;
-  let hgt = video.videoHeight;
+  const src = crop
+    ? { x: Math.max(0, crop.x), y: Math.max(0, crop.y), w: Math.min(crop.width, video.videoWidth - crop.x), h: Math.min(crop.height, video.videoHeight - crop.y) }
+    : { x: 0, y: 0, w: video.videoWidth, h: video.videoHeight };
+  let w = src.w;
+  let hgt = src.h;
   if (maxWidth > 0 && w > maxWidth) {
     hgt = Math.round((hgt * maxWidth) / w);
     w = maxWidth;
@@ -439,22 +448,186 @@ function grabWebcam({ format = 'jpeg', quality = 85, maxWidth = 0 } = {}) {
   const c = document.createElement('canvas');
   c.width = w;
   c.height = hgt;
-  c.getContext('2d').drawImage(video, 0, 0, w, hgt);
+  c.getContext('2d').drawImage(video, src.x, src.y, src.w, src.h, 0, 0, w, hgt);
   return format === 'png' ? c.toDataURL('image/png') : c.toDataURL('image/jpeg', Math.max(0.1, Math.min(1, quality / 100)));
+}
+
+// Raw RGBA pixels for the calibration (no compression artifacts).
+let rawCanvas = null;
+function grabWebcamRaw({ maxWidth = 0 } = {}) {
+  if (!stream || !video.videoWidth) throw new Error('Webcam is not running');
+  let w = video.videoWidth;
+  let hgt = video.videoHeight;
+  if (maxWidth > 0 && w > maxWidth) {
+    hgt = Math.round((hgt * maxWidth) / w);
+    w = maxWidth;
+  }
+  rawCanvas ||= document.createElement('canvas');
+  rawCanvas.width = w;
+  rawCanvas.height = hgt;
+  const g = rawCanvas.getContext('2d', { willReadFrequently: true });
+  g.drawImage(video, 0, 0, w, hgt);
+  return { width: w, height: hgt, data: new Uint8Array(g.getImageData(0, 0, w, hgt).data.buffer) };
+}
+
+// Lock exposure and white balance during a calibration (best effort; not every camera supports it).
+let savedConstraints = null;
+async function lockWebcam({ lock }) {
+  const track = stream && stream.getVideoTracks()[0];
+  if (!track || !track.getCapabilities) return { locked: false };
+  const caps = track.getCapabilities();
+  if (lock) {
+    savedConstraints = track.getConstraints();
+    const adv = {};
+    if (caps.exposureMode?.includes('manual')) adv.exposureMode = 'manual';
+    if (caps.whiteBalanceMode?.includes('manual')) adv.whiteBalanceMode = 'manual';
+    if (caps.focusMode?.includes('manual')) adv.focusMode = 'manual';
+    if (!Object.keys(adv).length) return { locked: false };
+    await track.applyConstraints({ ...savedConstraints, advanced: [adv] }).catch(() => {});
+    return { locked: true };
+  }
+  if (savedConstraints) {
+    const adv = {};
+    if (caps.exposureMode?.includes('continuous')) adv.exposureMode = 'continuous';
+    if (caps.whiteBalanceMode?.includes('continuous')) adv.whiteBalanceMode = 'continuous';
+    if (caps.focusMode?.includes('continuous')) adv.focusMode = 'continuous';
+    await track.applyConstraints({ ...savedConstraints, advanced: [adv] }).catch(() => {});
+    savedConstraints = null;
+  }
+  return { locked: false };
 }
 
 pm.onRequest(async (channel, payload) => {
   if (channel === 'webcam:frame') return grabWebcam(payload);
+  if (channel === 'webcam:raw') return grabWebcamRaw(payload);
+  if (channel === 'webcam:size') {
+    if (!stream || !video.videoWidth) throw new Error('Webcam is not running');
+    return { width: video.videoWidth, height: video.videoHeight };
+  }
+  if (channel === 'webcam:lock') return lockWebcam(payload);
   if (channel === 'webcam:devices') return { current: webcamOpts.deviceId || null, devices: await webcamDevices() };
   if (channel === 'webcam:set') return startWebcam(payload);
   throw new Error(`Unknown request ${channel}`);
 });
 
 // ---------------------------------------------------------------------------------------------
+// Calibration panel: dot grid settings, run, and landmarks picked by clicking in the webcam view.
+// ---------------------------------------------------------------------------------------------
+let calibPoints = [];
+let pickPoint = '';
+let lastCalib = null;
+let calibBusy = false;
+
+async function refreshCalibPoints() {
+  try {
+    calibPoints = await pm.calibrationPoints();
+  } catch {
+    calibPoints = [];
+  }
+  if (!pickPoint || !calibPoints.some((p) => p.name === pickPoint)) pickPoint = (calibPoints.find((p) => !p.set) || calibPoints[0])?.name || '';
+}
+
+function renderCalibPanel() {
+  const c = () => state.calibration;
+  const setDots = (patch) => pm.call('patchCalibration', { dots: patch });
+  const result = lastCalib
+    ? lastCalib.ok
+      ? h('div', { class: 'small' },
+          `${lastCalib.quality.toUpperCase()} · error ${lastCalib.error.rms} px rms (${lastCalib.error.inliers}/${lastCalib.error.matched} dots) · webcam ${lastCalib.camera.error.rms} px · ${lastCalib.seconds.total}s${lastCalib.applied ? '' : ' · not applied'}`,
+          ...(lastCalib.warnings || []).map((w) => h('div', { class: 'muted' }, '⚠ ' + w)))
+      : h('div', { class: 'small', style: 'color:#ff8787' }, lastCalib.error)
+    : null;
+  const lms = c().landmarks;
+  $('calibPanel').replaceChildren(
+    field('Dots', input('number', () => c().dots.cols, (v) => setDots({ cols: v }), { step: 1, min: 2, title: 'Columns' }),
+      input('number', () => c().dots.rows, (v) => setDots({ rows: v }), { step: 1, min: 2, title: 'Rows' })),
+    field('Dot size', input('number', () => c().dots.size, (v) => setDots({ size: v }), { step: 0.01, min: 0.05, max: 0.45, title: 'Radius as a fraction of the spacing' })),
+    field('Colors', input('color', () => c().dots.color, (v) => setDots({ color: v }), { title: 'Dot color' }),
+      input('color', () => c().dots.background, (v) => setDots({ background: v }), { title: 'Background' })),
+    field('Settle (ms)', input('number', () => c().settleMs, (v) => pm.call('patchCalibration', { settleMs: v }), { step: 50, min: 0 })),
+    field('Show dots', input('checkbox', () => state.settings.dots, (v) => pm.call('patchSettings', { dots: v }))),
+    h('h3', {}, `Webcam landmarks (${lms.length}, need 6+)`),
+    h('div', { class: 'muted small' }, 'Pick a model corner, then click exactly on it in the Webcam view.'),
+    h('div', { class: 'row' },
+      select(calibPoints.map((p) => [p.name, `${p.set ? '✓ ' : ''}${p.name}`]), () => pickPoint, (v) => {
+        pickPoint = v;
+        showView('webcam');
+      })),
+    h('ul', { class: 'list small' },
+      lms.map((l) => h('li', {}, h('span', {}, l.point), h('button', { onclick: () => pm.removeLandmarks([l.point]) }, '×')))),
+    h('div', { class: 'row' },
+      h('button', { disabled: calibBusy, onclick: () => runCalibration(true) }, calibBusy ? 'Measuring…' : 'Calibrate'),
+      h('button', { disabled: calibBusy, onclick: () => runCalibration(false), title: 'Measure without changing the projector' }, 'Measure only'),
+      lms.length ? h('button', { onclick: () => pm.removeLandmarks([]) }, 'Clear landmarks') : null),
+    result
+  );
+}
+
+async function runCalibration(apply) {
+  calibBusy = true;
+  structureKey = '';
+  render();
+  lastCalib = await pm.calibrate({ apply });
+  calibBusy = false;
+  structureKey = '';
+  render();
+}
+
+// Landmark markers over the large webcam view, and click to place one.
+const markCanvas = $('webcamMarks');
+function videoRect() {
+  const big = $('webcamLarge');
+  const r = big.getBoundingClientRect();
+  const vw = big.videoWidth || 16;
+  const vh = big.videoHeight || 9;
+  const s = Math.min(r.width / vw, r.height / vh);
+  return { x: (r.width - vw * s) / 2, y: (r.height - vh * s) / 2, w: vw * s, h: vh * s, r };
+}
+function drawMarks() {
+  if (view !== 'webcam') return;
+  const vr = videoRect();
+  const dpr = window.devicePixelRatio;
+  markCanvas.width = vr.r.width * dpr;
+  markCanvas.height = vr.r.height * dpr;
+  const g = markCanvas.getContext('2d');
+  g.scale(dpr, dpr);
+  g.font = '11px sans-serif';
+  for (const l of state.calibration.landmarks) {
+    const x = vr.x + l.u * vr.w;
+    const y = vr.y + l.v * vr.h;
+    g.strokeStyle = l.point === pickPoint ? '#ff922b' : '#ffd43b';
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.moveTo(x - 9, y);
+    g.lineTo(x + 9, y);
+    g.moveTo(x, y - 9);
+    g.lineTo(x, y + 9);
+    g.stroke();
+    g.fillStyle = '#ffd43b';
+    g.fillText(l.point, x + 6, y - 6);
+  }
+}
+markCanvas.addEventListener('click', async (e) => {
+  if (!pickPoint) return;
+  const vr = videoRect();
+  const u = (e.clientX - vr.r.left - vr.x) / vr.w;
+  const v = (e.clientY - vr.r.top - vr.y) / vr.h;
+  if (u < 0 || v < 0 || u > 1 || v > 1) return;
+  await pm.setLandmarks({ landmarks: [{ point: pickPoint, u, v }] });
+  await refreshCalibPoints();
+  const next = calibPoints.find((p) => !p.set);
+  if (next) pickPoint = next.name;
+  structureKey = '';
+  render();
+});
+setInterval(drawMarks, 250);
+
+// ---------------------------------------------------------------------------------------------
 // State sync
 // ---------------------------------------------------------------------------------------------
-pm.onState((s) => {
+pm.onState(async (s) => {
   state = s;
+  await refreshCalibPoints();
   if (selectedId && !state.shapes.some((x) => x.id === selectedId)) selectedId = state.shapes[0]?.id || null;
   render();
 });
@@ -471,5 +644,6 @@ pm.onDisplays((list) => {
   render();
 });
 
+await refreshCalibPoints();
 render();
 startWebcam();
