@@ -4,6 +4,20 @@ Base URL `http://127.0.0.1:7777` (change with `--port` / `--host`). JSON in, JSO
 started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`.
 `GET /api` lists every endpoint. Errors come back as `{ "error": "..." }` with a 4xx/5xx status.
 
+## Mapping mode
+
+How the scene is mapped: `max-effort` (full 3D model, default) or `fast-agent` (the 3D workflow with a
+time and round budget). Stored in the scene as `mapping: { mode, budget: { minutes, rounds } }`,
+so it is saved with workspaces. Agents read it before a run and follow AGENTS.md, "Mode: <id>".
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/mapping` | | `{ mode, label, summary, recipe, budget?, run?, modes: [{ id, label, summary }] }` |
+| PATCH / PUT | `/api/mapping` | `{ mode?, budget?: { minutes, rounds } }` | the same (400 for an unknown mode) |
+| POST | `/api/mapping/run` | `{ "action": "start" }` or `{ "action": "stop" }` | start: the same, with `run: { startedAt, elapsedMinutes, remainingMinutes, overBudget }`; stop: `{ stopped, elapsedMinutes }` |
+
+`budget` is only reported for modes that have one. The run timer lives in the app (not saved).
+
 ## Scene
 
 | Method | Path | Body / query | Returns |

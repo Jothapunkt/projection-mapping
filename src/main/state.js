@@ -7,6 +7,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 
 const GEOMETRY = require('../shared/geometry');
+const MODES = require('../shared/modes');
 
 const CUBOID_FACES = GEOMETRY.FACES.cuboid;
 const CYLINDER_FACES = GEOMETRY.FACES.cylinder;
@@ -341,6 +342,21 @@ function normalizeCalibration(c) {
   return out;
 }
 
+/** How the scene is mapped (see src/shared/modes.js): the mode and the fast agent's budget. */
+function normalizeMapping(m) {
+  m = isObj(m) ? m : {};
+  const b = isObj(m.budget) ? m.budget : {};
+  const clamp = (v, lo, hi, d) => Math.max(lo, Math.min(hi, num(v, d)));
+  return {
+    mode: MODES.byId(m.mode) ? m.mode : MODES.DEFAULT_MODE,
+    // Fast agent mode: wall-clock minutes and measure/fit rounds before the agent must stop and report.
+    budget: {
+      minutes: Math.round(clamp(b.minutes, 1, 240, MODES.DEFAULT_BUDGET.minutes)),
+      rounds: Math.round(clamp(b.rounds, 1, 20, MODES.DEFAULT_BUDGET.rounds)),
+    },
+  };
+}
+
 function normalizeGroup(g, i) {
   g = isObj(g) ? g : {};
   return {
@@ -371,6 +387,7 @@ function normalizeState(s) {
     projector: normalizeProjector(s.projector),
     settings: normalizeSettings(s.settings),
     calibration: normalizeCalibration(s.calibration),
+    mapping: normalizeMapping(s.mapping),
     groups,
     shapes,
     html: htmlSourceList(s.html),
@@ -525,6 +542,12 @@ class SceneStore extends EventEmitter {
 
   patchProjector(patch) {
     return this._commit({ ...this.state, projector: deepMerge(this.state.projector, patch) }).projector;
+  }
+
+  patchMapping(patch) {
+    if (!isObj(patch)) throw httpError(400, 'Body must be a JSON object');
+    if (patch.mode !== undefined && !MODES.byId(patch.mode)) throw httpError(400, `Unknown mapping mode "${patch.mode}". Modes: ${MODES.MODES.map((m) => m.id).join(', ')}`);
+    return this._commit({ ...this.state, mapping: deepMerge(this.state.mapping, patch) }).mapping;
   }
 
   patchSettings(patch) {
@@ -891,6 +914,7 @@ module.exports = {
   SceneStore,
   normalizeState,
   normalizeCalibration,
+  normalizeMapping,
   worldTransform,
   worldShapes,
   shelfOps,

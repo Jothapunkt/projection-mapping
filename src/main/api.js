@@ -136,6 +136,40 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('PATCH', '/api/projector', async (req) => store.patchProjector(await readJson(req)));
   route('POST', '/api/projector/look-at', async (req) => services.lookAt(await readJson(req)));
 
+  // Mapping mode (see AGENTS.md, "Mapping modes"): agents read it before a run and follow its recipe.
+  const MODES = require('../shared/modes');
+  let run = null; // { mode, startedAt } of the agent run in progress (pm mode start)
+  const mapping = () => {
+    const m = store.get().mapping;
+    const def = MODES.byId(m.mode);
+    const out = { mode: m.mode, label: def.label, summary: def.summary, recipe: MODES.recipe(m.mode) };
+    if (def.budget) out.budget = m.budget;
+    if (run) {
+      const elapsed = (Date.now() - run.startedAt) / 60000;
+      out.run = { mode: run.mode, startedAt: new Date(run.startedAt).toISOString(), elapsedMinutes: Math.round(elapsed * 10) / 10 };
+      if (def.budget) {
+        out.run.remainingMinutes = Math.round((m.budget.minutes - elapsed) * 10) / 10;
+        out.run.overBudget = elapsed > m.budget.minutes;
+      }
+    }
+    out.modes = MODES.MODES.map((x) => ({ id: x.id, label: x.label, summary: x.summary }));
+    return out;
+  };
+  route('GET', '/api/mapping', () => mapping());
+  route('PATCH', '/api/mapping', async (req) => (store.patchMapping(await readJson(req)), mapping()));
+  route('PUT', '/api/mapping', async (req) => (store.patchMapping(await readJson(req)), mapping()));
+  // Agent run timer: start when a run begins, so the agent can see how much of its budget is left.
+  route('POST', '/api/mapping/run', async (req) => {
+    const body = await readJson(req);
+    if (body.action === 'stop') {
+      const done = mapping();
+      run = null;
+      return { stopped: true, ...(done.run ? { elapsedMinutes: done.run.elapsedMinutes } : {}) };
+    }
+    run = { mode: store.get().mapping.mode, startedAt: Date.now() };
+    return mapping();
+  });
+
   // Output settings (test pattern, blackout, edges, background)
   route('GET', '/api/settings', () => store.get().settings);
   route('PATCH', '/api/settings', async (req) => store.patchSettings(await readJson(req)));
