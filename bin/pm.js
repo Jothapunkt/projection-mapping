@@ -95,7 +95,9 @@ Feedback loop images (default folder: ./captures)
   screenshot [file] [--max-width N] [--jpeg] [--crop x,y,w,h]   Save what the projector output shows
   webcam [file] [--max-width N] [--png] [--crop x,y,w,h]        Save the current webcam frame
          [--diff [--gain G]] [--settle-ms MS]                   --diff: projection on minus off (only the projected light)
+         [--raw]                                --raw: without lens undistortion
   webcam devices                               List cameras
+  webcam lock on|off                           Keep exposure, white balance and focus fixed (until off)
   webcam use <deviceId|index>                  Switch camera
   phone                                        Phone camera (WebRTC): address to open on the phone, status, fps
   capture [dir] [--max-width N]                Save a webcam frame and an output screenshot together
@@ -130,6 +132,14 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
   landmarks overlay [file] [--grid 100] [--max-width N] [--crop x,y,w,h] [--snap]
                                      Webcam frame with landmarks, solved model wireframe, pixel grid
       landmarks, webcam, scan, lookup, solve webcam and dots suggest take --camera <id> (default: main)
+
+Lens calibration (once per webcam; a printed checkerboard; frames are undistorted afterwards)
+  lens [--camera id]                 Lens status: calibrated?, rms, coverage, distortion at the edges
+  lens capture [--count 15] [--cols 9 --rows 6 --square 25] [--interval 1200] [--image FILE]
+                                     Collect checkerboard views while someone moves and tilts the board;
+                                     cols/rows = inner corners (a board of 10x7 squares has 9x6)
+  lens solve [--dry-run] [--k3]      Solve and apply the lens (landmarks move with it; calibrate again)
+  lens reset | lens rm               Drop the collected views / remove the lens
 
 Cameras (each has its own landmarks and solved pose; calibrate combines all of them)
   cameras                            List cameras
@@ -307,6 +317,7 @@ function imgQuery(extra = {}) {
   if (opts.gain) q.set('gain', opts.gain);
   if (opts['settle-ms']) q.set('settle', opts['settle-ms']);
   if (opts.camera) q.set('camera', opts.camera);
+  if (opts.raw) q.set('raw', '1');
   return q.toString() ? `?${q}` : '';
 }
 
@@ -591,6 +602,12 @@ const commands = {
       if (/^\d+$/.test(arg)) deviceId = (await api('GET', '/api/webcam/devices')).devices[+arg]?.deviceId;
       return out(await api('POST', '/api/webcam', { deviceId }));
     }
+    if (sub === 'lock') {
+      const lock = onOff(arg || 'on');
+      const r = await api('POST', '/api/webcam/lock', { lock });
+      if (r.locked) return out(`Webcam ${r.locks ? r.locks.join(', ') : 'exposure'} locked${r.sticky ? ' until "pm webcam lock off"' : ''}.`);
+      return out(lock ? `Could not lock: ${r.reason || 'the camera offers no manual controls here.'}` : 'Webcam unlocked (automatic exposure, white balance and focus).');
+    }
     const ext = opts.png ? 'png' : 'jpg';
     const file = sub || path.join('captures', `webcam-${stamp()}.${ext}`);
     out(await saveImage('/api/webcam', file, ext, imgQuery(opts.png ? { format: 'png' } : {})));
@@ -793,6 +810,45 @@ const commands = {
     if (opts.json) out(r);
     else printDeviation(r);
     if (opts.image) out(await saveImage('/api/reconstruct/image', opts.image === true ? path.join('captures', `deviation-${stamp()}.png`) : opts.image, 'png', imgQuery()));
+  },
+  lens: async ([sub]) => {
+    const camera = opts.camera || 'main';
+    const board = {};
+    for (const k of ['cols', 'rows', 'square']) if (opts[k]) board[k] = +opts[k];
+    const showLens = (r) => {
+      if (!r.lens) return `Camera ${r.camera}: no lens calibration.${r.session ? ` ${r.session.views} views collected (${Math.round(r.session.coverage * 100)}% of the image).` : ''}`;
+      const l = r.lens;
+      return `Camera ${r.camera}: lens calibrated${l.date ? ` ${l.date}` : ''}${l.views ? ` from ${l.views} views` : ''}${l.rms !== undefined ? `, ${l.rms} px rms` : ''}${l.coverage !== undefined ? `, ${Math.round(l.coverage * 100)}% of the image covered` : ''}.\n  fx ${l.fx} fy ${l.fy} cx ${l.cx} cy ${l.cy} (${l.width}x${l.height}), k1 ${l.k1} k2 ${l.k2} p1 ${l.p1} p2 ${l.p2} k3 ${l.k3}\n  Corrects up to ${r.distortion.maxShiftPx} px at the image edges; undistorted vertical fov ${r.fov}°.${r.session ? `\n  Session: ${r.session.views} views collected.` : ''}`;
+    };
+    if (!sub) {
+      const r = await api('GET', `/api/lens?camera=${encodeURIComponent(camera)}`);
+      return out(opts.json ? r : showLens(r));
+    }
+    if (sub === 'capture') {
+      const body = { camera, ...board, count: +(opts.count || 1), image: !!opts.image };
+      if (opts.interval) body.interval = +opts.interval;
+      if (opts.timeout) body.timeout = +opts.timeout;
+      const r = await api('POST', '/api/lens/capture', body);
+      if (r.image) {
+        const f = opts.image === true ? path.join('captures', `lens-${stamp()}.png`) : opts.image;
+        fs.mkdirSync(path.dirname(path.resolve(f)), { recursive: true });
+        fs.writeFileSync(f, Buffer.from(r.image, 'base64'));
+        r.image = path.resolve(f);
+      }
+      if (opts.json) return out(r);
+      return out(`${r.added} new view(s) in ${r.tries} tries, ${r.views} in total, ${Math.round(r.coverage * 100)}% of the ${r.frame.width}x${r.frame.height} image covered (board ${r.board.cols}x${r.board.rows} inner corners, ${r.board.square} per square).${r.hint ? `\n  ${r.hint}` : ''}${r.image ? `\n  image ${r.image}` : ''}`);
+    }
+    if (sub === 'solve') {
+      const r = await api('POST', '/api/lens/solve', { camera, apply: !opts['dry-run'], k3: !!opts.k3 });
+      if (opts.json) return out(r);
+      return out([`Lens of ${r.camera}: ${r.lens.rms} px rms over ${r.lens.views} views (${r.model}), corrects up to ${r.distortion.maxShiftPx} px at the edges, fov ${r.fov}°. ${r.applied ? 'Applied: frames are undistorted now. Landmarks were moved with it; run pm calibrate again.' : 'Not applied (--dry-run).'}`, ...r.warnings.map((w) => `  ! ${w}`)].join('\n'));
+    }
+    if (sub === 'reset') return out((await api('POST', '/api/lens/reset', { camera })) && 'Collected views dropped.');
+    if (sub === 'rm') {
+      const r = await api('DELETE', `/api/lens?camera=${encodeURIComponent(camera)}`);
+      return out(r.removed ? 'Lens removed; frames are no longer undistorted.' : 'No lens to remove.');
+    }
+    throw new Error('Usage: lens [capture | solve | reset | rm]');
   },
   mode: async ([sub, ...args]) => {
     const show = (m) => {

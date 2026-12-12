@@ -38,6 +38,10 @@ saved with the workspace, and agents read it (`pm mode`) before a run and follow
 | Max effort | Full 3D model of every object, calibrated and measured to millimeters. Most accurate, slow. |
 | Fast agent | The same tools with simple shapes and a fixed time / round budget (set next to the dropdown); then the agent hands over what is left. |
 
+Every mode benefits from a one-time **webcam lens calibration** with a printed checkerboard
+(`pm lens capture`, `pm lens solve`; see AGENTS.md, "Lens calibration"): afterwards the app works on
+undistorted frames and knows the camera's field of view exactly.
+
 ## Run it
 
 Needs [Node.js](https://nodejs.org) 22.12 or newer (24 LTS recommended; on Windows, [nvm-windows](https://github.com/coreybutler/nvm-windows) makes switching easy). Works on Windows, macOS and Linux.

@@ -19,6 +19,7 @@ const G3 = require('../../shared/geometry');
 const img = require('./image');
 const G = require('./graycode');
 const M = require('./math');
+const LENS = require('./lens');
 const { fovRangeFromThrowRatio, roundView } = require('./solve');
 const { httpError, normalizeShape } = require('../state');
 
@@ -116,7 +117,9 @@ function createCalibrator(store, io) {
     const captureMs = Date.now() - t0;
     const views = Object.entries(captured.frames).map(([id, frames]) => {
       const cc = store.cameraCalibration(id);
-      return { id, frames, landmarks: cc.landmarks, previous: cc.camera };
+      // With a calibrated lens the frames are undistorted and the camera's fov is known.
+      const ideal = cc.lens && frames.all ? LENS.idealCamera(cc.lens, frames.all.width, frames.all.height) : null;
+      return { id, frames, landmarks: cc.landmarks, previous: cc.camera, ...(ideal ? { fov: ideal.fov } : {}) };
     });
     let result;
     try {

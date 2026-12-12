@@ -155,4 +155,4 @@ function crop(img, r) {
   return { width: W, height: H, data: out };
 }
 
-module.exports = { encodePNG, copyImage, line, circle, cross, text, grid, resize, crop };
+module.exports = { encodePNG, copyImage, plot, line, circle, cross, text, grid, resize, crop };

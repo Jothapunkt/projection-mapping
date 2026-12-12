@@ -340,7 +340,7 @@ function render() {
     state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible, x.group, x.mask]),
     (state.groups || []).map((g) => g.id), state.settings.solo, state.html,
     calibCamera, state.calibration.cameras.map((c) => [c.id, c.landmarks.map((l) => l.point)]), cameraDeviceOptions.length,
-    state.mapping.mode,
+    state.mapping.mode, !!state.calibration.lens, state.calibration.cameras.map((c) => !!c.lens),
   ]);
   renderShapeList();
   if (key !== structureKey) {
@@ -547,8 +547,8 @@ canvas.addEventListener('pointerup', (e) => {
 function showView(v) {
   view = v;
   document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x.dataset.view === v));
-  $('webcamLarge').style.display = view === 'webcam' && calibCamera === 'main' ? 'block' : 'none';
-  $('cameraImg').style.display = view === 'webcam' && calibCamera !== 'main' ? 'block' : 'none';
+  $('webcamLarge').style.display = view === 'webcam' && !stillView() ? 'block' : 'none';
+  $('cameraImg').style.display = view === 'webcam' && stillView() ? 'block' : 'none';
   $('webcamMarks').style.display = view === 'webcam' ? 'block' : 'none';
   canvas.style.display = view === 'webcam' ? 'none' : 'block';
   controls.enabled = view === 'orbit';
@@ -860,19 +860,28 @@ async function grabWebcamRaw({ maxWidth = 0, deviceId } = {}) {
 
 // Lock exposure and white balance during a calibration (best effort; not every camera supports it).
 let savedConstraints = null;
-async function lockWebcam({ lock }) {
+// A lock the user asked for (pm webcam lock on) stays until they release it; calibration runs
+// lock and unlock around themselves without releasing it.
+let stickyLock = false;
+async function lockWebcam({ lock, sticky = false }) {
   const track = stream && stream.getVideoTracks()[0];
-  if (!track || !track.getCapabilities) return { locked: false };
+  if (sticky) stickyLock = !!lock;
+  else if (!lock && stickyLock) return { locked: true, sticky: true };
+  if (!track || !track.getCapabilities) return { locked: false, reason: track ? 'this camera reports no controls' : 'the webcam is not running' };
   const caps = track.getCapabilities();
   if (lock) {
+    if (savedConstraints) return { locked: true, sticky: stickyLock };
     savedConstraints = track.getConstraints();
     const adv = {};
     if (caps.exposureMode?.includes('manual')) adv.exposureMode = 'manual';
     if (caps.whiteBalanceMode?.includes('manual')) adv.whiteBalanceMode = 'manual';
     if (caps.focusMode?.includes('manual')) adv.focusMode = 'manual';
-    if (!Object.keys(adv).length) return { locked: false };
+    if (!Object.keys(adv).length) {
+      savedConstraints = null;
+      return { locked: false, reason: 'This camera does not offer manual exposure, white balance or focus here. Lock them in the camera\'s own software.' };
+    }
     await track.applyConstraints({ ...savedConstraints, advanced: [adv] }).catch(() => {});
-    return { locked: true };
+    return { locked: true, sticky: stickyLock, locks: Object.keys(adv) };
   }
   if (savedConstraints) {
     const adv = {};
@@ -913,6 +922,9 @@ let calibPoints = [];
 let pickPoint = '';
 let calibCamera = 'main'; // which camera's landmarks are edited and shown in the Webcam view
 let newCamUrl = '';
+// Extra cameras, and any camera with a calibrated lens (shown undistorted, as the calibration sees
+// it), are shown as refreshed still frames instead of the live video.
+const stillView = () => calibCamera !== 'main' || !!camCal().lens;
 const camCal = () => (calibCamera === 'main' ? state.calibration : state.calibration.cameras.find((c) => c.id === calibCamera) || state.calibration);
 let lastCalib = null;
 let calibBusy = false;
@@ -958,6 +970,12 @@ function renderCalibPanel() {
           render();
           showView('webcam');
         } }, h('span', {}, label), id !== 'main' ? h('button', { onclick: (e) => { e.stopPropagation(); pm.call('removeCamera', id); } }, '×') : null))),
+    (() => {
+      const l = camCal().lens;
+      return h('div', { class: 'muted small' }, l
+        ? `Lens (${calibCamera}): calibrated, ${l.rms} px rms over ${l.views || '?'} views, ${Math.round((l.coverage || 0) * 100)}% of the image covered. Frames are undistorted.`
+        : `Lens (${calibCamera}): not calibrated. Print a checkerboard and run "pm lens capture --count 15" (see AGENTS.md), then "pm lens solve".`);
+    })(),
     h('div', { class: 'row' },
       h('select', { id: 'newCamDevice' }, h('option', { value: '' }, '+ Add webcam…'), ...cameraDeviceOptions.map((d) => h('option', { value: d.deviceId }, d.label))),
     ),
@@ -1008,7 +1026,7 @@ async function runCalibration(apply) {
 // Landmark markers over the large webcam view, and click to place one.
 const markCanvas = $('webcamMarks');
 function videoRect() {
-  const extra = calibCamera !== 'main';
+  const extra = stillView();
   const big = extra ? $('cameraImg') : $('webcamLarge');
   const r = $('viewport').getBoundingClientRect();
   const vw = (extra ? big.naturalWidth : big.videoWidth) || 16;
@@ -1057,7 +1075,7 @@ setInterval(drawMarks, 250);
 // Extra cameras are shown as frequently refreshed still frames.
 let camBusy = false;
 setInterval(async () => {
-  if (view !== 'webcam' || calibCamera === 'main' || camBusy) return;
+  if (view !== 'webcam' || !stillView() || camBusy) return;
   camBusy = true;
   try {
     $('cameraImg').src = await pm.cameraFrame(calibCamera);

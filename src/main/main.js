@@ -8,6 +8,7 @@ const { SceneStore } = require('./state');
 const { MediaLibrary } = require('./media');
 const { createApiServer } = require('./api');
 const { createCalibrator } = require('./calib/runner');
+const { createLensCalibrator, createUndistorter } = require('./calib/lenscal');
 const { WorkspaceManager, EXTENSION } = require('./workspace');
 const { createHtmlHost } = require('./html');
 const { startPhoneServer } = require('./phone');
@@ -533,6 +534,25 @@ async function grabRaw({ maxWidth = 0, camera = 'main' } = {}) {
   return { width: f.width, height: f.height, data: new Uint8ClampedArray(f.data.buffer || f.data, f.data.byteOffset || 0, f.width * f.height * 4) };
 }
 
+// Frames of a camera with a calibrated lens (pm lens) are undistorted before anything measures them.
+const undistort = createUndistorter((camera) => {
+  try {
+    return store.cameraCalibration(camera).lens || null;
+  } catch {
+    return null;
+  }
+});
+const hasLens = (camera = 'main') => {
+  try {
+    return !!store.cameraCalibration(camera).lens;
+  } catch {
+    return false;
+  }
+};
+async function grabFrame(opts = {}) {
+  return undistort(await grabRaw(opts), opts.camera || 'main');
+}
+
 async function cameraSize(camera = 'main') {
   if (OPTS.simCamera) return { width: simulation(camera).width, height: simulation(camera).height };
   const src = cameraSource(camera);
@@ -544,12 +564,14 @@ async function cameraSize(camera = 'main') {
 const calibrator = createCalibrator(store, {
   outputSize: () => requestRenderer(outputWin, 'calib:size', {}),
   showPattern,
-  grabFrame: grabRaw,
+  grabFrame,
   webcamSize: (camera) => cameraSize(camera),
   lockExposure: (lock) => (OPTS.simCamera ? Promise.resolve() : requestRenderer(configWin, 'webcam:lock', { lock })),
   // Meshes measured from a scan are saved as models in the media folder.
   saveModel: (name, buffer) => media.save(name, buffer, { overwrite: true }),
 });
+
+const lensCalibrator = createLensCalibrator(store, { grabRaw });
 
 // Drawing overlay in projector image coordinates (pm overlay): { mode: 'over'|'replace', background, items }
 let drawing = { mode: 'over', background: '#000000', items: [] };
@@ -613,7 +635,7 @@ const services = {
     img = resizeImage(img, maxWidth);
     return format === 'jpeg' ? { type: 'image/jpeg', buffer: img.toJPEG(quality) } : { type: 'image/png', buffer: img.toPNG() };
   },
-  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null, diff = false, gain = 1, settle = 0, camera = 'main' } = {}) {
+  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null, diff = false, gain = 1, settle = 0, camera = 'main', raw = false } = {}) {
     if (settle > 0) await new Promise((r) => setTimeout(r, Math.min(5000, settle)));
     if (diff) {
       // Projection on minus projection off: only the projected light remains.
@@ -624,11 +646,11 @@ const services = {
       await requestRenderer(outputWin, 'calib:show', { width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] });
       patternSpec = { width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] };
       await wait();
-      const off = await grabRaw({ camera });
+      const off = await grabFrame({ camera });
       patternSpec = prev;
       await requestRenderer(outputWin, 'calib:show', prev);
       await wait();
-      const on = await grabRaw({ camera });
+      const on = await grabFrame({ camera });
       const data = new Uint8ClampedArray(on.data.length);
       for (let i = 0; i < data.length; i += 4) {
         for (let k = 0; k < 3; k++) data[i + k] = (on.data[i + k] - off.data[i + k]) * gain;
@@ -640,9 +662,9 @@ const services = {
       const png = image.encodePNG(f);
       return format === 'png' ? { type: 'image/png', buffer: png } : { type: 'image/jpeg', buffer: nativeImage.createFromBuffer(png).toJPEG(quality) };
     }
-    if (OPTS.simCamera || (camera && camera !== 'main')) {
+    if (OPTS.simCamera || (camera && camera !== 'main') || (hasLens(camera) && !raw)) {
       const image = require('./calib/image');
-      let f = await grabRaw({ camera });
+      let f = raw ? await grabRaw({ camera }) : await grabFrame({ camera });
       if (crop) f = image.crop(f, crop);
       f = image.resize(f, maxWidth);
       const png = image.encodePNG(f);
@@ -652,6 +674,9 @@ const services = {
     return dataUrlToResult(dataUrl);
   },
   calibrator,
+  lens: lensCalibrator,
+  // Lock (or release) the main webcam's exposure, white balance and focus until changed again.
+  lockWebcam: (lock) => requestRenderer(configWin, 'webcam:lock', { lock: !!lock, sticky: true }),
   overlay: overlayService,
   // HTML sources (live web pages on faces); created when the app is ready.
   get html() {

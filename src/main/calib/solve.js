@@ -35,7 +35,7 @@ function findDots(frames, layout, opts = {}) {
 }
 
 /** Solve the webcam view from landmarks [{ point, x, y }] (pixels in a width x height frame). */
-function solveCamera(state, landmarks, width, height, { previous } = {}) {
+function solveCamera(state, landmarks, width, height, { previous, fov = null } = {}) {
   const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
   const used = landmarks.filter((l) => named.has(l.point));
   const unknown = landmarks.filter((l) => !named.has(l.point)).map((l) => l.point);
@@ -60,7 +60,10 @@ function solveCamera(state, landmarks, width, height, { previous } = {}) {
       { status: 400 }
     );
   }
-  const free = n >= 5 ? [...CAMERA_POSE, 'fov'] : CAMERA_POSE;
+  // fov: known from a lens calibration (undistorted frames: centered, no lens shift). Then only the
+  // pose is solved.
+  const free = fov ? CAMERA_POSE : n >= 5 ? [...CAMERA_POSE, 'fov'] : CAMERA_POSE;
+  if (fov) for (const c of candidates) Object.assign(c, { fov, lensShift: { x: 0, y: 0 } });
   let best = null;
   for (const c of candidates) {
     let v = M.refineView(c, P3, P2, { free: CAMERA_POSE }).view;
@@ -105,7 +108,7 @@ function prepareView(state, layout, v, options, warnings) {
   // Snap clicked landmarks to the nearest image corner (default radius: 1.2% of the image width).
   const snap = options.snap === false ? 0 : options.snap === true || options.snap === undefined ? 0.012 * cw : Number(options.snap);
   if (snap > 0) lms = snapLandmarks(frames.white, lms, snap);
-  const camera = solveCamera(state, lms, cw, ch, { previous: v.previous });
+  const camera = solveCamera(state, lms, cw, ch, { previous: v.previous, fov: v.fov || null });
   if (camera.unknown.length) warnings.push(`${label}: unknown landmark names ignored: ${camera.unknown.join(', ')}`);
   if (camera.stats.rms > 0.01 * Math.hypot(cw, ch)) {
     warnings.push(`${label}: landmarks fit poorly (rms ${camera.stats.rms} px). Check the landmark with the largest errorPx, or the shape sizes.`);
@@ -127,7 +130,7 @@ function prepareView(state, layout, v, options, warnings) {
     pairs.push({ id: b.id, view: v.id, cam: { x: b.x, y: b.y }, world: hit.point, proj: { x: d.x, y: d.y }, surface: hit.surface });
   }
   const all = decoded.map((b) => ({ cam: { x: b.x, y: b.y }, proj: layout.dots[b.id] }));
-  return { id: v.id, dots, camera, lms, pairs, all };
+  return { id: v.id, dots, camera, lms, pairs, all, fixedFov: !!v.fov };
 }
 
 /**
@@ -430,7 +433,9 @@ function jointRefine({ state, prepared, pairs, inliers, view, free, fovRange }) 
     return { pv, L, used, planes, epiUse, sigmaL: 3 * Math.max(1, pv.camera.stats.rms || 1) };
   });
   const camFreeBase = [...CAMERA_POSE, 'fov'].map((n) => M.PARAMS.indexOf(n));
-  const idx = [...per.flatMap((_, k) => camFreeBase.map((i) => i + 9 * k)), ...free.map((n) => M.PARAMS.indexOf(n) + 9 * K)];
+  const camPoseOnly = CAMERA_POSE.map((n) => M.PARAMS.indexOf(n));
+  // A camera with a calibrated lens has a known fov: only its pose is refined.
+  const idx = [...per.flatMap((c, k) => (c.pv.fixedFov ? camPoseOnly : camFreeBase).map((i) => i + 9 * k)), ...free.map((n) => M.PARAMS.indexOf(n) + 9 * K)];
   const x0 = [...per.flatMap((c) => M.toVec(c.pv.camera.view)), ...M.toVec(view)];
   const steps = [...per.flatMap(() => M.STEPS), ...M.STEPS];
   const residuals = (x) => {
