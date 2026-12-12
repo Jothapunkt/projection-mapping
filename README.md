@@ -154,6 +154,24 @@ exposure if your camera software allows it. From the command line: `pm calibrate
    view helps when you can't see the objects from your desk.
 4. Turn the test pattern off and assign colors or media to faces.
 
+## HTML on faces
+
+Faces can show live web pages: a URL, an HTML file or inline markup, animated and scripted, rendered
+in hidden offscreen browser windows (one per source, shared by every face that shows it). Other
+applications can push content into them through the API or CLI:
+
+```sh
+node bin/pm.js html set clock https://example.com/clock --on box1:front,top   # a URL on two faces
+node bin/pm.js html set score scoreboard.html fps=10 --on cyl1:side           # a local HTML file
+node bin/pm.js html set hi --markup "<h1 style='color:white'>Hello</h1>" transparent=true --on box1:right
+node bin/pm.js html send score '{"home": 3, "away": 1}'     # page gets a "message" event
+node bin/pm.js html content hi "<h1>Updated</h1>"           # replace the body live
+node bin/pm.js html                                         # status, errors, console messages
+```
+
+A wide page can wrap around an object with face regions (`region=x,y,w,h`). Details: docs/API.md,
+"HTML on faces". Pages are sandboxed and cannot call the app's API.
+
 ## CLI
 
 ```sh
@@ -175,7 +193,8 @@ node bin/pm.js save shows/shelf.pmws   # save the workspace; pm open / pm recent
 ```
 src/main/main.js        Electron main process: windows, displays, IPC, services
 src/main/state.js       Scene model, validation, undo/redo, autosave
-src/main/media.js       Media library (images, GIFs, videos, 3D models)
+src/main/media.js       Media library (images, GIFs, videos, 3D models, HTML files)
+src/main/html.js        HTML sources: offscreen pages, frames to the windows, message/eval/input
 src/shared/geometry.js  Shape meshes and OBJ/STL/PLY/GLB parsers, shared by main and renderer
 src/main/workspace.js   Workspace files: save / open / recent list
 src/main/api.js         HTTP API

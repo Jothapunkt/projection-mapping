@@ -24,8 +24,9 @@ Scene
                                      Set values by dotted path, e.g. set box1 position.x=0.12 rotation.y=30
   nudge <id|projector> k=delta ..    Add to numeric values, e.g. nudge projector rotation.x=-0.5 position.z=0.01
   rm <id>                            Remove a shape
-  face <id> <face|all|a,b> <color #rrggbb | media FILE [fit=cover] | off> [k=v ...]
+  face <id> <face|all|a,b> <color #rrggbb | media FILE [fit=cover] | html SOURCE | off> [k=v ...]
                                      Set face content, e.g. face cyl1 side media cat.gif fit=cover
+                                     region=x,y,w,h shows part of the image or page (0..1 from top left)
   undo | redo                        Step through change history
 
 Workspaces (shapes, projector, calibration, settings and media references in one .pmws file)
@@ -64,6 +65,25 @@ Media
   media                              List media files
   media add <file> [file ...]        Upload images, GIFs or videos
   media rm <name>                    Delete a media file
+
+HTML on faces (live web pages: animated, scripted, interactive; one page per source, any number of faces)
+  html                               List sources: where they are shown, fps, errors, console messages
+  html set <id> <URL | FILE | -> [k=v ...] [--on shape:face,face ...]
+                                     Create or change a source. URL = http(s)://..., FILE = an .html file
+                                     (path, or a name in the media folder), "-" = markup from stdin,
+                                     or --markup "<h1>Hi</h1>". k=v: width= height= (px, default 1280x720)
+                                     fps= (30) zoom= (1) transparent=true audio=true.
+                                     --on box1:front,top --on cyl1:all  shows it there (same undo step)
+  html show <id> <shape> <face|all|a,b> [fit=cover rotation=90 region=x,y,w,h]
+                                     Show a source on faces (same as: face <shape> <faces> html <id>)
+  html send <id> <json|text>         Deliver a message to the page (window "message" event, e.data)
+  html content <id> <markup|-> [--selector CSS]  Replace an element's innerHTML (default body) live
+  html eval <id> "<js>"              Run JavaScript in the page and print the result
+  html input <id> click X Y | move X Y | down X Y | up X Y | scroll DX DY [X Y] | key KEY | type "text"
+                                     Input in page pixels (or u=0.5 v=0.5 as fractions)
+  html frame <id> [file] [--max-width N]   Save what the page shows now as PNG
+  html reload <id>                   Reload the page
+  html rm <id> [id ...] | html clear Remove sources (faces showing them go back to their color)
 
 Feedback loop images (default folder: ./captures)
   screenshot [file] [--max-width N] [--jpeg] [--crop x,y,w,h]   Save what the projector output shows
@@ -169,7 +189,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
+const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -177,9 +197,11 @@ for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a.startsWith('--')) {
     const [k, v] = a.slice(2).split('=');
-    if (v !== undefined) opts[k] = v;
-    else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--') && VALUE_OPTS.includes(k)) opts[k] = argv[++i];
-    else opts[k] = true;
+    let val = true;
+    if (v !== undefined) val = a.slice(3 + k.length);
+    else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--') && VALUE_OPTS.includes(k)) val = argv[++i];
+    if (k === 'on') (opts.on = opts.on || []).push(val);
+    else opts[k] = val;
   } else pos.push(a);
 }
 const BASE = (opts.url || process.env.PM_URL || 'http://127.0.0.1:7777').replace(/\/$/, '');
@@ -248,6 +270,15 @@ function kvPatch(pairs) {
     setPath(patch, pair.slice(0, i), parseValue(pair.slice(i + 1)));
   }
   return patch;
+}
+
+// region=x,y,w,h (fractions of the image from its top left) -> { x, y, width, height }
+function regionKv(o) {
+  if (typeof o.region === 'string') {
+    const [x, y, width, height] = o.region.split(',').map(Number);
+    o.region = { x, y, width, height };
+  }
+  return o;
 }
 
 const camQ = () => (opts.camera ? `?camera=${encodeURIComponent(opts.camera)}` : '');
@@ -352,14 +383,122 @@ const commands = {
   },
   rm: async ([id]) => out(await api('DELETE', `/api/shapes/${encodeURIComponent(id)}`)),
   face: async ([id, faces, kind, value, ...kv]) => {
-    if (!id || !faces || !kind) throw new Error('Usage: face <id> <face|all|a,b> <color #rrggbb | media FILE | off> [k=v ...]');
+    if (!id || !faces || !kind) throw new Error('Usage: face <id> <face|all|a,b> <color #rrggbb | media FILE | html SOURCE | off> [k=v ...]');
     const content = { kind };
     if (kind === 'color') content.color = value;
     else if (kind === 'media') content.media = value;
-    else if (kind !== 'off') throw new Error('Face kind must be color, media or off');
+    else if (kind === 'html') content.html = value;
+    else if (kind !== 'off') throw new Error('Face kind must be color, media, html or off');
     else if (value) kv.unshift(value);
-    Object.assign(content, kvPatch(kv));
+    Object.assign(content, regionKv(kvPatch(kv)));
     out(await api('POST', `/api/shapes/${encodeURIComponent(id)}/faces`, { faces: faces === 'all' ? 'all' : faces.split(','), content }));
+  },
+  html: async ([sub, id, ...args]) => {
+    const enc = encodeURIComponent(id || '');
+    const need = () => {
+      if (!id) throw new Error(`Usage: html ${sub} <id> ... (see pm help)`);
+    };
+    switch (sub || 'list') {
+      case 'list':
+      case 'ls': {
+        const list = await api('GET', '/api/html');
+        if (opts.json) return out(list);
+        if (!list.length) return out('No HTML sources. Add one with: pm html set <id> <URL | FILE | -> [--on shape:faces]');
+        for (const x of list) {
+          const what = x[x.kind];
+          out(`${x.id.padEnd(12)} ${x.kind.padEnd(6)} ${x.width}x${x.height} @${x.fps} fps${x.transparent ? ' transparent' : ''}  ${what.length > 70 ? what.slice(0, 70) + '…' : what}`);
+          out(`             ${x.on.length ? `on ${x.on.map((o) => `${o.shape}.${o.face}`).join(' ')}` : 'not shown'} · ${x.painting ? `painting ${x.paintFps} fps` : x.running ? 'paused' : 'not started'}${x.frameSize ? ` · frame ${x.frameSize.width}x${x.frameSize.height}` : ''}${x.title ? ` · "${x.title}"` : ''}`);
+          if (x.error) out(`             ! ${x.error}`);
+          for (const c of x.console.filter((c) => c.level === 'error' || c.level === 'warning' || c.level >= 2)) out(`             console ${c.level}: ${c.message} ${c.source}`);
+        }
+        return;
+      }
+      case 'get':
+        need();
+        return out(await api('GET', `/api/html/${enc}`));
+      case 'set': {
+        need();
+        const [src, ...kv] = args;
+        const body = kvPatch(src && src.includes('=') && !/^(https?|file):/i.test(src) ? [src, ...kv] : kv);
+        if (opts.markup) body.markup = String(opts.markup);
+        else if (src === '-') body.markup = fs.readFileSync(0, 'utf8');
+        else if (src && /^(https?|file):\/\//i.test(src)) body.url = src;
+        else if (src && !src.includes('=')) body.file = fs.existsSync(src) ? path.resolve(src) : src;
+        if (opts.on) {
+          body.on = {};
+          for (const o of opts.on) {
+            const [shape, faces = 'all'] = String(o).split(':');
+            body.on[shape] = faces === 'all' ? 'all' : faces.split(',');
+          }
+        }
+        const r = await api('PATCH', `/api/html/${enc}`, body);
+        return out(opts.json ? r : `${r.id}: ${r.kind} ${r[r.kind].length > 80 ? r[r.kind].slice(0, 80) + '…' : r[r.kind]} (${r.width}x${r.height} @${r.fps} fps)${r.on.length ? ` on ${r.on.map((o) => `${o.shape}.${o.face}`).join(' ')}` : ' (not shown yet: pm html show ' + r.id + ' <shape> <faces>)'}`);
+      }
+      case 'show': {
+        need();
+        const [shape, faces = 'all', ...kv] = args;
+        if (!shape) throw new Error('Usage: html show <id> <shape> <face|all|a,b> [fit=cover rotation=90 region=x,y,w,h]');
+        const content = { kind: 'html', html: id, ...regionKv(kvPatch(kv)) };
+        await api('POST', `/api/shapes/${encodeURIComponent(shape)}/faces`, { faces: faces === 'all' ? 'all' : faces.split(','), content });
+        return out(`${id} on ${shape} ${faces}`);
+      }
+      case 'send': {
+        need();
+        const raw = args.join(' ');
+        let data = raw;
+        try {
+          data = JSON.parse(raw);
+        } catch {}
+        await api('POST', `/api/html/${enc}/message`, data);
+        return out('Sent.');
+      }
+      case 'content': {
+        need();
+        const html = args[0] === '-' ? fs.readFileSync(0, 'utf8') : args.join(' ');
+        await api('POST', `/api/html/${enc}/content`, { html, selector: opts.selector || 'body' });
+        return out('Updated.');
+      }
+      case 'eval': {
+        need();
+        const r = await api('POST', `/api/html/${enc}/eval`, { code: args.join(' ') });
+        return out(r.result);
+      }
+      case 'input': {
+        need();
+        const [type, ...rest] = args;
+        const named = kvPatch(rest.filter((x) => x.includes('=')));
+        const nums = rest.filter((x) => !x.includes('='));
+        const body = { type, ...named };
+        if (type === 'key') body.key = nums[0];
+        else if (type === 'type') body.text = nums.join(' ');
+        else if (type === 'scroll') Object.assign(body, { dx: +nums[0] || 0, dy: +nums[1] || 0 }, nums.length > 2 ? { x: +nums[2], y: +nums[3] } : {});
+        else if (nums.length) Object.assign(body, { x: +nums[0], y: +nums[1] });
+        await api('POST', `/api/html/${enc}/input`, body);
+        return out('Done.');
+      }
+      case 'frame': {
+        need();
+        const file = args[0] || path.join('captures', `html-${id}-${stamp()}.png`);
+        const q = opts['max-width'] ? `?maxWidth=${opts['max-width']}` : '';
+        return out(await saveImage(`/api/html/${enc}/frame`, file, 'png', q));
+      }
+      case 'reload':
+        need();
+        await api('POST', `/api/html/${enc}/reload`);
+        return out('Reloading.');
+      case 'rm': {
+        need();
+        const removed = [];
+        for (const x of [id, ...args]) removed.push(...(await api('DELETE', `/api/html/${encodeURIComponent(x)}`)).removed);
+        return out(`Removed ${removed.join(', ')}.`);
+      }
+      case 'clear': {
+        const r = await api('DELETE', '/api/html');
+        return out(r.removed.length ? `Removed ${r.removed.join(', ')}.` : 'No HTML sources.');
+      }
+      default:
+        throw new Error('Usage: html [list | set | show | send | content | eval | input | frame | reload | rm | clear] (see pm help)');
+    }
   },
   undo: async () => out((await api('POST', '/api/undo')).ok ? 'Undone.' : 'Nothing to undo.'),
   redo: async () => out((await api('POST', '/api/redo')).ok ? 'Redone.' : 'Nothing to redo.'),
@@ -752,12 +891,25 @@ function lineToOp(line) {
       const content = { kind };
       if (kind === 'color') content.color = value;
       else if (kind === 'media') content.media = value;
+      else if (kind === 'html') content.html = value;
       else if (value) rest.unshift(value);
-      Object.assign(content, kvPatch(rest));
+      Object.assign(content, regionKv(kvPatch(rest)));
       return { op: 'faces', id, faces: faces === 'all' ? 'all' : faces.split(','), content };
     }
+    case 'html': {
+      // html set <id> <url|file> [k=v] and html rm <id> (markup: use a JSON batch file)
+      const [sid, src, ...more] = kv;
+      if (id === 'rm') return { op: 'removeHtml', id: sid };
+      if (id === 'set') {
+        const body = kvPatch(src && src.includes('=') && !/^(https?|file):/i.test(src) ? [src, ...more] : more);
+        if (src && /^(https?|file):\/\//i.test(src)) body.url = src;
+        else if (src && !src.includes('=')) body.file = fs.existsSync(src) ? path.resolve(src) : src;
+        return { op: 'html', id: sid, ...body };
+      }
+      throw new Error(`Batch html lines are "html set <id> <url|file> [k=v]" or "html rm <id>"; got "${line}"`);
+    }
     default:
-      throw new Error(`Batch lines support add, set, nudge, rm, face, mask and group; got "${line}"`);
+      throw new Error(`Batch lines support add, set, nudge, rm, face, mask, group and html; got "${line}"`);
   }
 }
 

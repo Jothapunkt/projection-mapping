@@ -42,6 +42,7 @@ function render() {
 media.onLoaded = () => rebuild();
 window.pm.onState((s) => {
   state = s;
+  media.html.sync((state.html || []).map((x) => x.id));
   rebuild();
 });
 window.pm.onMedia((list) => {

@@ -14,7 +14,7 @@ const PANEL_FACES = GEOMETRY.FACES.panel;
 const SHAPE_TYPES = GEOMETRY.SHAPE_TYPES;
 const ID_PREFIX = { cuboid: 'box', cylinder: 'cyl', panel: 'panel', sphere: 'sphere', wedge: 'wedge', lathe: 'lathe', extrusion: 'extr', mesh: 'mesh' };
 const ANCHORS = ['origin', 'center', 'bottom'];
-const FACE_KINDS = ['color', 'media', 'off'];
+const FACE_KINDS = ['color', 'media', 'html', 'off'];
 const FITS = ['stretch', 'cover', 'contain'];
 const PALETTE = ['#ff3b30', '#34c759', '#007aff', '#ffcc00', '#af52de', '#ff9500', '#5ac8fa', '#ff2d55'];
 
@@ -86,10 +86,81 @@ function normalizeFace(face, fallbackColor) {
   const kind = FACE_KINDS.includes(face.kind) ? face.kind : 'color';
   const out = { kind, color: color(face.color, fallbackColor) };
   if (typeof face.media === 'string' && face.media) out.media = face.media;
+  if (typeof face.html === 'string' && face.html) out.html = face.html; // id of an HTML source (state.html)
   out.fit = FITS.includes(face.fit) ? face.fit : 'stretch';
   out.rotation = num(face.rotation, 0); // degrees, rotates the image on the face
   out.brightness = Math.max(0, Math.min(1, num(face.brightness, 1)));
+  // Part of the image or page shown on this face: { x, y, width, height } as fractions of the
+  // image (0..1, from its top left). Lets one page or picture span several faces.
+  const rg = normalizeRegion(face.region);
+  if (rg) out.region = rg;
   return out;
+}
+
+function normalizeRegion(r) {
+  if (Array.isArray(r)) r = { x: r[0], y: r[1], width: r[2], height: r[3] };
+  if (!isObj(r)) return null;
+  const c = (v, d) => Math.max(0, Math.min(1, num(v, d)));
+  const out = { x: c(r.x, 0), y: c(r.y, 0), width: c(r.width, 1), height: c(r.height, 1) };
+  out.width = Math.max(0.001, Math.min(out.width, 1 - out.x));
+  out.height = Math.max(0.001, Math.min(out.height, 1 - out.y));
+  if (out.x === 0 && out.y === 0 && out.width === 1 && out.height === 1) return null;
+  return out;
+}
+
+// ---------- HTML sources: live web pages rendered offscreen and used as face textures ----------
+const HTML_KINDS = ['url', 'file', 'markup'];
+const HTML_ID = /^[\w.-]{1,64}$/;
+
+/** One HTML source. Exactly one of url / file / markup says what is shown. */
+function normalizeHtmlSource(src) {
+  src = isObj(src) ? src : {};
+  const clamp = (v, lo, hi, d) => Math.max(lo, Math.min(hi, num(v, d)));
+  let kind = HTML_KINDS.includes(src.kind) ? src.kind : null;
+  if (!kind || typeof src[kind] !== 'string') kind = HTML_KINDS.find((k) => typeof src[k] === 'string' && src[k]) || 'markup';
+  const out = {
+    id: String(src.id || ''),
+    name: typeof src.name === 'string' ? src.name : '',
+    kind,
+    [kind]: typeof src[kind] === 'string' ? src[kind] : '',
+    // Page size in CSS pixels (= texture pixels at zoom 1) and how often it is redrawn.
+    width: Math.round(clamp(src.width, 16, 4096, 1280)),
+    height: Math.round(clamp(src.height, 16, 4096, 720)),
+    fps: Math.round(clamp(src.fps, 1, 60, 30)),
+    // Page zoom (2 = everything twice as big on the same texture).
+    zoom: clamp(src.zoom, 0.25, 5, 1),
+    // Transparent page background: the face color shows through where the page is transparent.
+    transparent: !!src.transparent,
+    // Play the page's sound (muted by default).
+    audio: !!src.audio,
+  };
+  return out;
+}
+
+function htmlSourceList(list) {
+  const out = [];
+  for (const src of Array.isArray(list) ? list : []) {
+    const n = normalizeHtmlSource(src);
+    if (HTML_ID.test(n.id) && !out.some((x) => x.id === n.id)) out.push(n);
+  }
+  return out;
+}
+
+/**
+ * Which HTML sources are on screen right now: source id -> [{ shape, face }]. Hidden shapes, masks
+ * and the output modes that replace face content (test pattern, solo, blackout) don't count.
+ */
+function htmlUsage(state) {
+  const used = {};
+  const s = state.settings || {};
+  if (s.testPattern || s.solo || s.blackout) return used;
+  for (const sh of state.shapes) {
+    if (!sh.visible || sh.mask) continue;
+    for (const [face, f] of Object.entries(sh.faces)) {
+      if (f.kind === 'html' && f.html) (used[f.html] = used[f.html] || []).push({ shape: sh.id, face });
+    }
+  }
+  return used;
 }
 
 function normalizeShape(shape, index = 0) {
@@ -302,6 +373,7 @@ function normalizeState(s) {
     calibration: normalizeCalibration(s.calibration),
     groups,
     shapes,
+    html: htmlSourceList(s.html),
   };
 }
 
@@ -580,6 +652,67 @@ class SceneStore extends EventEmitter {
     return { removed: id };
   }
 
+  getHtml(id) {
+    const src = this.state.html.find((x) => x.id === id);
+    if (!src) throw httpError(404, `No HTML source "${id}" (sources: ${this.state.html.map((x) => x.id).join(', ') || 'none'})`);
+    return clone(src);
+  }
+
+  /**
+   * Create or change an HTML source. body: { url | file | markup, width, height, fps, zoom,
+   * transparent, audio, name, on }. Giving url, file or markup switches the source to it.
+   * `on`: { shapeId: "all" | ["front", ...] } shows the source on those faces (same undo step).
+   * With replace, fields not in body go back to their defaults.
+   */
+  setHtml(id, body = {}, { replace = false } = {}) {
+    id = String(id || '');
+    if (!HTML_ID.test(id)) throw httpError(400, 'An HTML source id may use letters, digits, ".", "_" and "-" (max 64)');
+    if (!isObj(body)) throw httpError(400, 'Body must be a JSON object');
+    const { on, id: _ignored, ...fields } = body;
+    const given = HTML_KINDS.filter((k) => typeof fields[k] === 'string');
+    if (given.length > 1) throw httpError(400, 'Give only one of url, file or markup');
+    if (fields.kind !== undefined && !HTML_KINDS.includes(fields.kind)) throw httpError(400, `kind must be ${HTML_KINDS.join(', ')}`);
+    if (typeof fields.url === 'string' && !/^(https?|file):\/\//i.test(fields.url)) throw httpError(400, 'url must start with http://, https:// or file://');
+    const existing = this.state.html.find((x) => x.id === id);
+    if (!existing && !given.length) throw httpError(400, `New HTML source "${id}" needs url, file or markup`);
+    let next = replace || !existing ? { ...fields } : deepMerge(existing, fields);
+    if (given.length) {
+      for (const k of HTML_KINDS) if (k !== given[0]) delete next[k];
+      next.kind = given[0];
+    }
+    next = normalizeHtmlSource({ ...next, id });
+    const list = existing ? this.state.html.map((x) => (x.id === id ? next : x)) : [...this.state.html, next];
+    if (on === undefined || on === null) {
+      this._commit({ ...this.state, html: list });
+      return this.getHtml(id);
+    }
+    // Faces too: one undo step for the source and where it is shown.
+    if (!isObj(on)) throw httpError(400, 'on must be { "shapeId": "all" | ["front", ...] }');
+    const work = new SceneStore(null);
+    work.state = clone({ ...this.state, html: list });
+    for (const [shape, faces] of Object.entries(on)) work.setFaces(shape, faces === 'all' ? 'all' : [].concat(faces), { kind: 'html', html: id });
+    this._commit(work.state);
+    return this.getHtml(id);
+  }
+
+  /** Remove HTML sources (all when ids is empty). Faces that showed them go back to their color. */
+  removeHtml(ids) {
+    ids = ids && [].concat(ids).length ? [].concat(ids) : this.state.html.map((x) => x.id);
+    ids.forEach((x) => this.getHtml(x));
+    const shapes = this.state.shapes.map((sh) => {
+      const faces = {};
+      for (const [k, f] of Object.entries(sh.faces)) {
+        if (f.kind === 'html' && ids.includes(f.html)) {
+          const { html, ...rest } = f;
+          faces[k] = { ...rest, kind: 'color' };
+        } else faces[k] = f;
+      }
+      return { ...sh, faces };
+    });
+    this._commit({ ...this.state, html: this.state.html.filter((x) => !ids.includes(x.id)), shapes });
+    return { removed: ids };
+  }
+
   /** Landmarks and solved pose of a camera ('main' = the config window's webcam). */
   cameraCalibration(id = 'main') {
     const c = this.state.calibration;
@@ -627,7 +760,8 @@ class SceneStore extends EventEmitter {
    * Apply many changes at once, as one undo step. Nothing is applied if any operation fails.
    * ops: [{ op: 'add', ...shape } | { op: 'patch', id, ...changes } | { op: 'remove', id }
    *       | { op: 'faces', id, faces, content } | { op: 'nudge', id, values: { 'position.x': 0.01 } }
-   *       | { op: 'projector', ...changes } | { op: 'settings', ...changes } | { op: 'calibration', ...changes }]
+   *       | { op: 'projector', ...changes } | { op: 'settings', ...changes } | { op: 'calibration', ...changes }
+   *       | { op: 'html', id, url|file|markup, ... } | { op: 'removeHtml', id }]
    * id may be 'projector' for nudge. Returns { applied, results, state }.
    */
   batch(ops) {
@@ -710,8 +844,15 @@ class SceneStore extends EventEmitter {
             work.removeGroup(id, { deleteShapes: !!rest.deleteShapes });
             results.push(id);
             break;
+          case 'html':
+            work.setHtml(id, rest.values || rest, { replace: !!rest.replace });
+            results.push(id);
+            break;
+          case 'removeHtml':
+            results.push(...work.removeHtml(id ? [id] : rest.ids || []).removed);
+            break;
           default:
-            throw httpError(400, `unknown op "${op}" (add, patch, remove, faces, nudge, projector, settings, calibration, group, patchGroup, removeGroup)`);
+            throw httpError(400, `unknown op "${op}" (add, patch, remove, faces, nudge, projector, settings, calibration, group, patchGroup, removeGroup, html, removeHtml)`);
         }
       } catch (err) {
         throw httpError(err.status || 400, `Operation ${i + 1} (${JSON.stringify(o).slice(0, 120)}): ${err.message}`);
@@ -754,6 +895,8 @@ module.exports = {
   worldShapes,
   shelfOps,
   normalizeShape,
+  normalizeHtmlSource,
+  htmlUsage,
   defaultState,
   deepMerge,
   facesFor,

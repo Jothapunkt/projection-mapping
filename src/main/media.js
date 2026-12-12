@@ -18,6 +18,10 @@ const TYPES = {
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
   '.mov': 'video/quicktime',
+  // Web pages for HTML sources (kind "file"). Keep them self-contained (inline CSS/JS, data: URLs)
+  // or reference other media files by name: they are loaded relative to the media folder.
+  '.html': 'text/html',
+  '.htm': 'text/html',
   // 3D models for mesh shapes (meters, Y up; see README "Shapes")
   '.obj': 'model/obj',
   '.stl': 'model/stl',
