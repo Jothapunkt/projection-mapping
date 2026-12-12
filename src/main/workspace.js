@@ -37,6 +37,8 @@ function mediaNames(state) {
     for (const f of Object.values(sh.faces)) if (f.media) names.add(f.media);
     if (sh.type === 'mesh' && sh.model) names.add(sh.model); // 3D model files travel like media
   }
+  // HTML files from the media library (a plain name, not a path) travel like media too.
+  for (const h of state.html || []) if (h.kind === 'file' && isLibraryName(h.file)) names.add(h.file);
   return [...names].sort();
 }
 
@@ -45,7 +47,10 @@ function renameMedia(state, renames) {
     for (const f of Object.values(sh.faces)) if (f.media && renames[f.media]) f.media = renames[f.media];
     if (sh.model && renames[sh.model]) sh.model = renames[sh.model];
   }
+  for (const h of state.html || []) if (h.kind === 'file' && renames[h.file]) h.file = renames[h.file];
 }
+
+const isLibraryName = (f) => typeof f === 'string' && !!f && !/[\\/:]/.test(f);
 
 function sameFile(a, b) {
   try {

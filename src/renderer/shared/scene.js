@@ -166,10 +166,87 @@ class ModelEntry {
 
 const isModelName = (name) => G.MODEL_EXTENSIONS.includes(String(name).split('.').pop().toLowerCase());
 
+// ---------------------------------------------------------------------------------------------
+// HTML sources: frames painted by the main process's offscreen pages (BGRA, top row first).
+// One texture per source, shared by every face that shows it.
+// ---------------------------------------------------------------------------------------------
+class HtmlEntry {
+  constructor(id) {
+    this.id = id;
+    this.texture = null;
+    this.aspect = 1;
+    this.html = true;
+  }
+
+  frame({ width, height, rect, data }) {
+    const src = data instanceof Uint8Array ? data : new Uint8Array(data);
+    let resized = false;
+    if (!this.texture || this.texture.image.width !== width || this.texture.image.height !== height) {
+      if (rect) return false; // a partial frame before a full one: wait for the next full frame
+      if (this.texture) this.texture.dispose();
+      this.texture = new THREE.DataTexture(new Uint8Array(width * height * 4), width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
+      this.texture.colorSpace = THREE.NoColorSpace;
+      this.texture.generateMipmaps = false;
+      this.texture.minFilter = THREE.LinearFilter;
+      this.texture.magFilter = THREE.LinearFilter;
+      this.aspect = width / height;
+      resized = true;
+    }
+    const dst = this.texture.image.data;
+    if (!rect) dst.set(src.subarray(0, dst.length));
+    else {
+      // Copy the changed rectangle row by row.
+      const rowBytes = rect.width * 4;
+      for (let r = 0; r < rect.height; r++) dst.set(src.subarray(r * rowBytes, (r + 1) * rowBytes), ((rect.y + r) * width + rect.x) * 4);
+    }
+    this.texture.needsUpdate = true;
+    return resized;
+  }
+
+  dispose() {
+    if (this.texture) this.texture.dispose();
+  }
+}
+
+export class HtmlCache {
+  constructor() {
+    this.entries = new Map();
+    this.onLoaded = null; // called when a source gets its first frame or changes size
+    if (window.pm && window.pm.onHtmlFrame) {
+      window.pm.onHtmlFrame((f) => {
+        const e = this.get(f.id);
+        const changed = e.frame(f);
+        window.pm.htmlAck(f.id);
+        if (changed && this.onLoaded) this.onLoaded(f.id);
+      });
+    }
+  }
+
+  get(id) {
+    if (!id) return null;
+    let e = this.entries.get(id);
+    if (!e) this.entries.set(id, (e = new HtmlEntry(id)));
+    return e;
+  }
+
+  /** Drop sources that are no longer in the scene. */
+  sync(ids) {
+    for (const [id, e] of this.entries) {
+      if (!ids.includes(id)) {
+        e.dispose();
+        this.entries.delete(id);
+      }
+    }
+  }
+}
+
 export class MediaCache {
   constructor(apiBase) {
     this.apiBase = apiBase;
     this.entries = new Map();
+    // Live HTML sources travel with the media (buildShapes gets both through this object).
+    this.html = new HtmlCache();
+    this.html.onLoaded = (id) => this.onLoaded && this.onLoaded(id);
     this.version = 0; // bumps when something finishes loading, so the scene can rebuild
     this.onLoaded = null;
   }
@@ -287,12 +364,21 @@ const FRAG = /* glsl */ `
   uniform bool uHasMap;
   uniform bool uContain;
   uniform float uBrightness;
+  uniform vec4 uRegion; // part of the image on this face: x, y (from the bottom left), width, height
+  uniform bool uHtml;   // HTML frame: BGRA, top row first, premultiplied alpha over the face color
   varying vec2 vUv;
   void main() {
     vec3 c = uColor;
     if (uHasMap) {
       bool outside = vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0;
-      c = (uContain && outside) ? vec3(0.0) : texture2D(uMap, vUv).rgb;
+      vec2 st = uRegion.xy + clamp(vUv, 0.0, 1.0) * uRegion.zw;
+      if (uHtml) {
+        vec4 t = texture2D(uMap, vec2(st.x, 1.0 - st.y)).bgra;
+        c = t.rgb + uColor * (1.0 - t.a);
+      } else {
+        c = texture2D(uMap, st).rgb;
+      }
+      if (uContain && outside) c = vec3(0.0);
     }
     gl_FragColor = vec4(c * uBrightness, 1.0);
   }`;
@@ -317,6 +403,8 @@ function makeFaceMaterial(shape, face, faceIndex, settings, media, mesh = null) 
     uContain: { value: false },
     uBrightness: { value: 1 },
     uUvTransform: { value: new THREE.Matrix3() },
+    uRegion: { value: new THREE.Vector4(0, 0, 1, 1) },
+    uHtml: { value: false },
   };
   const solo = settings.solo;
   if (shape.mask) {
@@ -335,11 +423,14 @@ function makeFaceMaterial(shape, face, faceIndex, settings, media, mesh = null) 
   } else {
     uniforms.uColor.value = hexToVec3(f.color);
     uniforms.uBrightness.value = f.brightness ?? 1;
-    const entry = f.kind === 'media' ? media.get(f.media) : null;
+    const entry = f.kind === 'media' ? media.get(f.media) : f.kind === 'html' && media.html ? media.html.get(f.html) : null;
     if (entry && entry.texture) {
       uniforms.uMap.value = entry.texture;
       uniforms.uHasMap.value = true;
-      let ia = entry.aspect || 1;
+      uniforms.uHtml.value = !!entry.html;
+      const rg = f.region;
+      if (rg) uniforms.uRegion.value.set(rg.x, 1 - rg.y - rg.height, rg.width, rg.height);
+      let ia = (entry.aspect || 1) * (rg ? rg.width / rg.height : 1);
       const rot = ((f.rotation || 0) % 360 + 360) % 360;
       if (Math.abs(rot - 90) < 45 || Math.abs(rot - 270) < 45) ia = 1 / ia;
       let rx = 1;

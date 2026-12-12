@@ -231,6 +231,27 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     return store.setFaces(p.id, body.faces || 'all', body.content || {});
   });
 
+  // HTML sources: live web pages (URL, HTML file or inline markup) shown on faces.
+  // See docs/API.md, "HTML on faces".
+  route('GET', '/api/html', () => services.html.list());
+  route('DELETE', '/api/html', () => store.removeHtml([]));
+  route('GET', '/api/html/:id', (req, p) => services.html.status(p.id));
+  route('PUT', '/api/html/:id', async (req, p) => (store.setHtml(p.id, await readJson(req), { replace: true }), services.html.status(p.id)));
+  route('PATCH', '/api/html/:id', async (req, p) => (store.setHtml(p.id, await readJson(req)), services.html.status(p.id)));
+  route('DELETE', '/api/html/:id', (req, p) => store.removeHtml([p.id]));
+  // Live updates that don't touch the scene (no undo step, nothing saved):
+  route('POST', '/api/html/:id/message', async (req, p) => services.html.message(p.id, await readJson(req)));
+  route('POST', '/api/html/:id/content', async (req, p) => services.html.content(p.id, await readJson(req)));
+  route('POST', '/api/html/:id/eval', async (req, p) => services.html.eval(p.id, (await readJson(req)).code));
+  route('POST', '/api/html/:id/input', async (req, p) => services.html.input(p.id, await readJson(req)));
+  route('POST', '/api/html/:id/reload', (req, p) => services.html.reload(p.id));
+  route('GET', '/api/html/:id/frame', async (req, p, q) => {
+    let img = await services.html.frame(p.id);
+    const mw = q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0;
+    if (mw > 0 && img.getSize().width > mw) img = img.resize({ width: mw, quality: 'good' });
+    return q.get('format') === 'jpeg' ? { type: 'image/jpeg', buffer: img.toJPEG(85) } : png(img.toPNG());
+  });
+
   // Media library
   route('GET', '/api/media', () => media.list());
   // 3D models (mesh shapes) and the geometry of any shape
@@ -267,7 +288,8 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
       // Media files are served without a token so the renderer windows can load them as textures.
       if (req.method === 'GET' && url.pathname.startsWith('/media/')) {
         const { file, type } = media.resolve(decodeURIComponent(url.pathname.slice(7)));
-        return send(res, 200, fs.readFileSync(file), type);
+        // HTML files are served as text: a page on the API's origin could otherwise drive the API.
+        return send(res, 200, fs.readFileSync(file), type === 'text/html' ? 'text/plain; charset=utf-8' : type);
       }
 
       if (token) {

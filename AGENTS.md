@@ -281,11 +281,27 @@ pm calibrate                                        # uses every camera with 6+ 
   (low rms) with a wrong pose. Compare the projector pose against the run that used all cameras.
 - `--debug` writes one debug image per camera (`calibration-<time>-<id>.png`).
 
+## Content: HTML on faces
+
+After the mapping is done, faces can show live web pages (`pm help`, "HTML on faces"; docs/API.md).
+
+- One source per page, shown on any number of faces: `pm html set <id> <URL | FILE | -> [k=v] --on shape:faces`.
+  Use `--markup "<...>"` for short inline pages. Match `width`/`height` to the face's aspect (e.g. a
+  0.4 × 0.3 m panel: 1200x900) or use `fit=cover`; `pm geometry <shape>` gives face sizes.
+- To wrap one page around an object, make the page as wide as the faces together and give each face
+  a `region` (`pm html show <id> box1 front region=0,0,0.25,1`, next face `region=0.25,0,0.25,1`, ...).
+- Check a page without the projector: `pm html` (errors, console warnings, paint rate) and
+  `pm html frame <id>` (PNG of what it shows). Then `pm screenshot` for the mapped result.
+- For data that changes often, don't PATCH the source (that reloads the page and adds undo steps):
+  use `pm html send` (message event), `pm html content` (innerHTML) or `pm html eval`.
+- Pages are sandboxed: no API access, no camera/microphone, no popups. `pm html input` clicks, types
+  and scrolls in a page if it needs interaction.
+
 ## Saving the result
 
 Changes are autosaved, but save a finished or known-good mapping as a workspace so it can be restored:
 `pm workspace` shows the open one (and unsaved changes), `pm save` saves it again, `pm save <file.pmws>`
-saves a new one, `pm open <file|N>` / `pm recent` bring one back (`pm undo` reverts an open). Before a
+saves a new one (HTML sources included; HTML files in the media folder are copied with `--copy-media`), `pm open <file|N>` / `pm recent` bring one back (`pm undo` reverts an open). Before a
 risky experiment on a mapping the user is happy with, `pm save` first.
 
 ## Testing without hardware

@@ -31,6 +31,10 @@ contextBridge.exposeInMainWorld('pm', {
   onMedia: listen('pm:media'),
   onDisplays: listen('pm:displays'),
   onToast: listen('pm:toast'),
+  // Frames of HTML sources: { id, width, height, rect, data } (BGRA). Ack each one when taken.
+  onHtmlFrame: listen('pm:html:frame'),
+  htmlAck: (id) => ipcRenderer.send('pm:html:ack', id),
+  htmlReload: (id) => ipcRenderer.invoke('pm:html:reload', id),
   // Main process asks this window for something (webcam frame, screenshot) and waits for the answer.
   onRequest: (handler) => {
     ipcRenderer.on('pm:request', async (_e, { id, channel, payload }) => {

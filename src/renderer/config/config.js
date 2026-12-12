@@ -78,6 +78,7 @@ function jsonInput(get, set, attrs = {}) {
 }
 
 const isModel = (m) => m.type.startsWith('model/');
+const isHtml = (m) => m.type === 'text/html';
 
 const field = (label, ...controls) => h('div', { class: 'field' }, h('label', {}, label), h('div', { class: 'vec' }, controls));
 
@@ -168,14 +169,18 @@ function faceEditor(shape, face) {
   const f = () => selected()?.faces[face] || {};
   const set = (patch) => patchShape(shape.id, { faces: { [face]: patch } });
   const kind = shape.faces[face].kind;
-  const mediaOptions = [['', '— choose —'], ...mediaList.filter((m) => !isModel(m)).map((m) => [m.name, m.name])];
+  const mediaOptions = [['', '— choose —'], ...mediaList.filter((m) => !isModel(m) && !isHtml(m)).map((m) => [m.name, m.name])];
+  const htmlOptions = [['', '— choose —'], ...(state.html || []).map((x) => [x.id, `${x.id} · ${x.kind === 'url' ? x.url : x.kind === 'file' ? x.file : 'markup'}`])];
+  const textured = kind === 'media' || kind === 'html';
   return h('div', { class: 'face' },
     h('div', { class: 'face-title' }, FACE_LABELS[face] || face,
-      select([['color', 'Color'], ['media', 'Image / GIF / video'], ['off', 'Off (black)']], () => f().kind, (v) => set({ kind: v }))),
-    kind !== 'off' ? field(kind === 'media' ? 'Fallback' : 'Color', input('color', () => f().color, (v) => set({ color: v }))) : null,
+      select([['color', 'Color'], ['media', 'Image / GIF / video'], ['html', 'HTML (live page)'], ['off', 'Off (black)']], () => f().kind, (v) => set({ kind: v }))),
+    kind !== 'off' ? field(textured ? 'Fallback' : 'Color', input('color', () => f().color, (v) => set({ color: v }))) : null,
     kind === 'media' ? field('Media', select(mediaOptions, () => f().media, (v) => set({ media: v || null }))) : null,
-    kind === 'media' ? field('Fit', select([['stretch', 'Stretch'], ['cover', 'Cover (crop)'], ['contain', 'Contain (letterbox)']], () => f().fit, (v) => set({ fit: v }))) : null,
-    kind === 'media' ? field('Rotate (°)', input('number', () => f().rotation, (v) => set({ rotation: v }), { step: 90 })) : null,
+    kind === 'html' ? field('Page', select(htmlOptions, () => f().html, (v) => set({ html: v || null }))) : null,
+    kind === 'html' && !(state.html || []).length ? h('p', { class: 'muted small' }, 'No HTML sources yet: add one under "HTML sources" or with pm html set.') : null,
+    textured ? field('Fit', select([['stretch', 'Stretch'], ['cover', 'Cover (crop)'], ['contain', 'Contain (letterbox)']], () => f().fit, (v) => set({ fit: v }))) : null,
+    textured ? field('Rotate (°)', input('number', () => f().rotation, (v) => set({ rotation: v }), { step: 90 })) : null,
     kind !== 'off' ? field('Brightness', input('range', () => f().brightness, (v) => set({ brightness: parseFloat(v) }), { min: 0, max: 1, step: 0.01 })) : null,
     h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => pm.call('setFaces', shape.id, 'all', f()) }, 'Copy to all faces'))
   );
@@ -267,7 +272,7 @@ function renderMedia() {
   $('mediaList').replaceChildren(
     ...mediaList.map((m) => {
       const url = `${info.apiBase}/media/${encodeURIComponent(m.name)}`;
-      const thumb = isModel(m) ? h('div', { class: 'model-thumb' }, '3D') : m.type.startsWith('video/') ? h('video', { src: url, muted: true, autoplay: true, loop: true }) : h('img', { src: url });
+      const thumb = isModel(m) ? h('div', { class: 'model-thumb' }, '3D') : isHtml(m) ? h('div', { class: 'model-thumb' }, 'HTML') : m.type.startsWith('video/') ? h('video', { src: url, muted: true, autoplay: true, loop: true }) : h('img', { src: url });
       return h('div', { class: 'media-item', title: `${m.name} (${Math.round(m.bytes / 1024)} KB)` },
         thumb,
         h('div', { class: 'name' }, m.name),
@@ -277,6 +282,36 @@ function renderMedia() {
   if (!mediaList.length) $('mediaList').replaceChildren(h('p', { class: 'muted small' }, 'No media yet.'));
 }
 
+function renderHtmlSources() {
+  const list = state.html || [];
+  const used = {};
+  for (const sh of state.shapes) for (const [face, f] of Object.entries(sh.faces)) if (f.kind === 'html') (used[f.html] = used[f.html] || []).push(`${sh.id}.${face}`);
+  $('htmlList').replaceChildren(
+    ...list.map((x) => {
+      const what = x.kind === 'url' ? x.url : x.kind === 'file' ? x.file : `markup (${x.markup.length} chars)`;
+      return h('div', { class: 'row small', title: what },
+        h('b', {}, x.id),
+        h('span', { class: 'muted', style: 'flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap' }, ` ${what} · ${x.width}×${x.height} @${x.fps} fps · ${used[x.id] ? used[x.id].join(', ') : 'not shown'}`),
+        h('button', { class: 'small', title: 'Reload the page', onclick: () => pm.htmlReload(x.id) }, '↻'),
+        h('button', { class: 'small danger', title: 'Remove (faces showing it go back to their color)', onclick: () => pm.call('removeHtml', [x.id]) }, '×'));
+    })
+  );
+  if (!list.length) $('htmlList').replaceChildren(h('p', { class: 'muted small' }, 'No HTML sources yet.'));
+}
+
+$('addHtml').onclick = async () => {
+  const id = $('htmlId').value.trim();
+  const src = $('htmlSrc').value.trim();
+  if (!id || !src) return;
+  const body = /^(https?|file):\/\//i.test(src) ? { url: src } : /^([a-zA-Z]:[\\/]|\/)[^<]*\.html?$/i.test(src) || /^[\w .-]+\.html?$/i.test(src) ? { file: src } : { markup: src };
+  try {
+    await pm.call('setHtml', id, body);
+    $('htmlSrc').value = '';
+  } catch (err) {
+    $('viewHint').textContent = err.message;
+  }
+};
+
 // Rebuild panels only when their structure changes; otherwise just refresh values.
 let structureKey = '';
 function render() {
@@ -285,7 +320,7 @@ function render() {
     selectedId, s?.type, s && Object.values(s.faces).map((f) => f.kind),
     mediaList.map((m) => m.name), displayList.map((d) => [d.id, d.output]),
     state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible, x.group, x.mask]),
-    (state.groups || []).map((g) => g.id), state.settings.solo,
+    (state.groups || []).map((g) => g.id), state.settings.solo, state.html,
     calibCamera, state.calibration.cameras.map((c) => [c.id, c.landmarks.map((l) => l.point)]), cameraDeviceOptions.length,
   ]);
   renderShapeList();
@@ -297,6 +332,7 @@ function render() {
     renderCalibPanel();
     renderInspector();
     renderMedia();
+    renderHtmlSources();
   } else {
     refreshBindings();
   }
@@ -844,6 +880,7 @@ setInterval(async () => {
 // ---------------------------------------------------------------------------------------------
 pm.onState(async (s) => {
   state = s;
+  media.html.sync((state.html || []).map((x) => x.id));
   await refreshCalibPoints();
   if (selectedId && !state.shapes.some((x) => x.id === selectedId)) selectedId = state.shapes[0]?.id || null;
   render();

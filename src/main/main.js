@@ -9,6 +9,7 @@ const { MediaLibrary } = require('./media');
 const { createApiServer } = require('./api');
 const { createCalibrator } = require('./calib/runner');
 const { WorkspaceManager, EXTENSION } = require('./workspace');
+const { createHtmlHost } = require('./html');
 
 // ---------- options ----------
 function arg(name, fallback) {
@@ -46,6 +47,7 @@ require('./calib/meshcast').setModelDir(OPTS.mediaDir);
 const workspace = new WorkspaceManager({ store, media, file: path.join(OPTS.dataDir, 'workspaces.json') });
 let configWin = null;
 let outputWin = null;
+let html = null; // HTML source host (src/main/html.js)
 let outputDisplayId = null;
 
 // ---------- renderer request/response ----------
@@ -362,6 +364,7 @@ function createConfigWindow() {
     webPreferences,
   });
   configWin.loadFile(path.join(__dirname, '..', 'renderer', 'config', 'index.html'));
+  configWin.webContents.on('did-finish-load', () => html && html.resetWindow('config'));
   // Keep our title (workspace name) instead of the page's <title>.
   configWin.on('page-title-updated', (e) => e.preventDefault());
   handleHotkeys(configWin);
@@ -392,6 +395,7 @@ function createOutputWindow() {
   outputWin.loadFile(path.join(__dirname, '..', 'renderer', 'output', 'index.html'));
   // Restore the hand-toggled dot grid after the window (re)loads.
   outputWin.webContents.on('did-finish-load', () => {
+    if (html) html.resetWindow('output');
     setTimeout(() => {
       if (store.get().settings.dots && !calibrator.running) showPattern(null).catch(() => {});
       if (drawing.items.length || drawing.mode === 'replace') setDrawing(drawing).catch(() => {});
@@ -640,6 +644,11 @@ const services = {
   },
   calibrator,
   overlay: overlayService,
+  // HTML sources (live web pages on faces); created when the app is ready.
+  get html() {
+    if (!html) throw Object.assign(new Error('Not ready yet'), { status: 503 });
+    return html;
+  },
   simTruth: () => (OPTS.simCamera ? { ...simulation('main').truth, cameras: Object.fromEntries(['main', ...store.get().calibration.cameras.map((c) => c.id)].map((id) => [id, simulation(id).truth.camera])) } : null),
   cameraSize,
   async webcamDevicesAll() {
@@ -663,7 +672,7 @@ const services = {
 };
 
 // Methods the config window may call over IPC.
-const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
+const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
 
 ipcMain.handle('pm:info', () => ({
   apiBase: `http://${OPTS.host === '0.0.0.0' ? '127.0.0.1' : OPTS.host}:${OPTS.port}`,
@@ -716,7 +725,12 @@ ipcMain.handle('pm:workspace:command', (_e, cmd, arg) => {
 });
 ipcMain.handle('pm:output', (_e, opts) => setOutput(opts));
 
-store.on('change', (state) => broadcast('pm:state', state));
+store.on('change', (state) => {
+  broadcast('pm:state', state);
+  if (html) html.sync(state);
+});
+ipcMain.handle('pm:html:reload', (_e, id) => html && html.reload(id));
+ipcMain.on('pm:html:ack', (e, id) => html && html.ack(e.sender, id));
 
 // Keep the media list in the config window fresh when files are added through the API.
 const origSave = media.save.bind(media);
@@ -732,6 +746,14 @@ app.whenReady().then(async () => {
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'media'));
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media');
 
+  html = createHtmlHost({
+    store,
+    mediaDir: OPTS.mediaDir,
+    cacheDir: path.join(OPTS.dataDir, 'html-cache'),
+    apiPort: OPTS.port,
+    windows: () => ({ output: outputWin, config: configWin }),
+  });
+
   try {
     await createApiServer(services, { host: OPTS.host, port: OPTS.port, token: OPTS.token });
     console.log(`API listening on http://${OPTS.host}:${OPTS.port}/api`);
@@ -744,6 +766,7 @@ app.whenReady().then(async () => {
   buildMenu();
   createConfigWindow();
   createOutputWindow();
+  html.sync(store.get());
 
   const onDisplays = () => broadcast('pm:displays', displays());
   screen.on('display-added', onDisplays);
@@ -751,11 +774,15 @@ app.whenReady().then(async () => {
   screen.on('display-metrics-changed', onDisplays);
 });
 
-app.on('before-quit', () => store.saveNow());
+app.on('before-quit', () => {
+  store.saveNow();
+  if (html) html.dispose();
+});
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     store.saveNow();
     app.quit();
   });
 }
+// Hidden HTML source windows don't keep the app alive.
 app.on('window-all-closed', () => app.quit());

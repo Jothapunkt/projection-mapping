@@ -50,12 +50,14 @@ falls back to its default).
       "size": { "x": 0.3, "y": 0.3, "z": 0.3 },
       "faces": {
         "front": { "kind": "media", "media": "cat.gif", "fit": "cover", "color": "#ff0000", "rotation": 0, "brightness": 1 },
+        "right": { "kind": "html", "html": "clock", "fit": "cover", "region": { "x": 0, "y": 0, "width": 0.5, "height": 1 } },
         "top": { "kind": "color", "color": "#00ff00" },
         "back": { "kind": "off" }
       }
     },
     { "id": "cyl1", "type": "cylinder", "radius": 0.12, "height": 0.4, "segments": 64, "faces": { "side": {}, "top": {}, "bottom": {} } }
-  ]
+  ],
+  "html": [{ "id": "clock", "kind": "url", "url": "http://localhost:3000/clock", "width": 1280, "height": 720, "fps": 30 }]
 }
 ```
 
@@ -336,6 +338,77 @@ File format:
 }
 ```
 
+## HTML on faces
+
+Any web page can be the content of a face: a URL, an HTML file, or inline markup. Pages run live
+(animations, scripts, canvas, WebGL, video) in hidden offscreen browser windows; every painted frame
+becomes the texture of the faces that show it. One page per **source**, shared by all faces using it.
+Sources that are not on screen (hidden shape, mask, test pattern, solo, blackout) stop painting but keep
+running their scripts. A source starts the first time it is shown.
+
+A source in the scene (`state.html`, saved in workspaces):
+
+```json
+{ "id": "clock", "name": "", "kind": "url", "url": "http://localhost:3000/clock",
+  "width": 1280, "height": 720, "fps": 30, "zoom": 1, "transparent": false, "audio": false }
+```
+
+- Exactly one of `url` (http, https or file), `file` (an `.html` file: absolute path, or a name in the
+  media folder, which workspaces copy like media) or `markup` (inline HTML; relative links such as
+  `<img src="logo.png">` load from the media folder).
+- `width` × `height`: page size in CSS pixels = texture pixels (16–4096). `fps` (1–60): highest paint
+  rate; static pages only paint when something changes. `zoom` scales the page content.
+- `transparent`: transparent page background; the face's `color` shows through (premultiplied alpha).
+- `audio`: play the page's sound (muted by default).
+
+A face shows a source with `{ "kind": "html", "html": "clock", "fit": "cover", "rotation": 0 }`.
+`fit`, `rotation` and `brightness` work as for media; `color` is shown until the first frame arrives
+and through transparent parts. Any face (media too) can show only part of its image with
+`"region": { "x": 0.5, "y": 0, "width": 0.5, "height": 1 }` (fractions of the image from its top left),
+so one wide page can wrap around several faces of an object.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/html` | all sources with status: `on` (faces), `running`, `painting`, `loaded`, `paintFps`, `frameSize`, `title`, `pageUrl`, `error`, last `console` messages |
+| GET | `/api/html/:id` | one source with status |
+| PUT | `/api/html/:id` | create or replace: `{ url \| file \| markup, width, height, fps, zoom, transparent, audio, name, on }` (missing fields get defaults) |
+| PATCH | `/api/html/:id` | create or change only the given fields; giving `url`, `file` or `markup` switches to it |
+| DELETE | `/api/html/:id` | remove; faces that showed it go back to `kind: "color"` |
+| DELETE | `/api/html` | remove all sources |
+| POST | `/api/html/:id/message` | body = any JSON; the page gets a `message` event (`event.data`) |
+| POST | `/api/html/:id/content` | `{ "html": "<b>42</b>", "selector": "#score" }` sets an element's `innerHTML` (default `body`) |
+| POST | `/api/html/:id/eval` | `{ "code": "document.title" }` runs JavaScript in the page; returns `{ result }` (JSON values, promises awaited, 5 s limit) |
+| POST | `/api/html/:id/input` | `{ "type": "click", "x": 100, "y": 50 }` (page pixels, or `u`/`v` 0..1). Types: `move`, `click`, `down`, `up` (`button`: left/middle/right), `scroll` (`dx`, `dy`), `key` (`key`: `"Enter"`, `"a"`, ...), `type` (`text`) |
+| POST | `/api/html/:id/reload` | reload the page |
+| GET | `/api/html/:id/frame` | the page's current frame as PNG (`?maxWidth=`, `?format=jpeg`) |
+
+`on` in PUT/PATCH shows the source on faces in the same undo step: `{ "box1": ["front", "top"], "cyl1": "all" }`.
+Batch ops: `{ "op": "html", "id": "clock", "url": "..." }` and `{ "op": "removeHtml", "id": "clock" }`.
+
+**Live updates.** Changing a source (PUT/PATCH) is a scene change: undoable, saved, and the page
+reloads when its url/file/markup changes. For frequent updates from another application use
+`message`, `content` or `eval`, which don't touch the scene. The last `message` and each selector's
+last `content` are delivered again after a reload. A page can also keep its own WebSocket / SSE
+connection to your application.
+
+```js
+// In the page:
+window.addEventListener('message', (e) => { document.getElementById('score').textContent = e.data.score; });
+```
+```sh
+curl -X POST localhost:7777/api/html/scoreboard/message -H 'Content-Type: application/json' -d '{"score": 3}'
+```
+
+**Sandbox.** Pages run with Chromium's sandbox and context isolation, no Node.js and no preload, in
+their own session (`persist:pm-html`: cookies and localStorage persist between runs, separate from the
+app). Permission requests (camera, microphone, notifications, ...) are denied, popups are blocked, and
+requests to the app's own API are blocked (`/media/` files are allowed). Remote pages can't read local
+files. `eval`, `input` and the rest of the API are only reachable through the local API.
+
+**Performance.** Each frame is copied from the page to the output window (only the changed rectangle
+when it is small) and to the config preview at up to 10 fps. 1280×720 at 30 fps is fine on a normal
+PC; lower `fps` or the size for many busy pages. Pages that are not shown cost only their scripts.
+
 ## Media
 
 | Method | Path | |
@@ -347,6 +420,7 @@ File format:
 | GET | `/media/:name` | the file itself (no token needed) |
 
 Supported: png, jpg, gif (animated), webp, bmp, svg, mp4, webm, mov. Faces refer to media by name.
+HTML files (html, htm) for HTML sources can live here too (`/media/` serves them as plain text).
 3D models for mesh shapes go in the same library: obj, stl, ply (ASCII or binary), glb (no Draco).
 Workspaces save and copy them like media.
 
