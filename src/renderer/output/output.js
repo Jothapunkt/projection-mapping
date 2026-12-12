@@ -48,11 +48,47 @@ window.pm.onMedia((list) => {
   media.sync(list.map((m) => m.name));
   rebuild();
 });
-window.pm.onRequest(async (channel) => {
+// Calibration dot frames are drawn on a 2D canvas over the scene, in device pixels.
+const overlay = document.getElementById('calib');
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
+function outputPixels() {
+  return { width: Math.round(window.innerWidth * window.devicePixelRatio), height: Math.round(window.innerHeight * window.devicePixelRatio) };
+}
+async function showPattern(spec) {
+  if (!spec) {
+    overlay.style.display = 'none';
+    return outputPixels();
+  }
+  const { width, height } = outputPixels();
+  overlay.width = width;
+  overlay.height = height;
+  const g = overlay.getContext('2d');
+  g.fillStyle = spec.background;
+  g.fillRect(0, 0, width, height);
+  // Dots are laid out for spec.width x spec.height; scale if the window size changed meanwhile.
+  const sx = spec.width > 1 ? width / spec.width : 1;
+  const sy = spec.height > 1 ? height / spec.height : 1;
+  g.fillStyle = spec.color;
+  for (let i = 0; i < spec.points.length; i += 2) {
+    g.beginPath();
+    g.arc(spec.points[i] * sx, spec.points[i + 1] * sy, spec.radius * Math.min(sx, sy), 0, Math.PI * 2);
+    g.fill();
+  }
+  overlay.style.display = 'block';
+  // Wait until the frame has actually been presented.
+  await nextFrame();
+  await nextFrame();
+  return { width, height };
+}
+
+window.pm.onRequest(async (channel, payload) => {
   if (channel === 'screenshot') {
+    if (overlay.style.display === 'block') return overlay.toDataURL('image/png');
     render(); // draw a fresh frame so the drawing buffer is valid for toDataURL
     return canvas.toDataURL('image/png');
   }
+  if (channel === 'calib:size') return outputPixels();
+  if (channel === 'calib:show') return showPattern(payload);
   throw new Error(`Unknown request ${channel}`);
 });
 window.addEventListener('resize', resize);

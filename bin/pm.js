@@ -13,7 +13,8 @@ Scene
   shapes                             List shapes (one line each)
   shape <id>                         Print one shape as JSON
   add <cuboid|cylinder> [k=v ...]    Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
-  set <id|projector|settings> k=v .. Set values by dotted path, e.g. set box1 position.x=0.12 rotation.y=30
+  set <id|projector|settings|calibration> k=v ..
+                                     Set values by dotted path, e.g. set box1 position.x=0.12 rotation.y=30
   nudge <id|projector> k=delta ..    Add to numeric values, e.g. nudge projector rotation.x=-0.5 position.z=0.01
   rm <id>                            Remove a shape
   face <id> <face|all|a,b> <color #rrggbb | media FILE [fit=cover] | off> [k=v ...]
@@ -38,11 +39,39 @@ Media
   media rm <name>                    Delete a media file
 
 Feedback loop images (default folder: ./captures)
-  screenshot [file] [--max-width N] [--jpeg]   Save what the projector output shows
-  webcam [file] [--max-width N] [--png]        Save the current webcam frame
+  screenshot [file] [--max-width N] [--jpeg] [--crop x,y,w,h]   Save what the projector output shows
+  webcam [file] [--max-width N] [--png] [--crop x,y,w,h]        Save the current webcam frame
   webcam devices                               List cameras
   webcam use <deviceId|index>                  Switch camera
   capture [dir] [--max-width N]                Save a webcam frame and an output screenshot together
+
+Bulk changes (one call, one undo step)
+  batch <file|-> [...] [--measure]   Apply many operations from JSON files ([{op, ...}] or {ops:[...]}),
+                                     text files with one CLI command per line (add/set/nudge/rm/face),
+                                     or "-" for stdin. --measure runs a measuring calibration afterwards.
+  do "<cmd>" "<cmd>" ... [--measure] Same with commands as arguments, e.g.
+                                     do "set box1 position.x=0.1" "nudge cyl1 rotation.y=2" "add cuboid id=box2"
+
+Automatic calibration (projects coded dots, finds them in the webcam, solves the projector)
+  calibrate [options]                Measure and apply. Prints a compact summary (--json for everything).
+      --dry-run                      Measure only, don't change the projector (same as: measure)
+      --cols N --rows N --size F     Dot grid density and dot radius (fraction of spacing, 0.05-0.45)
+      --color #rrggbb --background #rrggbb
+      --settle MS --average N        Wait per frame / frames averaged per pattern
+      --fix fov,lensShift,...        Keep these projector values, solve the rest
+      --no-floor                     Don't use dots on the floor (y = 0)
+      --snap PX | --no-snap          Snap landmarks to image corners within PX (default 1.2% of width)
+      --debug [file]                 Save the debug image (dots, landmarks, model wireframe)
+  measure [options]                  Same as calibrate --dry-run: how far off is the current mapping?
+  dots on|off [--cols N ...]         Show the dot grid by hand (and change its settings)
+  dots suggest [--apply]             Pick the dot color that conflicts least with the scene (greenscreen-style)
+  landmarks                          List landmarks (model corners marked in the webcam image)
+  landmarks points                   List usable model points (+ predicted webcam pixels once solved)
+  landmarks set <point>=<x>,<y> ... [--image-width W]
+                                     Mark points, pixel coordinates in an image W wide (default: full frame)
+  landmarks rm <point ...|all>
+  landmarks overlay [file] [--grid 100] [--max-width N] [--crop x,y,w,h] [--snap]
+                                     Webcam frame with landmarks, solved model wireframe, pixel grid
 
 Other
   raw <METHOD> <path> [json]         Call any API endpoint, e.g. raw GET /api
@@ -50,10 +79,11 @@ Other
 
 Paths use the shape's own fields: position.x, rotation.y, size.z, radius, height, visible, name,
 faces.front.color, faces.side.media, faces.top.kind, ... Projector: position.*, rotation.*, fov,
-lensShift.x, lensShift.y. Settings: testPattern, showEdges, blackout, background.
+lensShift.x, lensShift.y. Settings: testPattern, showEdges, blackout, dots, background.
 `;
 
 // ---------- args ----------
+const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -62,7 +92,7 @@ for (let i = 0; i < argv.length; i++) {
   if (a.startsWith('--')) {
     const [k, v] = a.slice(2).split('=');
     if (v !== undefined) opts[k] = v;
-    else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--') && ['url', 'token', 'max-width', 'quality'].includes(k)) opts[k] = argv[++i];
+    else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--') && VALUE_OPTS.includes(k)) opts[k] = argv[++i];
     else opts[k] = true;
   } else pos.push(a);
 }
@@ -146,6 +176,7 @@ function imgQuery(extra = {}) {
   const q = new URLSearchParams(extra);
   if (opts['max-width']) q.set('maxWidth', opts['max-width']);
   if (opts.quality) q.set('quality', opts.quality);
+  if (opts.crop) q.set('crop', opts.crop);
   return q.toString() ? `?${q}` : '';
 }
 
@@ -159,6 +190,7 @@ async function saveImage(endpoint, file, ext, query) {
 async function target(id) {
   if (id === 'projector') return { kind: 'projector', get: () => api('GET', '/api/projector'), patch: (b) => api('PATCH', '/api/projector', b) };
   if (id === 'settings') return { kind: 'settings', get: () => api('GET', '/api/settings'), patch: (b) => api('PATCH', '/api/settings', b) };
+  if (id === 'calibration') return { kind: 'calibration', get: () => api('GET', '/api/calibration'), patch: (b) => api('PATCH', '/api/calibration', b) };
   const enc = encodeURIComponent(id);
   return { kind: 'shape', get: () => api('GET', `/api/shapes/${enc}`), patch: (b) => api('PATCH', `/api/shapes/${enc}`, b) };
 }
@@ -270,8 +302,192 @@ const commands = {
     const output = await saveImage('/api/screenshot', path.join(dir, `output-${s}.png`), 'png', imgQuery());
     out({ webcam, output });
   },
+  batch: async (files) => {
+    if (!files.length) throw new Error('Usage: batch <file.json|file.txt|-> [...] [--measure]');
+    const ops = [];
+    for (const f of files) {
+      const text = f === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(f, 'utf8');
+      const t = text.trim();
+      if (t.startsWith('[') || t.startsWith('{')) {
+        const j = JSON.parse(t);
+        ops.push(...(Array.isArray(j) ? j : j.ops || []));
+      } else {
+        for (const line of t.split(/\r?\n/)) if (line.trim() && !line.trim().startsWith('#')) ops.push(lineToOp(line));
+      }
+    }
+    await runBatch(ops);
+  },
+  do: async (lines) => {
+    if (!lines.length) throw new Error('Usage: do "<command>" "<command>" ... [--measure]');
+    await runBatch(lines.map(lineToOp));
+  },
+  calibrate: async () => {
+    const body = calibOptions();
+    if (opts['dry-run']) body.apply = false;
+    printCalibration(await calibRun(body));
+  },
+  measure: async () => printCalibration(await calibRun({ ...calibOptions(), apply: false })),
+  dots: async ([v]) => {
+    if (v === 'suggest') {
+      const r = await api('POST', '/api/calibration/suggest-color', { apply: !!opts.apply });
+      if (opts.json) return out(r);
+      return out([`Suggested dot color: ${r.suggested}${r.applied ? ' (applied)' : ' (use --apply to set it)'}`, ...r.candidates.map((c) => `  ${c.color} ${c.name.padEnd(8)} score ${c.score}  signal ${c.signal}  conflict ${c.conflict}`)].join('\n'));
+    }
+    const dots = dotOptions();
+    if (Object.keys(dots).length) await api('PATCH', '/api/calibration', { dots });
+    const s = await api('PATCH', '/api/settings', { dots: onOff(v || 'on') });
+    const c = await api('GET', '/api/calibration');
+    out(`Dots ${s.dots ? 'on' : 'off'}: ${c.dots.cols}x${c.dots.rows}, size ${c.dots.size}, ${c.dots.color} on ${c.dots.background}`);
+  },
+  landmarks: async ([sub, ...args]) => {
+    if (!sub) {
+      const list = await api('GET', '/api/calibration/landmarks');
+      return out(list.length ? list.map((l) => `${l.point.padEnd(28)} u ${l.u.toFixed(4)} v ${l.v.toFixed(4)}`).join('\n') : 'No landmarks. Use "pm landmarks points" and "pm landmarks set".');
+    }
+    if (sub === 'points') {
+      const pts = await api('GET', '/api/calibration/points');
+      return out(pts.map((p) => `${String(p.index).padStart(2)} ${p.name.padEnd(28)} world ${fmt(p.world)}${p.webcam !== undefined ? `  webcam ${p.webcam ? `${p.webcam.x},${p.webcam.y}` : 'behind camera'}` : ''}${p.set ? '  [set]' : ''}`).join('\n'));
+    }
+    if (sub === 'set') {
+      const landmarks = args.map((a) => {
+        const m = /^(.+)=(-?[\d.]+),(-?[\d.]+)$/.exec(a);
+        if (!m) throw new Error(`Expected <point>=<x>,<y>, got "${a}"`);
+        return { point: m[1], x: +m[2], y: +m[3] };
+      });
+      const body = { landmarks };
+      if (opts['image-width']) body.imageWidth = +opts['image-width'];
+      if (opts['image-height']) body.imageHeight = +opts['image-height'];
+      const list = await api('POST', '/api/calibration/landmarks', body);
+      return out(`${list.length} landmarks set${list.length < 6 ? ' (need at least 6)' : ''}.`);
+    }
+    if (sub === 'rm') {
+      const q = args.includes('all') || !args.length ? '' : `?points=${encodeURIComponent(args.join(','))}`;
+      const list = await api('DELETE', `/api/calibration/landmarks${q}`);
+      return out(`${list.length} landmarks left.`);
+    }
+    if (sub === 'overlay') {
+      const q = new URLSearchParams();
+      if (opts.grid) q.set('grid', opts.grid === true ? 100 : opts.grid);
+      if (opts['max-width']) q.set('maxWidth', opts['max-width']);
+      if (opts.crop) q.set('crop', opts.crop);
+      if (opts.snap) q.set('snap', opts.snap === true ? '1' : opts.snap);
+      const file = args[0] || path.join('captures', `landmarks-${stamp()}.png`);
+      return out(await saveImage('/api/calibration/overlay', file, 'png', q.toString() ? `?${q}` : ''));
+    }
+    throw new Error('Usage: landmarks [points | set <point>=<x>,<y> ... | rm <point...|all> | overlay [file]]');
+  },
   raw: async ([method, p, body]) => out(await api(method.toUpperCase(), p, body ? JSON.parse(body) : undefined)),
 };
+
+// ---------- batch / calibration helpers ----------
+// Turn one CLI command line into a batch operation.
+function splitLine(line) {
+  const parts = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(line))) parts.push(m[1] ?? m[2] ?? m[3]);
+  return parts;
+}
+function lineToOp(line) {
+  const [c, id, ...kv] = splitLine(line.trim());
+  switch (c) {
+    case 'add':
+      return { op: 'add', ...kvPatch(kv), type: id };
+    case 'set':
+      if (id === 'projector') return { op: 'projector', ...kvPatch(kv) };
+      if (id === 'settings') return { op: 'settings', ...kvPatch(kv) };
+      if (id === 'calibration') return { op: 'calibration', ...kvPatch(kv) };
+      return { op: 'patch', id, ...kvPatch(kv) };
+    case 'nudge': {
+      const values = {};
+      for (const pair of kv) {
+        const [k, d] = pair.split('=');
+        values[k] = parseFloat(d);
+      }
+      return { op: 'nudge', id, values };
+    }
+    case 'rm':
+      return { op: 'remove', id };
+    case 'face': {
+      const [faces, kind, value, ...rest] = kv;
+      const content = { kind };
+      if (kind === 'color') content.color = value;
+      else if (kind === 'media') content.media = value;
+      else if (value) rest.unshift(value);
+      Object.assign(content, kvPatch(rest));
+      return { op: 'faces', id, faces: faces === 'all' ? 'all' : faces.split(','), content };
+    }
+    default:
+      throw new Error(`Batch lines support add, set, nudge, rm and face; got "${line}"`);
+  }
+}
+
+async function runBatch(ops) {
+  const body = { ops };
+  if (opts.measure) body.calibrate = { ...calibOptions(), apply: false };
+  const r = await api('POST', '/api/batch', body);
+  out(`Applied ${r.applied} operations as one change (pm undo reverts all of them).`);
+  if (r.calibration) printCalibration(r.calibration);
+}
+
+function dotOptions() {
+  const d = {};
+  for (const k of ['cols', 'rows', 'size', 'margin']) if (opts[k] !== undefined) d[k] = +opts[k];
+  for (const k of ['color', 'background']) if (opts[k] !== undefined) d[k] = opts[k];
+  return d;
+}
+
+function calibOptions() {
+  const body = {};
+  const dots = dotOptions();
+  if (Object.keys(dots).length) body.dots = dots;
+  if (opts.settle) body.settleMs = +opts.settle;
+  if (opts.average) body.average = +opts.average;
+  if (opts.fix) body.fix = String(opts.fix).split(',');
+  if (opts['no-floor']) body.floor = false;
+  if (opts['no-snap']) body.snap = false;
+  else if (opts.snap) body.snap = opts.snap === true ? true : +opts.snap;
+  return body;
+}
+
+async function calibRun(body) {
+  let r;
+  try {
+    r = await api('POST', '/api/calibration/run', body);
+  } catch (err) {
+    if (opts.debug) await saveDebug().catch(() => {});
+    throw err;
+  }
+  if (opts.debug) r.debugImage = await saveDebug();
+  return r;
+}
+
+async function saveDebug() {
+  const file = typeof opts.debug === 'string' ? opts.debug : path.join('captures', `calibration-${stamp()}.png`);
+  return saveImage('/api/calibration/debug', file, 'png', '');
+}
+
+function printCalibration(r) {
+  if (opts.json) return out(r);
+  if (!r.ok) return out(`Calibration FAILED: ${r.error}`);
+  const v = (o, d = 4) => `(${[o.x, o.y, o.z].filter((x) => x !== undefined).map((n) => +n.toFixed(d)).join(', ')})`;
+  const sg = (o, d = 4) => `(${[o.x, o.y, o.z].filter((x) => x !== undefined).map((n) => (n >= 0 ? '+' : '') + +n.toFixed(d)).join(', ')})`;
+  const p = r.projector;
+  const c = r.change;
+  const worst = r.camera.landmarks.reduce((a, l) => (l.errorPx > (a?.errorPx ?? -1) ? l : a), null);
+  const lines = [
+    `Calibration ${r.quality.toUpperCase()} (${r.applied ? 'applied, pm undo reverts' : 'not applied'}) in ${r.seconds.total} s`,
+    `  error      ${r.error.rms} px rms, median ${r.error.median}, max ${r.error.max} over ${r.error.inliers}/${r.error.matched} dots  (before: ${r.before.rms} px rms)`,
+    `  projector  pos ${v(p.position)} rot ${v(p.rotation, 3)} fov ${p.fov} lensShift ${v(p.lensShift)}`,
+    `  change     pos ${sg(c.position)} rot ${sg(c.rotation, 3)} fov ${c.fov >= 0 ? '+' : ''}${c.fov} lensShift ${sg(c.lensShift)}`,
+    `  surfaces   ${Object.entries(r.perSurface).map(([k, s]) => `${k} ${s.inliers}/${s.dots} ${s.rmsPx ?? '-'}px (before ${s.beforeRmsPx ?? '-'})`).join(' | ')}`,
+    `  webcam     ${r.camera.error.rms} px rms over ${r.camera.landmarks.length} landmarks${worst ? ` (worst ${worst.point} ${worst.errorPx} px)` : ''}`,
+    `  dots       ${r.dots.projected} projected, ${r.dots.detected} found, ${r.dots.decoded} decoded, ${r.dots.onModel} on the model`,
+    ...r.warnings.map((w) => `  ! ${w}`),
+  ];
+  if (r.debugImage) lines.push(`  debug      ${r.debugImage}`);
+  out(lines.join('\n'));
+}
 
 const [cmd, ...rest] = pos;
 const fn = commands[cmd || 'help'];

@@ -6,6 +6,7 @@ const { app, BrowserWindow, ipcMain, screen, session, dialog, nativeImage } = re
 const { SceneStore } = require('./state');
 const { MediaLibrary } = require('./media');
 const { createApiServer } = require('./api');
+const { createCalibrator } = require('./calib/runner');
 
 // ---------- options ----------
 function arg(name, fallback) {
@@ -23,6 +24,9 @@ const OPTS = {
   dataDir: path.resolve(arg('data', path.join(app.getPath('userData'), 'data'))),
   display: arg('display', null),
   windowed: flag('windowed'),
+  // Simulated webcam for testing calibration without hardware: renders the modeled scene lit by the
+  // projector from a hidden "true" projector pose (current pose + PM_SIM_OFFSET).
+  simCamera: flag('sim-camera'),
 };
 OPTS.project = path.resolve(arg('project', path.join(OPTS.dataDir, 'project.json')));
 OPTS.mediaDir = path.resolve(arg('media', path.join(OPTS.dataDir, 'media')));
@@ -231,6 +235,12 @@ function createOutputWindow() {
   });
   outputWin.setMenuBarVisibility(false);
   outputWin.loadFile(path.join(__dirname, '..', 'renderer', 'output', 'index.html'));
+  // Restore the hand-toggled dot grid after the window (re)loads.
+  outputWin.webContents.on('did-finish-load', () => {
+    setTimeout(() => {
+      if (store.get().settings.dots && !calibrator.running) showPattern(null).catch(() => {});
+    }, 800);
+  });
   handleHotkeys(outputWin);
   // Keep track of the monitor if the window is dragged by hand.
   outputWin.on('moved', () => {
@@ -246,6 +256,66 @@ function broadcast(channel, payload) {
   for (const w of [configWin, outputWin]) if (w && !w.isDestroyed()) w.webContents.send(channel, payload);
 }
 
+// ---------- calibration ----------
+let patternSpec = null; // dot frame currently drawn over the output (null = the scene)
+let sim = null;
+
+function simulation() {
+  if (sim) return sim;
+  const { createSimulation } = require('./calib/sim');
+  const { deepMerge } = require('./state');
+  const st = store.get();
+  const offset = JSON.parse(process.env.PM_SIM_OFFSET || '{"position":{"x":0.04,"y":0.05,"z":-0.05},"rotation":{"x":-2,"y":1.5,"z":0.8},"fov":-3,"lensShift":{"y":0.1}}');
+  const add = (a, b) => (typeof a === 'number' ? a + (Number(b) || 0) : deepMerge(a, Object.fromEntries(Object.entries(b || {}).map(([k, v]) => [k, add(a[k], v)]))));
+  const out = outputWin && !outputWin.isDestroyed() ? outputWin.getContentBounds() : { width: 1280, height: 720 };
+  const sf = screen.getDisplayMatching(out).scaleFactor || 1;
+  const truthProjector = { ...add(st.projector, offset), width: Math.round(out.width * sf), height: Math.round(out.height * sf) };
+  // Webcam: up and to the right of the projector, looking at the middle of the shapes.
+  const c = st.shapes.length ? st.shapes.reduce((a, x) => ({ x: a.x + x.position.x / st.shapes.length, y: a.y + x.position.y / st.shapes.length, z: a.z + x.position.z / st.shapes.length }), { x: 0, y: 0, z: 0 }) : { x: 0, y: 0, z: 0 };
+  const pos = JSON.parse(process.env.PM_SIM_CAMERA || 'null') || { x: c.x + 0.6, y: c.y + 0.75, z: c.z + 1.6 };
+  const d = { x: c.x - pos.x, y: c.y - pos.y, z: c.z - pos.z };
+  const L = Math.hypot(d.x, d.y, d.z);
+  const camera = { position: pos, rotation: { x: (Math.asin(d.y / L) * 180) / Math.PI, y: (Math.atan2(-d.x, -d.z) * 180) / Math.PI, z: 0 }, fov: 45, lensShift: { x: 0, y: 0 }, width: 960, height: 540 };
+  sim = { ...createSimulation({ state: st, projector: truthProjector, camera }), truth: { projector: truthProjector, camera } };
+  console.log('Simulated webcam ready. True projector:', JSON.stringify(truthProjector));
+  return sim;
+}
+
+const WHITE = { width: 1, height: 1, background: '#ffffff', color: '#ffffff', radius: 0, points: [] };
+function simFrame() {
+  const s = simulation();
+  const st = store.get();
+  return s.render(patternSpec || (st.settings.blackout ? null : WHITE));
+}
+
+async function showPattern(spec) {
+  patternSpec = spec;
+  if (!spec && store.get().settings.dots) spec = patternSpec = await calibrator.dotsSpec();
+  await requestRenderer(outputWin, 'calib:show', spec);
+}
+
+const calibrator = createCalibrator(store, {
+  outputSize: () => requestRenderer(outputWin, 'calib:size', {}),
+  showPattern,
+  async grabFrame({ maxWidth = 0 } = {}) {
+    if (OPTS.simCamera) return simFrame();
+    const f = await requestRenderer(configWin, 'webcam:raw', { maxWidth });
+    return { width: f.width, height: f.height, data: new Uint8ClampedArray(f.data.buffer || f.data, f.data.byteOffset || 0, f.width * f.height * 4) };
+  },
+  webcamSize: async () => (OPTS.simCamera ? { width: simulation().width, height: simulation().height } : requestRenderer(configWin, 'webcam:size', {})),
+  lockExposure: (lock) => (OPTS.simCamera ? Promise.resolve() : requestRenderer(configWin, 'webcam:lock', { lock })),
+});
+
+// Keep the hand-toggled dot grid (settings.dots) in sync with the scene.
+let lastDotsKey = 'null';
+store.on('change', (st) => {
+  if (calibrator.running) return;
+  const key = st.settings.dots ? JSON.stringify(st.calibration.dots) : 'null';
+  if (key === lastDotsKey) return;
+  lastDotsKey = key;
+  showPattern(null).catch(() => {});
+});
+
 // ---------- services shared by IPC and the HTTP API ----------
 function resizeImage(img, maxWidth) {
   const size = img.getSize();
@@ -258,7 +328,7 @@ const services = {
   media,
   displays,
   setOutput,
-  async screenshot({ format = 'png', quality = 85, maxWidth = 0 } = {}) {
+  async screenshot({ format = 'png', quality = 85, maxWidth = 0, crop = null } = {}) {
     if (!outputWin || outputWin.isDestroyed()) throw Object.assign(new Error('Output window is not open'), { status: 503 });
     // Ask the output renderer to draw a fresh frame from its canvas; this works even if the window is covered.
     let img;
@@ -268,13 +338,24 @@ const services = {
     } catch {
       img = await outputWin.webContents.capturePage();
     }
+    if (crop) img = img.crop({ x: Math.round(crop.x), y: Math.round(crop.y), width: Math.round(crop.width), height: Math.round(crop.height) });
     img = resizeImage(img, maxWidth);
     return format === 'jpeg' ? { type: 'image/jpeg', buffer: img.toJPEG(quality) } : { type: 'image/png', buffer: img.toPNG() };
   },
-  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0 } = {}) {
-    const dataUrl = await requestRenderer(configWin, 'webcam:frame', { format, quality, maxWidth });
+  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null } = {}) {
+    if (OPTS.simCamera) {
+      const image = require('./calib/image');
+      let f = simFrame();
+      if (crop) f = image.crop(f, crop);
+      f = image.resize(f, maxWidth);
+      const png = image.encodePNG(f);
+      return format === 'png' ? { type: 'image/png', buffer: png } : { type: 'image/jpeg', buffer: nativeImage.createFromBuffer(png).toJPEG(quality) };
+    }
+    const dataUrl = await requestRenderer(configWin, 'webcam:frame', { format, quality, maxWidth, crop });
     return dataUrlToResult(dataUrl);
   },
+  calibrator,
+  simTruth: () => (OPTS.simCamera ? simulation().truth : null),
   webcamDevices: () => requestRenderer(configWin, 'webcam:devices', {}),
   setWebcam: (opts) => requestRenderer(configWin, 'webcam:set', opts || {}),
   // Point the projector at a world position. Camera looks down -Z; rotation order YXZ.
@@ -293,7 +374,7 @@ const services = {
 };
 
 // Methods the config window may call over IPC.
-const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
+const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchCalibration', 'batch', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
 
 ipcMain.handle('pm:info', () => ({
   apiBase: `http://${OPTS.host === '0.0.0.0' ? '127.0.0.1' : OPTS.host}:${OPTS.port}`,
@@ -306,6 +387,16 @@ ipcMain.handle('pm:store', (_e, method, args) => {
   return store[method](...(args || []));
 });
 ipcMain.handle('pm:lookAt', (_e, target) => services.lookAt(target));
+ipcMain.handle('pm:calibrate', async (_e, opts) => {
+  try {
+    return await calibrator.run(opts || {});
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+ipcMain.handle('pm:calibration:points', () => calibrator.points());
+ipcMain.handle('pm:calibration:landmarks', (_e, body) => calibrator.setLandmarks(body));
+ipcMain.handle('pm:calibration:removeLandmarks', (_e, names) => calibrator.removeLandmarks(names));
 ipcMain.handle('pm:media:list', () => media.list());
 ipcMain.handle('pm:media:import', async () => {
   const res = await dialog.showOpenDialog(configWin, {

@@ -62,3 +62,29 @@ test('state persists to disk and reloads', () => {
   const b = new SceneStore(file);
   assert.strictEqual(b.getShape('box1').size.x, 0.42);
 });
+
+test('batch applies many operations as one undo step, or none on error', () => {
+  const store = new SceneStore(null);
+  const r = store.batch([
+    { op: 'add', type: 'cuboid', id: 'box2', position: { x: 1 } },
+    { op: 'patch', id: 'box1', position: { x: 0.5 } },
+    { op: 'nudge', id: 'projector', values: { 'rotation.y': 2 } },
+    { op: 'settings', testPattern: true },
+    { op: 'remove', id: 'cyl1' },
+  ]);
+  assert.strictEqual(r.applied, 5);
+  assert.deepStrictEqual(store.get().shapes.map((s) => s.id), ['box1', 'box2']);
+  assert.strictEqual(store.get().projector.rotation.y, 2);
+  store.undo();
+  assert.deepStrictEqual(store.get().shapes.map((s) => s.id), ['box1', 'cyl1']);
+  assert.throws(() => store.batch([{ op: 'patch', id: 'box1', position: { x: 9 } }, { op: 'remove', id: 'nope' }]), /Operation 2/);
+  assert.strictEqual(store.get().shapes[0].position.x, -0.3);
+});
+
+test('calibration settings are normalized and kept', () => {
+  const store = new SceneStore(null);
+  const c = store.patchCalibration({ dots: { cols: 500, color: '#00FF00' }, landmarks: [{ point: 'box1:top-front-left', u: 0.5, v: 0.4 }, { bad: 1 }] });
+  assert.strictEqual(c.dots.cols, 128);
+  assert.strictEqual(c.dots.color, '#00ff00');
+  assert.strictEqual(c.landmarks.length, 1);
+});

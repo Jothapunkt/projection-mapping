@@ -1,0 +1,119 @@
+# Agent playbook: running, judging and refining the mapping
+
+For Claude and any other agent that drives this app. Keep this file up to date whenever the API,
+the CLI or the calibration changes. README.md explains units, coordinates and face names, and
+docs/API.md documents every endpoint.
+
+The app runs on the user's PC with a projector (second monitor) and a webcam. Drive it with the CLI
+from the repo root, `node bin/pm.js <command>` (written `pm` below; the app must be running, default
+API `http://127.0.0.1:7777`). `pm help` lists everything.
+
+## Principles
+
+- **Let the app measure. Don't eyeball and brute-force.** `pm calibrate` and `pm measure` return
+  numbers: projector pose, error in projector pixels, error per surface, warnings. Only look at
+  images when the numbers don't make sense.
+- **Map every surface you can see.** Unless the user says otherwise, model each separate surface in
+  the camera view as its own shape, down to individual items. On a bookshelf, every book is its own
+  cuboid, and so is each shelf board. A desk with a monitor and a mug is a desk top, a monitor and a
+  cylinder. Only cuboids and cylinders exist, so approximate other forms with them, and say what you
+  approximated.
+- **Work in batches.** Put many changes into one `pm batch <file>` or `pm do "..." "..."` call. That's
+  one round trip and one undo step. Add `--measure` to measure in the same call.
+- **Pick a dot color that doesn't clash with the scene,** like a key color for a greenscreen. Run
+  `pm dots suggest --apply` before the first calibration and whenever the scene changes.
+- **Change one thing at a time** between measurements when you diagnose, and keep the numbers from
+  every run so you can compare.
+
+## Workflow
+
+### 1. Look at the scene once
+
+`pm state` shows the model. `pm capture --max-width 1280` saves one webcam frame and one output
+screenshot into `captures/`. List every object and surface you see, with rough sizes. Get real
+measurements from the user when you can, since one measured size sets the scale for everything.
+
+### 2. Model the shapes in one batch
+
+Write all shapes into one file and apply it:
+
+```text
+# shelf.txt: one CLI command per line (add / set / nudge / rm / face)
+add cuboid id=shelf  position.x=0    position.y=0.40  position.z=0     size.x=0.80 size.y=0.02 size.z=0.25
+add cuboid id=book1  position.x=-0.35 position.y=0.52 position.z=0.02  size.x=0.03 size.y=0.22 size.z=0.16
+add cuboid id=book2  position.x=-0.31 position.y=0.51 position.z=0.02  size.x=0.04 size.y=0.20 size.z=0.15
+add cylinder id=vase position.x=0.30 position.y=0.51 radius=0.05 height=0.20
+```
+
+`pm batch shelf.txt`. JSON works too (`[{ "op": "add", ... }]`, see docs/API.md, "Batch"). `pm undo`
+reverts the whole batch. Shape `position` is the center. Y is up, the floor (table top) is y = 0, and
++Z points toward the viewer.
+
+### 3. Webcam landmarks (once per webcam position)
+
+Skip this if `pm landmarks` already lists 6 or more and the camera hasn't moved.
+
+1. `pm landmarks overlay --grid 100` saves the webcam frame with a pixel grid. The grid labels are
+   full-frame pixels.
+2. Pick at least 6 clearly visible corners from at least two faces, ideally spread over several
+   shapes and depths. `pm landmarks points` lists the names: `<id>:<top|bottom>-<front|back>-<left|right>`
+   for cuboids (front = the shape's +Z side), `<id>:<top|bottom>-<center|front|back|left|right>` for
+   cylinders.
+3. `pm landmarks set box1:top-front-left=412,233 box1:top-front-right=530,240 ...`. Add
+   `--image-width W` if you read the pixels from a smaller image. Being a few pixels off is fine: each
+   point snaps to the real image corner.
+
+### 4. Choose the dot color and calibrate
+
+```sh
+pm dots suggest --apply      # least conflicting dot color for this scene
+pm calibrate                 # ~10 s of coded dots, then the projector pose, fov and lens shift are applied
+```
+
+Judge the printed result:
+
+| Number | Good | What to do if not |
+|---|---|---|
+| `error` rms (projector px) | ≤ 1.5 (`quality` good), ≤ 4 ok | see the rows below |
+| `before` | anything; it's the error before this run | |
+| surface `inliers/dots` | most dots agree | a surface with many rejected dots, or a warning, means that shape is modeled in the wrong place, rotation or size |
+| surface `beforeRmsPx` | similar for all surfaces | the surface that is much worse than the others is the one that's off |
+| `webcam` rms (webcam px) | ≤ ~2 | the landmark with the biggest `errorPx` is wrong: fix it or `pm landmarks rm <name>` |
+| `dots ... decoded` | most of the projected dots | try `--settle 800`, bigger dots `--size 0.35`, fewer dots `--cols 16 --rows 9`, another color, or lock the webcam exposure |
+| `dots ... on the model` | 40 or more | more dots (`--cols 32 --rows 18`), more shapes and floor in the projection |
+
+`pm undo` reverts an applied calibration (projector and webcam pose together).
+
+### 5. Refine shapes
+
+The calibration fits the projector to the model, so a wrong shape shows up as a surface whose dots
+don't agree. Fix shapes in batches and measure in the same call:
+
+```sh
+pm do "nudge book3 position.x=0.01" "set book4 size.y=0.21" --measure
+```
+
+`--measure` does not change the projector, so you see whether the shape change helped (compare that
+surface's error). When the shapes are right, run `pm calibrate` again to refit the projector.
+`pm measure` checks the current mapping at any time without changing anything.
+
+### 6. Check visually (only when needed)
+
+- `pm calibrate --debug` (or `pm measure --debug`) saves the webcam frame with the dots (green used,
+  orange rejected, blue not on the model, red not decoded), the landmarks (yellow, with a line from the
+  click to the snapped corner) and the model wireframe from the solved webcam pose (magenta). A
+  wireframe that doesn't sit on the real objects means wrong landmarks or wrong shapes.
+- `pm pattern on` + `pm capture --max-width 800` shows the labelled test pattern on the real objects.
+  `pm webcam --crop x,y,w,h` keeps images small. `pm pattern off` afterwards.
+
+### Manual fallback
+
+Only for tiny final touches: `pm nudge projector rotation.y=0.2`, `pm nudge <id> position.x=0.005`.
+Keep steps small (0.2–1° rotation, 5 mm position). Rotation order is YXZ (yaw, pitch, roll), and the
+projector looks down −Z.
+
+## Testing without hardware
+
+Start the app with `--sim-camera`: a simulated webcam sees the modeled scene lit by a hidden "true"
+projector (current pose + `PM_SIM_OFFSET`). `pm raw GET /api/sim` returns the truth, and
+`pm calibrate` should recover it to a few millimeters. See CLAUDE.md, "Development".

@@ -114,8 +114,46 @@ function normalizeSettings(s) {
     showEdges: !!s.showEdges,
     // Output pure black (e.g. to take a webcam reference frame).
     blackout: !!s.blackout,
+    // Show the calibration dot grid (state.calibration.dots) full screen instead of the scene.
+    dots: !!s.dots,
     background: color(s.background, '#000000'),
   };
+}
+
+const DOT_DEFAULTS = { cols: 24, rows: 14, size: 0.25, margin: 0.03, color: '#ffffff', background: '#000000' };
+
+function normalizeCalibration(c) {
+  c = isObj(c) ? c : {};
+  const d = isObj(c.dots) ? c.dots : {};
+  const clamp = (v, lo, hi, def) => Math.max(lo, Math.min(hi, num(v, def)));
+  const out = {
+    // Coded dot grid used for measuring (also shown by settings.dots).
+    dots: {
+      cols: Math.round(clamp(d.cols, 2, 128, DOT_DEFAULTS.cols)),
+      rows: Math.round(clamp(d.rows, 2, 128, DOT_DEFAULTS.rows)),
+      size: clamp(d.size, 0.05, 0.45, DOT_DEFAULTS.size), // dot radius as a fraction of the dot spacing
+      margin: clamp(d.margin, 0, 0.3, DOT_DEFAULTS.margin), // empty border, fraction of the output size
+      color: color(d.color, DOT_DEFAULTS.color),
+      background: color(d.background, DOT_DEFAULTS.background),
+    },
+    // Wait after changing the projected image before grabbing a webcam frame (camera latency).
+    settleMs: Math.round(clamp(c.settleMs, 0, 5000, 400)),
+    // Model points marked in the webcam image, u/v = 0..1 across the frame.
+    landmarks: (Array.isArray(c.landmarks) ? c.landmarks : [])
+      .filter((l) => isObj(l) && typeof l.point === 'string' && Number.isFinite(+l.u) && Number.isFinite(+l.v))
+      .map((l) => ({ point: l.point, u: +l.u, v: +l.v })),
+    camera: null,
+  };
+  // Webcam pose and lens from the last calibration (start point for the next one).
+  if (isObj(c.camera) && isObj(c.camera.position)) {
+    out.camera = {
+      position: vec3(c.camera.position, { x: 0, y: 0, z: 0 }),
+      rotation: vec3(c.camera.rotation, { x: 0, y: 0, z: 0 }),
+      fov: clamp(c.camera.fov, 1, 170, 60),
+      lensShift: { x: num(c.camera.lensShift?.x, 0), y: num(c.camera.lensShift?.y, 0) },
+    };
+  }
+  return out;
 }
 
 function normalizeState(s) {
@@ -134,6 +172,7 @@ function normalizeState(s) {
     version: 1,
     projector: normalizeProjector(s.projector),
     settings: normalizeSettings(s.settings),
+    calibration: normalizeCalibration(s.calibration),
     shapes,
   };
 }
@@ -275,6 +314,86 @@ class SceneStore extends EventEmitter {
     return { removed: id };
   }
 
+  patchCalibration(patch) {
+    return this._commit({ ...this.state, calibration: deepMerge(this.state.calibration, patch) }).calibration;
+  }
+
+  /**
+   * Apply many changes at once, as one undo step. Nothing is applied if any operation fails.
+   * ops: [{ op: 'add', ...shape } | { op: 'patch', id, ...changes } | { op: 'remove', id }
+   *       | { op: 'faces', id, faces, content } | { op: 'nudge', id, values: { 'position.x': 0.01 } }
+   *       | { op: 'projector', ...changes } | { op: 'settings', ...changes } | { op: 'calibration', ...changes }]
+   * id may be 'projector' for nudge. Returns { applied, results, state }.
+   */
+  batch(ops) {
+    if (isObj(ops) && Array.isArray(ops.ops)) ops = ops.ops;
+    if (!Array.isArray(ops)) throw httpError(400, 'Send an array of operations, or { "ops": [...] }');
+    const work = new SceneStore(null);
+    work.state = clone(this.state);
+    const results = [];
+    ops.forEach((o, i) => {
+      try {
+        if (!isObj(o)) throw httpError(400, 'operation must be an object');
+        const { op, id, ...rest } = o;
+        switch (op) {
+          case 'add':
+            results.push(work.addShape(id ? { id, ...rest } : rest).id);
+            break;
+          case 'patch':
+          case 'set':
+            if (id === 'projector') work.patchProjector(rest.values || rest);
+            else if (id === 'settings') work.patchSettings(rest.values || rest);
+            else work.patchShape(id, rest.values || rest);
+            results.push(id);
+            break;
+          case 'remove':
+          case 'rm':
+            work.removeShape(id);
+            results.push(id);
+            break;
+          case 'faces':
+            work.setFaces(id, rest.faces || 'all', rest.content || {});
+            results.push(id);
+            break;
+          case 'nudge': {
+            const cur = id === 'projector' ? work.state.projector : work.getShape(id);
+            const patch = {};
+            for (const [k, d] of Object.entries(rest.values || {})) {
+              const keys = k.split('.');
+              const base = keys.reduce((v, key) => (v == null ? undefined : v[key]), cur);
+              if (typeof base !== 'number') throw httpError(400, `"${k}" is not a number on ${id}`);
+              let t = patch;
+              keys.slice(0, -1).forEach((key) => (t = t[key] = t[key] || {}));
+              t[keys[keys.length - 1]] = Math.round((base + Number(d)) * 1e6) / 1e6;
+            }
+            if (id === 'projector') work.patchProjector(patch);
+            else work.patchShape(id, patch);
+            results.push(id);
+            break;
+          }
+          case 'projector':
+            work.patchProjector(rest);
+            results.push('projector');
+            break;
+          case 'settings':
+            work.patchSettings(rest);
+            results.push('settings');
+            break;
+          case 'calibration':
+            work.patchCalibration(rest);
+            results.push('calibration');
+            break;
+          default:
+            throw httpError(400, `unknown op "${op}" (add, patch, remove, faces, nudge, projector, settings, calibration)`);
+        }
+      } catch (err) {
+        throw httpError(err.status || 400, `Operation ${i + 1} (${JSON.stringify(o).slice(0, 120)}): ${err.message}`);
+      }
+    });
+    const state = this._commit(work.state);
+    return { applied: ops.length, results, state };
+  }
+
   undo() {
     if (!this.history.length) return { ok: false, state: this.get() };
     this.future.push(this.state);
@@ -303,6 +422,7 @@ function httpError(status, message) {
 module.exports = {
   SceneStore,
   normalizeState,
+  normalizeCalibration,
   normalizeShape,
   defaultState,
   deepMerge,

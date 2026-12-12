@@ -1,0 +1,298 @@
+'use strict';
+// Runs a calibration against the live app: projects the coded dot frames, grabs webcam frames,
+// solves, and applies the result. Independent of Electron so it can be tested with the simulated camera.
+//
+// io = {
+//   outputSize() -> Promise<{ width, height }>            output window size in device pixels
+//   showPattern(spec | null) -> Promise                    draw a dot frame (null = back to the scene)
+//   grabFrame({ maxWidth }) -> Promise<{ width, height, data }>   raw RGBA webcam frame
+//   webcamSize() -> Promise<{ width, height }>
+//   lockExposure(bool) -> Promise                          optional, best effort
+// }
+
+const D = require('./dots');
+const { calibrate, findDots, snapLandmarks } = require('./solve');
+const { landmarkPoints, projectLandmarks } = require('./model');
+const { drawOverlay } = require('./overlay');
+const img = require('./image');
+const { httpError } = require('../state');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function quality(rms) {
+  if (rms === null || rms === undefined) return 'failed';
+  return rms <= 1.5 ? 'good' : rms <= 4 ? 'ok' : 'poor';
+}
+
+function createCalibrator(store, io) {
+  let running = false;
+  let last = null; // { result, debugImage }
+
+  async function captureSequence(layout, { settleMs, average = 1, maxWidth = 1280 } = {}) {
+    const frames = { bits: [] };
+    for (const f of D.frameSequence(layout)) {
+      await io.showPattern(D.frameSpec(layout, f));
+      await sleep(settleMs);
+      let frame = await io.grabFrame({ maxWidth });
+      if (average > 1) {
+        const acc = new Float32Array(frame.data.length);
+        for (let k = 0; k < average; k++) {
+          if (k) {
+            await sleep(40);
+            frame = await io.grabFrame({ maxWidth });
+          }
+          for (let i = 0; i < acc.length; i++) acc[i] += frame.data[i];
+        }
+        frame = { width: frame.width, height: frame.height, data: Uint8ClampedArray.from(acc, (v) => v / average) };
+      }
+      if (f.show === 'bit') (frames.bits[f.bit] ||= {})[f.value ? 'on' : 'off'] = frame;
+      else frames[f.name] = frame;
+    }
+    return frames;
+  }
+
+  /**
+   * opts: { apply (default true), dots: {cols, rows, size, color, background}, settleMs, average,
+   *         floor, fix: ['fov','lensShift',...], snap (px | false), maxWidth }
+   */
+  async function run(opts = {}) {
+    if (running) throw httpError(409, 'A calibration is already running');
+    running = true;
+    const t0 = Date.now();
+    const state = store.get();
+    const cal = state.calibration;
+    let frames;
+    let layout;
+    try {
+      const size = await io.outputSize();
+      layout = D.dotLayout({ ...cal.dots, ...(opts.dots || {}) }, size.width, size.height);
+      if (io.lockExposure) await io.lockExposure(true).catch(() => {});
+      frames = await captureSequence(layout, { settleMs: opts.settleMs ?? cal.settleMs, average: opts.average, maxWidth: opts.maxWidth });
+    } finally {
+      await io.showPattern(null).catch(() => {});
+      if (io.lockExposure) await io.lockExposure(false).catch(() => {});
+      running = false;
+    }
+    const captureMs = Date.now() - t0;
+    let result;
+    try {
+      result = calibrate({ state, frames, layout, landmarks: cal.landmarks, options: opts });
+    } catch (err) {
+      // Keep a debug image of what was detected, even when solving failed.
+      try {
+        const dots = findDots(frames, layout, opts);
+        last = { result: { ok: false, error: err.message }, debugImage: img.encodePNG(drawOverlay(frames.white, { state, blobs: dots.blobs, landmarks: toPixels(cal.landmarks, frames.white) })) };
+      } catch {}
+      err.details = { ...(err.details || {}), seconds: (Date.now() - t0) / 1000 };
+      throw err;
+    }
+    const { _debug, ...summary } = result;
+    const apply = opts.apply !== false;
+    if (apply) {
+      const cam = summary.camera;
+      store.patch({
+        projector: summary.projector,
+        calibration: { camera: { position: cam.position, rotation: cam.rotation, fov: cam.fov, lensShift: cam.lensShift } },
+      });
+    }
+    const out = {
+      ok: true,
+      applied: apply,
+      quality: quality(summary.error.rms),
+      ...summary,
+      seconds: { capture: captureMs / 1000, total: (Date.now() - t0) / 1000 },
+    };
+    const debug = drawOverlay(frames.white, {
+      state: { ...state, projector: summary.projector },
+      camera: _debug.cameraView,
+      landmarks: _debug.landmarks.map((l, i) => ({ ...l, clicked: snappedFrom(state, frames.white, l, cal.landmarks[i]) })),
+      blobs: _debug.blobs,
+      pairs: _debug.pairs,
+      inliers: _debug.inliers,
+    });
+    last = { result: out, debugImage: img.encodePNG(debug) };
+    return out;
+  }
+
+  function snappedFrom(state, frame, l, original) {
+    if (!original || original.point !== l.point) return undefined;
+    return { x: original.u * frame.width, y: original.v * frame.height };
+  }
+
+  function toPixels(landmarks, frame) {
+    return landmarks.map((l) => ({ point: l.point, x: l.u * frame.width, y: l.v * frame.height }));
+  }
+
+  /** Model points that can be used as landmarks, with predicted webcam pixels if the webcam pose is known. */
+  async function points() {
+    const state = store.get();
+    const cam = state.calibration.camera;
+    let size = null;
+    if (cam) size = await io.webcamSize().catch(() => null);
+    const list = cam && size ? projectLandmarks(state, { ...cam, ...size }) : landmarkPoints(state);
+    const r = (x) => Math.round(x * 10) / 10;
+    const r4 = (x) => Math.round(x * 1e4) / 1e4;
+    return list.map((l, i) => ({
+      index: i,
+      name: l.name,
+      world: { x: r4(l.world.x), y: r4(l.world.y), z: r4(l.world.z) },
+      ...(l.pixel !== undefined ? { webcam: l.pixel ? { x: r(l.pixel.x), y: r(l.pixel.y) } : null } : {}),
+      set: state.calibration.landmarks.some((m) => m.point === l.name),
+    }));
+  }
+
+  /**
+   * Set landmarks. body: { landmarks: [{ point, x, y } | { point, u, v }], imageWidth, imageHeight, replace }
+   * x/y are pixels in an image of imageWidth x imageHeight (default: the full webcam frame).
+   */
+  async function setLandmarks(body = {}) {
+    const list = Array.isArray(body) ? body : body.landmarks;
+    if (!Array.isArray(list)) throw httpError(400, 'Send { "landmarks": [{ "point": "box1:top-front-left", "x": 412, "y": 233 }], "imageWidth": 1280 }');
+    const names = new Set(landmarkPoints(store.get()).map((l) => l.name));
+    const needPx = list.some((l) => l.u === undefined);
+    let W = Number(body.imageWidth) || 0;
+    let H = Number(body.imageHeight) || 0;
+    if (needPx && (!W || !H)) {
+      const s = await io.webcamSize();
+      if (!W) W = s.width;
+      if (!H) H = Math.round((W * s.height) / s.width);
+    }
+    const parsed = list.map((l) => {
+      if (!l || typeof l.point !== 'string') throw httpError(400, 'Each landmark needs a "point" name (see GET /api/calibration/points)');
+      if (!names.has(l.point)) throw httpError(400, `Unknown point "${l.point}". GET /api/calibration/points lists them.`);
+      const u = l.u !== undefined ? Number(l.u) : Number(l.x) / W;
+      const v = l.v !== undefined ? Number(l.v) : Number(l.y) / H;
+      if (!Number.isFinite(u) || !Number.isFinite(v)) throw httpError(400, `Landmark "${l.point}" needs x and y (or u and v)`);
+      return { point: l.point, u, v };
+    });
+    const current = body.replace ? [] : store.get().calibration.landmarks.filter((m) => !parsed.some((p) => p.point === m.point));
+    return store.patchCalibration({ landmarks: [...current, ...parsed] }).landmarks;
+  }
+
+  function removeLandmarks(names) {
+    const keep = names && names.length ? store.get().calibration.landmarks.filter((l) => !names.includes(l.point)) : [];
+    return store.patchCalibration({ landmarks: keep }).landmarks;
+  }
+
+  /**
+   * A fresh webcam frame with landmarks, model wireframe (from the last solved webcam pose) and an
+   * optional pixel grid. opts: { grid, maxWidth, crop: {x,y,width,height}, snap }
+   */
+  async function overlay(opts = {}) {
+    const state = store.get();
+    const frame = await io.grabFrame({ maxWidth: 0 });
+    let lms = toPixels(state.calibration.landmarks, frame);
+    if (opts.snap) lms = snapLandmarks(frame, lms, opts.snap === true ? 0.012 * frame.width : Number(opts.snap));
+    const cam = state.calibration.camera ? { ...state.calibration.camera, width: frame.width, height: frame.height } : null;
+    let out = drawOverlay(frame, { state, camera: cam, landmarks: lms, grid: 0 });
+    const ox = opts.crop ? Math.max(0, Math.floor(opts.crop.x)) : 0;
+    const oy = opts.crop ? Math.max(0, Math.floor(opts.crop.y)) : 0;
+    if (opts.crop) out = img.crop(out, opts.crop);
+    const cropW = out.width;
+    out = img.resize(out, opts.maxWidth);
+    // Grid labels in full-frame pixel coordinates, so they can be used for landmarks directly.
+    if (opts.grid) drawGridFull(out, opts.grid, ox, oy, cropW / out.width);
+    return img.encodePNG(out);
+  }
+
+  function drawGridFull(out, step, ox, oy, scale) {
+    const s = Math.max(1, Math.round(out.width / 900));
+    for (let X = Math.ceil(ox / step) * step; (X - ox) / scale < out.width; X += step) {
+      const x = (X - ox) / scale;
+      if (x < 1) continue;
+      img.line(out, { x, y: 0 }, { x, y: out.height - 1 }, '#00e5ff', 1, 0.35);
+      img.text(out, x + 3, 3, X, '#00e5ff', 2 * s);
+    }
+    for (let Y = Math.ceil(oy / step) * step; (Y - oy) / scale < out.height; Y += step) {
+      const y = (Y - oy) / scale;
+      if (y < 1) continue;
+      img.line(out, { x: 0, y }, { x: out.width - 1, y }, '#00e5ff', 1, 0.35);
+      img.text(out, 3, y + 3, Y, '#00e5ff', 2 * s);
+    }
+  }
+
+  /**
+   * Suggest a dot color that stands out in this scene, like choosing a key color for a greenscreen.
+   * Grabs the scene with the projector black (ambient: what could be mistaken for a dot) and white
+   * (how well the surfaces reflect each color). Returns candidates sorted best first.
+   */
+  async function suggestColor({ settleMs, apply = false } = {}) {
+    if (running) throw httpError(409, 'A calibration is running');
+    running = true;
+    const wait = settleMs ?? store.get().calibration.settleMs;
+    let black;
+    let white;
+    try {
+      await io.showPattern({ width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] });
+      await sleep(wait);
+      black = await io.grabFrame({ maxWidth: 640 });
+      await io.showPattern({ width: 1, height: 1, background: '#ffffff', color: '#ffffff', radius: 0, points: [] });
+      await sleep(wait);
+      white = await io.grabFrame({ maxWidth: 640 });
+    } finally {
+      await io.showPattern(null).catch(() => {});
+      running = false;
+    }
+    const candidates = { '#ffffff': 'white', '#00ff00': 'green', '#00ffff': 'cyan', '#ff00ff': 'magenta', '#ffff00': 'yellow', '#ff0000': 'red', '#0000ff': 'blue' };
+    const n = black.width * black.height;
+    const results = Object.entries(candidates).map(([hex, name]) => {
+      const c = D.hexRgb(hex).map((v) => v / 255);
+      const sum = c[0] + c[1] + c[2];
+      const w = c.map((v) => v / sum);
+      let signal = 0;
+      let lit = 0;
+      let conflict = 0;
+      for (let i = 0, p = 0; i < n; i++, p += 4) {
+        const b = [black.data[p], black.data[p + 1], black.data[p + 2]];
+        const wh = [white.data[p], white.data[p + 1], white.data[p + 2]];
+        const gain = w[0] * (wh[0] - b[0]) + w[1] * (wh[1] - b[1]) + w[2] * (wh[2] - b[2]);
+        const total = (wh[0] - b[0] + wh[1] - b[1] + wh[2] - b[2]) / 3;
+        if (total > 8) {
+          lit++;
+          signal += Math.max(0, gain) / 255;
+        }
+        // Bright things that already look like this color without projector light (lamps, screens, colored objects).
+        const lum = (b[0] + b[1] + b[2]) / 3;
+        if (lum > 50) {
+          const m = Math.max(...b);
+          const chroma = b.map((v) => v / m);
+          const sim = 1 - Math.max(...chroma.map((v, k) => Math.abs(v - c[k])));
+          if (sim > 0.75) conflict++;
+        }
+      }
+      const s = lit ? signal / lit : 0;
+      const cf = conflict / n;
+      return { color: hex, name, signal: Math.round(s * 1000) / 1000, conflict: Math.round(cf * 10000) / 10000, score: Math.round(s * Math.max(0, 1 - 20 * cf) * 1000) / 1000 };
+    });
+    results.sort((a, b) => b.score - a.score);
+    if (apply) store.patchCalibration({ dots: { color: results[0].color, background: '#000000' } });
+    return { suggested: results[0].color, applied: !!apply, candidates: results };
+  }
+
+  /** Dot grid spec for showing the pattern by hand (settings.dots). */
+  async function dotsSpec() {
+    const size = await io.outputSize();
+    const layout = D.dotLayout(store.get().calibration.dots, size.width, size.height);
+    return D.frameSpec(layout, { show: 'all' });
+  }
+
+  return {
+    run,
+    points,
+    setLandmarks,
+    removeLandmarks,
+    overlay,
+    dotsSpec,
+    suggestColor,
+    get running() {
+      return running;
+    },
+    last: () => last && last.result,
+    debugImage: () => {
+      if (!last) throw httpError(404, 'No calibration has run yet');
+      return last.debugImage;
+    },
+  };
+}
+
+module.exports = { createCalibrator };
