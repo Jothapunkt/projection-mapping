@@ -5,6 +5,8 @@
 // self-signed certificate is created once and kept in the data folder (the phone shows a warning
 // once; accept it). Signaling is one HTTP POST: the phone sends its offer with all ICE candidates and
 // gets the answer back (no STUN/TURN; phone and PC must be on the same network).
+// Several phones can be connected at once: each one sends a name (kept on the phone, editable on the
+// page, or preset with ?name=...) and shows up as the camera device "phone:<name>".
 
 const fs = require('fs');
 const os = require('os');
@@ -98,13 +100,15 @@ function phonePage() {
   html,body{margin:0;height:100%;background:#000;color:#eee;font:15px -apple-system,system-ui,sans-serif}
   video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
   #ui{position:fixed;left:0;right:0;bottom:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(0,0,0,.65);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-  select,button{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #555;background:#222;color:#eee}
+  select,button,input{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #555;background:#222;color:#eee}
   button.go{background:#2f7d32;border-color:#2f7d32;font-weight:600}
+  #name{width:7.5em}
   #status{flex-basis:100%;font-size:13px;color:#bbb}
   .hide{display:none!important}
 </style></head><body>
 <video id="v" autoplay muted playsinline></video>
 <div id="ui">
+  <input id="name" maxlength="32" autocapitalize="off" autocorrect="off" spellcheck="false" title="Camera name: each phone needs its own (letters, digits, -)">
   <select id="cam"><option value="">Back camera</option></select>
   <select id="res">
     <option value="1280x720">720p</option>
@@ -126,6 +130,23 @@ const $ = (id) => document.getElementById(id);
 const OFFER_URL = location.pathname.replace(/\\/$/, '') + '/offer';
 let stream = null, pc = null, running = false, wake = null, statsTimer = null, retryTimer = null;
 const status = (t) => ($('status').textContent = t);
+
+// Camera name: tells several phones apart (device "phone:<name>" in the app). Kept on this phone.
+const cleanName = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+function defaultName() {
+  const ua = navigator.userAgent;
+  const kind = /iPhone/.test(ua) ? 'iphone' : /iPad/.test(ua) ? 'ipad' : /Android/.test(ua) ? 'android' : 'phone';
+  return kind + '-' + Math.random().toString(36).slice(2, 5);
+}
+let phoneName = cleanName(new URLSearchParams(location.search).get('name')) || cleanName(localStorage.getItem('pmPhoneName')) || defaultName();
+localStorage.setItem('pmPhoneName', phoneName);
+$('name').value = phoneName;
+$('name').onchange = () => {
+  phoneName = cleanName($('name').value) || defaultName();
+  $('name').value = phoneName;
+  localStorage.setItem('pmPhoneName', phoneName);
+  if (running) start();
+};
 
 async function listCameras() {
   const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
@@ -171,7 +192,7 @@ async function connect() {
   pc.onconnectionstatechange = () => {
     if (my !== pc) return;
     const s = pc.connectionState;
-    if (s === 'connected') status('Streaming…');
+    if (s === 'connected') status('Streaming as "' + phoneName + '"…');
     if (s === 'failed' || s === 'disconnected' || s === 'closed') { status('Connection ' + s + ', reconnecting…'); retry(); }
   };
   await pc.setLocalDescription(await pc.createOffer());
@@ -179,7 +200,7 @@ async function connect() {
   const s = track.getSettings();
   const res = await fetch(OFFER_URL, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sdp: pc.localDescription.sdp, info: { label: track.label, width: s.width, height: s.height, frameRate: s.frameRate, userAgent: navigator.userAgent } }),
+    body: JSON.stringify({ sdp: pc.localDescription.sdp, info: { id: phoneName, label: track.label, width: s.width, height: s.height, frameRate: s.frameRate, userAgent: navigator.userAgent } }),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status);
@@ -205,7 +226,7 @@ async function stats() {
     let codec = '';
     if (x.codecId && r.get(x.codecId)) codec = r.get(x.codecId).mimeType.replace('video/', '');
     const lim = x.qualityLimitationReason && x.qualityLimitationReason !== 'none' ? ' · limited by ' + x.qualityLimitationReason : '';
-    status('Streaming ' + (x.frameWidth || '?') + '×' + (x.frameHeight || '?') + ' @ ' + Math.round(x.framesPerSecond || 0) + ' fps · ' + (kbps / 1000).toFixed(1) + ' Mbit/s ' + codec + lim);
+    status('"' + phoneName + '": ' + (x.frameWidth || '?') + '×' + (x.frameHeight || '?') + ' @ ' + Math.round(x.framesPerSecond || 0) + ' fps · ' + (kbps / 1000).toFixed(1) + ' Mbit/s ' + codec + lim);
   });
 }
 
@@ -240,6 +261,12 @@ if (!navigator.mediaDevices) status('The camera is not available here. Open the 
 }
 
 // ---------- server ----------
+// The phone's name as used in the device id "phone:<name>": lowercase letters, digits and dashes.
+function phoneId(v) {
+  const id = String(v ?? '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+  return id || 'phone1';
+}
+
 /**
  * opts: { dataDir, port, host, onOffer({ sdp, info }) -> Promise<{ sdp }> }
  * Returns { urls, port, token, close() }.
@@ -281,6 +308,7 @@ async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', public
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         if (typeof body.sdp !== 'string') return reply(400, { error: 'sdp missing' });
         const info = body.info && typeof body.info === 'object' ? body.info : {};
+        info.id = phoneId(info.id);
         info.address = req.socket.remoteAddress;
         return reply(200, await onOffer({ sdp: body.sdp, info }));
       }
@@ -302,4 +330,4 @@ async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', public
   };
 }
 
-module.exports = { startPhoneServer, createCertificate, lanAddresses, phonePage };
+module.exports = { startPhoneServer, createCertificate, lanAddresses, phonePage, phoneId };

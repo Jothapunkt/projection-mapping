@@ -149,9 +149,17 @@ latency. That is much smoother than DroidCam-style apps or MJPEG.
    `https://<pc-ip>:7778/cam/<key>` (also `pm phone`). Open it with the iPhone camera / Safari.
 3. Safari warns about the certificate (it's self-signed, made by the app on first start): *Show
    Details → visit this website*. Then tap **Start** and allow the camera.
-4. In the app pick **Phone camera (WebRTC)** as the webcam (or **Use as main webcam**), or add it under
-   **Auto calibration → Cameras** as an extra camera (`pm webcam use phone`,
-   `pm cameras add phone --device phone`).
+4. In the app pick **Phone `<name>` (WebRTC)** as the webcam (or **Main webcam** in the phone list), or
+   add it under **Auto calibration → Cameras** as an extra camera (`pm webcam use phone:<name>`,
+   `pm cameras add phone --device phone:<name>`).
+
+**Several phones** can be connected at the same time, all through the same address. Each phone has a
+name in the first field of its page (made up on first use, e.g. `iphone-k3f`, and remembered on the
+phone; you can change it, or preset it with `?name=left` at the end of the URL). Each phone becomes
+its own camera, `phone:<name>`. Every phone needs a different name: if a second phone uses a name that
+is already connected, it is refused. Plain `phone` means the first connected phone. Click **Add another
+phone** in the Webcam panel to show the QR code again. Two or more streams at 1080p60 can be too much
+for the Wi-Fi; 1080p30 on each phone is plenty for calibration.
 
 On the phone you can pick the lens (wide / ultra-wide / front), 720p / 1080p / 4K, 30 / 60 fps, and
 whether to keep fps or sharpness when the encoder or network can't keep up. The page keeps the screen

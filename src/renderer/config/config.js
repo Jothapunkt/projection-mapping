@@ -548,17 +548,20 @@ let webcamOpts = JSON.parse(localStorage.getItem('webcam') || '{}');
 async function startWebcam(opts = webcamOpts) {
   webcamOpts = { ...webcamOpts, ...opts };
   localStorage.setItem('webcam', JSON.stringify(webcamOpts));
-  if (stream && stream !== phone.stream) stream.getTracks().forEach((t) => t.stop());
+  if (stream && !isPhoneStream(stream)) stream.getTracks().forEach((t) => t.stop());
   stream = null;
-  if (webcamOpts.deviceId === PHONE_ID) {
-    // The phone camera (WebRTC) as the main webcam; attached when the phone connects.
-    stream = phone.stream;
+  if (isPhoneId(webcamOpts.deviceId)) {
+    // A phone camera (WebRTC) as the main webcam; attached when that phone connects.
+    const deviceId = webcamOpts.deviceId;
+    const p = resolvePhone(deviceId);
+    stream = p?.stream || null;
     video.srcObject = stream;
     $('webcamLarge').srcObject = stream;
-    if (stream) await new Promise((r) => (video.readyState >= 1 ? r() : (video.onloadedmetadata = r)));
-    $('webcamInfo').textContent = stream ? `Phone ${video.videoWidth}×${video.videoHeight}` : 'Waiting for the phone to connect…';
+    // A stream of a phone that just dropped may never deliver metadata; don't wait forever.
+    if (stream) await new Promise((r) => (video.readyState >= 1 ? r() : ((video.onloadedmetadata = r), setTimeout(r, 3000))));
+    $('webcamInfo').textContent = stream ? `Phone ${p.id} ${video.videoWidth}×${video.videoHeight}` : 'Waiting for the phone to connect…';
     await refreshWebcamDevices();
-    return stream ? { deviceId: PHONE_ID, width: video.videoWidth, height: video.videoHeight } : { deviceId: PHONE_ID, waiting: true };
+    return stream ? { deviceId, phone: p.id, width: video.videoWidth, height: video.videoHeight } : { deviceId, waiting: true };
   }
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -588,13 +591,42 @@ async function startWebcam(opts = webcamOpts) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Phone camera over WebRTC: the phone opens the app's https page (src/main/phone.js) and sends an
-// offer; we answer here and receive its camera. Device id "phone" everywhere a webcam is chosen.
+// Phone cameras over WebRTC: each phone opens the app's https page (src/main/phone.js) and sends an
+// offer with its name (`info.id`); we answer here and receive its camera. Several phones can be
+// connected at once. Device id "phone:<name>" picks one phone wherever a webcam is chosen; plain
+// "phone" means the first connected phone (kept for single-phone setups and older projects).
 // ---------------------------------------------------------------------------------------------
 const PHONE_ID = 'phone';
-const phone = { pc: null, stream: null, video: document.createElement('video'), info: null, stats: null, since: 0 };
-phone.video.muted = true;
-phone.video.playsInline = true;
+const MAX_PHONES = 16;
+const phones = new Map(); // id -> { id, pc, stream, video, info, stats, since, seen }
+
+const isPhoneId = (d) => typeof d === 'string' && (d === PHONE_ID || d.startsWith(`${PHONE_ID}:`));
+const isPhoneStream = (s) => [...phones.values()].some((p) => p.stream === s);
+const phoneConnected = (p) => !!p.stream && p.pc?.connectionState === 'connected';
+// Phones in a stable order: first connected first, then the rest by name.
+const phoneList = () => [...phones.values()].sort((a, b) => (a.since || Infinity) - (b.since || Infinity) || a.id.localeCompare(b.id));
+function resolvePhone(deviceId) {
+  if (deviceId === PHONE_ID) return phoneList().find(phoneConnected) || phoneList().find((p) => p.stream) || null;
+  return phones.get(deviceId.slice(PHONE_ID.length + 1)) || null;
+}
+
+function phoneSlot(id) {
+  let p = phones.get(id);
+  if (p) return p;
+  if (phones.size >= MAX_PHONES) {
+    // Drop the phone that has been gone longest to make room.
+    const stale = phoneList().filter((x) => !phoneConnected(x)).sort((a, b) => a.seen - b.seen)[0];
+    if (!stale) throw Object.assign(new Error(`Too many phones (max ${MAX_PHONES})`), { status: 429 });
+    stale.pc?.close();
+    phones.delete(stale.id);
+  }
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  p = { id, pc: null, stream: null, video, info: null, stats: null, since: 0, seen: Date.now() };
+  phones.set(id, p);
+  return p;
+}
 
 function iceDone(pc, ms) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
@@ -609,22 +641,30 @@ function iceDone(pc, ms) {
   });
 }
 
-async function phoneOffer({ sdp, info }) {
+async function phoneOffer({ sdp, info = {} }) {
+  const id = String(info.id || 'phone1');
+  const existing = phones.get(id);
+  // Two phones with the same name would keep replacing each other; refuse the second one.
+  if (existing && phoneConnected(existing) && existing.info?.address && existing.info.address !== info.address) {
+    throw Object.assign(new Error(`The name "${id}" is already used by the phone at ${existing.info.address}. Pick another name.`), { status: 409 });
+  }
+  const phone = phoneSlot(id);
   if (phone.pc) phone.pc.close();
   const pc = new RTCPeerConnection({ iceServers: [] });
   phone.pc = pc;
-  phone.info = info || {};
+  phone.info = info;
   phone.stats = null;
+  phone.seen = Date.now();
   pc.ontrack = (e) => {
     if (pc !== phone.pc) return;
     try {
       e.receiver.jitterBufferTarget = 0; // lowest latency
     } catch {}
-    phoneAttach(e.streams[0] || new MediaStream([e.track]));
+    phoneAttach(phone, e.streams[0] || new MediaStream([e.track]));
   };
   pc.onconnectionstatechange = () => {
     if (pc !== phone.pc) return;
-    if (['failed', 'closed'].includes(pc.connectionState)) phoneAttach(null);
+    if (['failed', 'closed'].includes(pc.connectionState)) phoneAttach(phone, null);
     renderPhonePanel();
   };
   await pc.setRemoteDescription({ type: 'offer', sdp });
@@ -660,19 +700,30 @@ function lanBitrates(sdp, { start = 8000, min = 2000, max = 30000 } = {}) {
   return out.join('\r\n');
 }
 
-async function phoneAttach(s) {
+async function phoneAttach(phone, s) {
   phone.stream = s;
   phone.since = s ? Date.now() : 0;
+  phone.seen = Date.now();
   phone.video.srcObject = s;
   if (s) await phone.video.play().catch(() => {});
-  if (webcamOpts.deviceId === PHONE_ID) await startWebcam({});
+  // Re-attach the main webcam if it is a phone and that phone (or "the first phone") changed.
+  if (isPhoneId(webcamOpts.deviceId) && (resolvePhone(webcamOpts.deviceId)?.stream || null) !== stream) await startWebcam({});
   else await refreshWebcamDevices();
   renderPhonePanel();
 }
 
-async function phoneStats() {
+function forgetPhone(id) {
+  const p = phones.get(id);
+  if (!p) return;
+  phones.delete(id);
+  p.pc?.close();
+  phoneAttach(p, null);
+}
+
+async function phoneStats(phone) {
   const pc = phone.pc;
   if (!pc || pc.connectionState !== 'connected') return (phone.stats = null);
+  phone.seen = Date.now();
   const r = await pc.getStats();
   r.forEach((x) => {
     if (x.type !== 'inbound-rtp' || x.kind !== 'video') return;
@@ -695,56 +746,75 @@ async function phoneStats() {
 }
 
 function phoneStatus() {
-  const st = phone.stats;
-  return {
-    connected: !!phone.stream && phone.pc?.connectionState === 'connected',
-    state: phone.pc ? phone.pc.connectionState : 'none',
-    mainWebcam: webcamOpts.deviceId === PHONE_ID,
-    device: phone.info?.label || null,
-    address: phone.info?.address || null,
-    width: phone.video.videoWidth || null,
-    height: phone.video.videoHeight || null,
-    fps: st?.fps ?? null,
-    mbps: st?.mbps ?? null,
-    codec: st?.codec || null,
-    jitterBufferMs: st?.jitterBufferMs ?? null,
-    connectedSeconds: phone.since ? Math.round((Date.now() - phone.since) / 1000) : 0,
-  };
+  const main = isPhoneId(webcamOpts.deviceId) ? resolvePhone(webcamOpts.deviceId) : null;
+  const list = phoneList().map((p) => {
+    const st = p.stats;
+    return {
+      id: p.id,
+      deviceId: `${PHONE_ID}:${p.id}`,
+      connected: phoneConnected(p),
+      state: p.pc ? p.pc.connectionState : 'none',
+      mainWebcam: main === p,
+      device: p.info?.label || null,
+      address: p.info?.address || null,
+      width: p.video.videoWidth || null,
+      height: p.video.videoHeight || null,
+      fps: st?.fps ?? null,
+      mbps: st?.mbps ?? null,
+      codec: st?.codec || null,
+      jitterBufferMs: st?.jitterBufferMs ?? null,
+      connectedSeconds: p.since ? Math.round((Date.now() - p.since) / 1000) : 0,
+    };
+  });
+  return { connected: list.filter((p) => p.connected).length, phones: list };
 }
 
 let phoneInfo = null;
+let phoneShowQr = false;
 async function renderPhonePanel() {
   const el = $('phonePanel');
   if (!el) return;
   phoneInfo ||= await pm.phoneInfo().catch(() => ({ enabled: false, urls: [] }));
-  const s = phoneStatus();
   if (!phoneInfo.enabled) {
     el.replaceChildren(h('div', { class: 'muted small' }, `Phone camera off${phoneInfo.error ? `: ${phoneInfo.error}` : ''}`));
     return;
   }
-  const line = s.connected
-    ? `● ${s.width}×${s.height} @ ${s.fps ?? '…'} fps · ${s.mbps ?? '…'} Mbit/s ${s.codec || ''}`
-    : phone.pc ? `Phone: ${s.state}…` : 'Phone: not connected';
-  const showQr = !s.connected;
+  const s = phoneStatus();
+  const rows = s.phones.map((p) =>
+    h('div', { class: 'row', style: 'align-items:center;gap:6px' },
+      h('div', { class: 'small', style: `flex:1;${p.connected ? 'color:#8ce99a' : ''}`, title: `Device id ${p.deviceId}${p.address ? ` · ${p.address}` : ''}` },
+        p.connected
+          ? `● ${p.id} ${p.width}×${p.height} @ ${p.fps ?? '…'} fps · ${p.mbps ?? '…'} Mbit/s ${p.codec || ''}${p.mainWebcam ? ' · main' : ''}`
+          : `○ ${p.id}: ${p.state}`),
+      p.connected && !p.mainWebcam ? h('button', { onclick: () => startWebcam({ deviceId: p.deviceId }) }, 'Main webcam') : null,
+      !p.connected ? h('button', { onclick: () => forgetPhone(p.id), title: 'Remove from the list' }, 'Forget') : null));
+  const showQr = !s.connected || phoneShowQr;
   el.replaceChildren(
-    h('div', { class: 'small', style: s.connected ? 'color:#8ce99a' : '' }, line),
+    ...(rows.length ? rows : [h('div', { class: 'small' }, 'Phone: not connected')]),
+    s.connected ? h('button', { onclick: () => { phoneShowQr = !phoneShowQr; renderPhonePanel(); } }, phoneShowQr ? 'Hide QR code' : 'Add another phone') : null,
     showQr && phoneInfo.qr ? h('img', { src: phoneInfo.qr, style: 'width:160px;height:160px;display:block;margin:6px 0;image-rendering:pixelated' }) : null,
-    showQr ? h('div', { class: 'muted small' }, 'Scan with the phone camera, or open in Safari / Chrome on the phone (same Wi-Fi), accept the certificate warning, tap Start:') : null,
+    showQr ? h('div', { class: 'muted small' }, 'Scan with the phone camera, or open in Safari / Chrome on the phone (same Wi-Fi), accept the certificate warning, tap Start. Several phones can use the same address; give each a different name on its page:') : null,
     showQr ? h('div', { class: 'small', style: 'user-select:text;word-break:break-all' }, ...phoneInfo.urls.map((u) => h('div', {}, u))) : null,
-    s.connected && !s.mainWebcam ? h('div', { class: 'row' }, h('button', { onclick: () => startWebcam({ deviceId: PHONE_ID }) }, 'Use as main webcam')) : null,
   );
 }
 setInterval(async () => {
-  await phoneStats().catch(() => {});
-  if (phone.pc) renderPhonePanel();
+  await Promise.all([...phones.values()].map((p) => phoneStats(p).catch(() => {})));
+  if (phones.size) renderPhonePanel();
 }, 1000);
 renderPhonePanel();
 
 async function webcamDevices() {
   const devices = await navigator.mediaDevices.enumerateDevices();
+  const phoneDevs = phoneList().map((p) => ({ deviceId: `${PHONE_ID}:${p.id}`, label: `Phone ${p.id} (WebRTC)`, connected: phoneConnected(p) }));
+  // Keep a chosen phone selectable while it is not connected yet (e.g. right after an app restart).
+  const cur = webcamOpts.deviceId;
+  if (isPhoneId(cur) && cur !== PHONE_ID && !phoneDevs.some((d) => d.deviceId === cur)) {
+    phoneDevs.push({ deviceId: cur, label: `Phone ${cur.slice(PHONE_ID.length + 1)} (WebRTC, not connected)`, connected: false });
+  }
   return [
     ...devices.filter((d) => d.kind === 'videoinput').map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` })),
-    { deviceId: PHONE_ID, label: 'Phone camera (WebRTC)', connected: !!phone.stream },
+    ...phoneDevs,
+    { deviceId: PHONE_ID, label: 'Phone camera (WebRTC, first connected)', connected: phoneList().some(phoneConnected) },
   ];
 }
 
@@ -782,9 +852,10 @@ function grabWebcam({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null }
 const extraStreams = new Map(); // deviceId -> { video, stream }
 async function extraVideo(deviceId) {
   if (deviceId === webcamOpts.deviceId) return video;
-  if (deviceId === PHONE_ID) {
-    if (!phone.stream || !phone.video.videoWidth) throw new Error('The phone camera is not connected');
-    return phone.video;
+  if (isPhoneId(deviceId)) {
+    const p = resolvePhone(deviceId);
+    if (!p || !phoneConnected(p) || !p.video.videoWidth) throw new Error(`The phone camera ${deviceId === PHONE_ID ? '' : `"${deviceId.slice(PHONE_ID.length + 1)}" `}is not connected`);
+    return p.video;
   }
   let e = extraStreams.get(deviceId);
   if (!e) {

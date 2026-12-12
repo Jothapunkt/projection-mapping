@@ -91,7 +91,7 @@ Feedback loop images (default folder: ./captures)
          [--diff [--gain G]] [--settle-ms MS]                   --diff: projection on minus off (only the projected light)
   webcam devices                               List cameras
   webcam use <deviceId|index>                  Switch camera
-  phone                                        Phone camera (WebRTC): address to open on the phone, status, fps
+  phone                                        Phone cameras (WebRTC): address to open on phones, connected phones, fps
   capture [dir] [--max-width N]                Save a webcam frame and an output screenshot together
 
 Bulk changes (one call, one undo step)
@@ -675,11 +675,17 @@ const commands = {
   phone: async () => {
     const p = await api('GET', '/api/phone');
     if (!p.enabled) return out(`Phone camera is off${p.error ? `: ${p.error}` : ''} (start the app with --phone-port <port>).`);
-    const lines = [p.connected
-      ? `Connected: ${p.device || 'phone'} (${p.address}) ${p.width}x${p.height} @ ${p.fps} fps, ${p.mbps} Mbit/s ${p.codec || ''}, jitter buffer ${p.jitterBufferMs ?? '?'} ms${p.mainWebcam ? ' [main webcam]' : ''}`
-      : `Not connected (${p.state}). Open on the phone (same Wi-Fi), accept the certificate warning, tap Start:`];
-    if (!p.connected) lines.push(...p.urls.map((u) => `  ${u}`));
-    lines.push('Use it: "pm webcam use phone" (main webcam) or "pm cameras add phone --device phone" (extra camera).');
+    const phones = p.phones || [];
+    const lines = phones.length ? [`Phones (${p.connected} connected):`] : ['No phone connected.'];
+    for (const x of phones) {
+      lines.push(x.connected
+        ? `  ${x.deviceId}  ${x.device || ''} (${x.address}) ${x.width}x${x.height} @ ${x.fps} fps, ${x.mbps} Mbit/s ${x.codec || ''}, jitter buffer ${x.jitterBufferMs ?? '?'} ms${x.mainWebcam ? ' [main webcam]' : ''}`
+        : `  ${x.deviceId}  not connected (${x.state})`);
+    }
+    lines.push('Add a phone: open on it (same Wi-Fi), accept the certificate warning, give it a name, tap Start:');
+    lines.push(...p.urls.map((u) => `  ${u}`));
+    const ex = phones.find((x) => x.connected)?.id || 'iphone-abc';
+    lines.push(`Use one: "pm webcam use phone:${ex}" (main webcam) or "pm cameras add ${ex} --device phone:${ex}" (extra camera). "phone" alone = first connected phone.`);
     return out(lines.join('\n'));
   },
   cameras: async ([sub, id]) => {
