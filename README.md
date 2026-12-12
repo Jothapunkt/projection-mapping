@@ -14,17 +14,20 @@ projector's point of view, fullscreen on the projector, so each face lands on th
 surface. Every face can show a flat color, an image, an animated GIF or a video, or be turned off.
 
 - **Output window**: opens fullscreen on the second monitor (the projector). If only one monitor
-  is connected it opens as a normal window. F11 toggles fullscreen.
+  is connected it opens as a normal window.
 - **Config window**: opens on the main monitor. Shapes list, shape and face editor, projector and
   output settings, media library, webcam picker, and a preview with three views: free 3D view,
   "through projector" (what the output shows), and the live webcam image.
+- **Hotkeys** (work in both windows): **F1 / F2 / F3** move the output to monitor 1 / 2 / 3 and
+  make it fullscreen, **F11** toggles fullscreen. Monitors are numbered left to right; the number is
+  shown on the projector when you switch, and in the Display dropdown.
 - **API + CLI**: everything in the config window is also available over HTTP on
   `http://127.0.0.1:7777`, plus a webcam snapshot and a screenshot of the output. See
   [docs/API.md](docs/API.md).
 
 ## Run it
 
-Needs [Node.js](https://nodejs.org) 18 or newer (22 LTS recommended). Works on Windows, macOS and Linux.
+Needs [Node.js](https://nodejs.org) 22.12 or newer (24 LTS recommended; on Windows, [nvm-windows](https://github.com/coreybutler/nvm-windows) makes switching easy). Works on Windows, macOS and Linux.
 
 ```sh
 git clone https://github.com/Jothapunkt/projection-mapping.git
@@ -45,7 +48,7 @@ Pass after `npm start --` (or set the matching `PM_*` environment variable):
 | `--port 7777` | 7777 | API port (`PM_PORT`) |
 | `--host 127.0.0.1` | localhost only | Use `0.0.0.0` to reach the API from another machine; then also set `--token` |
 | `--token SECRET` | none | Require `Authorization: Bearer SECRET` (or `?token=`) on API calls |
-| `--display ID` | first non-main monitor | Which monitor gets the output window (see `pm displays`) |
+| `--display N` | first non-main monitor | Which monitor gets the output window: a number 1, 2, 3 ... (left to right) or an id from `pm displays` |
 | `--windowed` | off | Don't go fullscreen on start |
 | `--data DIR` | app data folder | Where `project.json` and `media/` live |
 | `--project FILE` | `DIR/project.json` | Scene file (autosaved on every change) |

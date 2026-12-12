@@ -29,7 +29,8 @@ Projector and output
   edges on|off                       White outlines over the normal content
   blackout on|off                    Output pure black
   displays                           List monitors
-  output <displayId> [--windowed]    Move the output window to a monitor (fullscreen by default)
+  output <monitor|displayId> [--windowed]
+                                     Move the output window to monitor 1, 2, 3 ... (or a display id), fullscreen by default
 
 Media
   media                              List media files
@@ -222,10 +223,13 @@ const commands = {
   blackout: async ([v]) => out(await api('PATCH', '/api/settings', { blackout: onOff(v) })),
   displays: async () => {
     for (const d of await api('GET', '/api/displays')) {
-      out(`${String(d.id).padEnd(12)} ${d.label} ${d.pixels.width}x${d.pixels.height} at (${d.bounds.x},${d.bounds.y})${d.primary ? ' [main]' : ''}${d.output ? ' [output]' : ''}`);
+      out(`${d.label.padEnd(24)} id ${String(d.id).padEnd(12)} ${d.pixels.width}x${d.pixels.height} at (${d.bounds.x},${d.bounds.y})${d.primary ? ' [main]' : ''}${d.output ? ' [output]' : ''}`);
     }
   },
-  output: async ([id]) => out(await api('POST', '/api/output', { displayId: id, fullscreen: !opts.windowed })),
+  output: async ([id]) => {
+    const which = /^[1-9]$/.test(id) ? { number: +id } : { displayId: id };
+    out(await api('POST', '/api/output', { ...which, fullscreen: !opts.windowed }));
+  },
   media: async ([sub, ...files]) => {
     if (!sub) {
       const list = await api('GET', '/api/media');

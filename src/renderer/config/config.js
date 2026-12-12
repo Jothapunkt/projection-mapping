@@ -103,7 +103,7 @@ function renderOutputPanel() {
     field(
       'Display',
       select(
-        displayList.map((d) => [String(d.id), `${d.label}${d.primary ? ' (main)' : ''} ${d.pixels.width}×${d.pixels.height}`]),
+        displayList.map((d) => [String(d.id), `${d.number <= 3 ? `F${d.number} · ` : ''}${d.label}${d.primary ? ' · main' : ''} · ${d.pixels.width}×${d.pixels.height}`]),
         () => String(outDisplay?.id ?? ''),
         (v) => pm.setOutput({ displayId: v, fullscreen: true })
       )
@@ -111,6 +111,7 @@ function renderOutputPanel() {
     h('div', { class: 'row' },
       h('button', { onclick: () => pm.setOutput({ fullscreen: true }) }, 'Fullscreen'),
       h('button', { onclick: () => pm.setOutput({ fullscreen: false }) }, 'Windowed')),
+    h('div', { class: 'muted small' }, 'Hotkeys (in either window): F1–F3 move the output to monitor 1–3, F11 toggles fullscreen.'),
     field('Test pattern', input('checkbox', () => state.settings.testPattern, (v) => pm.call('patchSettings', { testPattern: v }))),
     field('Edges', input('checkbox', () => state.settings.showEdges, (v) => pm.call('patchSettings', { showEdges: v }))),
     field('Blackout', input('checkbox', () => state.settings.blackout, (v) => pm.call('patchSettings', { blackout: v }))),
@@ -461,6 +462,9 @@ pm.onMedia((list) => {
   mediaList = list;
   media.sync(list.map((m) => m.name));
   render();
+});
+pm.onToast((text) => {
+  $('viewHint').textContent = text;
 });
 pm.onDisplays((list) => {
   displayList = list;

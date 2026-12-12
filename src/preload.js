@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('pm', {
   onState: listen('pm:state'),
   onMedia: listen('pm:media'),
   onDisplays: listen('pm:displays'),
+  onToast: listen('pm:toast'),
   // Main process asks this window for something (webcam frame, screenshot) and waits for the answer.
   onRequest: (handler) => {
     ipcRenderer.on('pm:request', async (_e, { id, channel, payload }) => {
