@@ -256,7 +256,9 @@ cameras halved the projector position error compared with either one alone.
 
 ```sh
 pm webcam devices                                   # USB webcams and virtual ones (DroidCam, Iris, OBS)
-pm cameras add phone --device 1                     # a second device, by index or deviceId
+pm phone                                            # phone camera over WebRTC: URL to open on the phone, then fps/status
+pm cameras add phone --device phone                 # the WebRTC phone camera as an extra camera
+pm cameras add cam3 --device 1                      # or a second device, by index or deviceId
 pm cameras add phone --stream http://192.168.0.23:8080/video   # or a phone/IP camera stream (MJPEG or JPEG snapshot URL)
 pm cameras                                          # list: id, source, landmarks, [pose solved]
 pm webcam phone.jpg --camera phone                  # check the image
@@ -267,7 +269,11 @@ pm calibrate                                        # uses every camera with 6+ 
 
 - The main webcam is the one chosen in the config window, id `main`. Every per-camera command
   (`webcam`, `landmarks ...`, `scan`, `lookup`, `solve webcam`, `dots suggest`) takes `--camera <id>`.
-- Phone as a camera: either a virtual webcam app (DroidCam, Iris/EpocCam, Camo; it then appears in
+- Phone as a camera, best option: the built-in WebRTC phone camera (live 1080p60, low latency, no
+  app). `pm phone` prints the URL to open on the phone (or shows status/fps once connected); then
+  `pm webcam use phone` or `pm cameras add phone --device phone`. The user has to open the page and
+  tap Start on the phone; you can't do that for them. If `pm phone` says not connected, ask them to.
+- Phone as a camera, alternatives: a virtual webcam app (DroidCam, Iris/EpocCam, Camo; it then appears in
   `pm webcam devices`) or an IP camera app that serves MJPEG (e.g. "IP Webcam" on Android:
   `http://<phone-ip>:8080/video`, snapshot `.../shot.jpg`). The phone must be on the same network and
   must not move after its landmarks are set. Lock its exposure and focus in the app.

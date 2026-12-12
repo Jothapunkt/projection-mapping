@@ -1,0 +1,305 @@
+'use strict';
+// Phone camera over WebRTC: an HTTPS page on the local network that a phone (iPhone Safari, Android
+// Chrome) opens; it sends its camera to the config window peer to peer (H.264/VP8, up to 1080p60,
+// low latency). HTTPS is needed because browsers only allow the camera on secure pages, so a
+// self-signed certificate is created once and kept in the data folder (the phone shows a warning
+// once; accept it). Signaling is one HTTP POST: the phone sends its offer with all ICE candidates and
+// gets the answer back (no STUN/TURN; phone and PC must be on the same network).
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const https = require('https');
+const crypto = require('crypto');
+
+// ---------- self-signed certificate (EC P-256, minimal DER encoder) ----------
+function derLen(n) {
+  if (n < 0x80) return Buffer.from([n]);
+  const bytes = [];
+  for (let x = n; x > 0; x >>= 8) bytes.unshift(x & 0xff);
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+const der = (tag, ...parts) => {
+  const body = Buffer.concat(parts);
+  return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+};
+const seq = (...p) => der(0x30, ...p);
+function oid(s) {
+  const n = s.split('.').map(Number);
+  const out = [40 * n[0] + n[1]];
+  for (const v of n.slice(2)) {
+    const b = [v & 0x7f];
+    for (let x = v >>> 7; x > 0; x >>>= 7) b.unshift(0x80 | (x & 0x7f));
+    out.push(...b);
+  }
+  return der(0x06, Buffer.from(out));
+}
+const utf8 = (s) => der(0x0c, Buffer.from(s, 'utf8'));
+function utcTime(d) {
+  const p = (x) => String(x).padStart(2, '0');
+  return der(0x17, Buffer.from(`${p(d.getUTCFullYear() % 100)}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`));
+}
+const ext = (id, value) => seq(oid(id), der(0x04, value));
+
+function createCertificate({ name = 'Projection Mapping phone camera', ips = [], dns = [] } = {}) {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const sigAlg = seq(oid('1.2.840.10045.4.3.2')); // ecdsa-with-SHA256
+  const subject = seq(der(0x31, seq(oid('2.5.4.3'), utf8(name))));
+  const serial = crypto.randomBytes(16);
+  serial[0] &= 0x7f;
+  const now = Date.now();
+  const san = [
+    ...dns.map((d) => der(0x82, Buffer.from(d))),
+    ...ips.filter((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip)).map((ip) => der(0x87, Buffer.from(ip.split('.').map(Number)))),
+  ];
+  const tbs = seq(
+    der(0xa0, der(0x02, Buffer.from([2]))), // v3
+    der(0x02, serial),
+    sigAlg,
+    subject,
+    seq(utcTime(new Date(now - 86400e3)), utcTime(new Date(now + 800 * 86400e3))), // Apple: at most 825 days
+    subject,
+    publicKey.export({ type: 'spki', format: 'der' }),
+    der(0xa3, seq(
+      ext('2.5.29.17', seq(...san)), // subjectAltName
+      ext('2.5.29.37', seq(oid('1.3.6.1.5.5.7.3.1'))), // extKeyUsage: serverAuth
+    )),
+  );
+  const sig = crypto.sign('sha256', tbs, { key: privateKey, dsaEncoding: 'der' });
+  const cert = seq(tbs, sigAlg, der(0x03, Buffer.from([0]), sig));
+  const pem = (label, buf) => `-----BEGIN ${label}-----\n${buf.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END ${label}-----\n`;
+  return { cert: pem('CERTIFICATE', cert), key: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
+}
+
+// ---------- network addresses ----------
+const VIRTUAL = /vethernet|wsl|docker|virtualbox|vmware|vbox|hyper-v|loopback|tailscale|zerotier|utun|br-|veth|virbr/i;
+function lanAddresses() {
+  const out = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const a of list || []) {
+      if (a.family !== 'IPv4' && a.family !== 4) continue;
+      if (a.internal || a.address.startsWith('169.254.')) continue;
+      const priv = /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a.address);
+      out.push({ address: a.address, iface: name, score: (VIRTUAL.test(name) ? 0 : 2) + (priv ? 1 : 0) + (a.address.startsWith('192.168.') ? 1 : 0) });
+    }
+  }
+  return out.sort((a, b) => b.score - a.score);
+}
+
+// ---------- the page the phone opens ----------
+function phonePage() {
+  return `<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Phone camera</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#eee;font:15px -apple-system,system-ui,sans-serif}
+  video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+  #ui{position:fixed;left:0;right:0;bottom:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(0,0,0,.65);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  select,button{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #555;background:#222;color:#eee}
+  button.go{background:#2f7d32;border-color:#2f7d32;font-weight:600}
+  #status{flex-basis:100%;font-size:13px;color:#bbb}
+  .hide{display:none!important}
+</style></head><body>
+<video id="v" autoplay muted playsinline></video>
+<div id="ui">
+  <select id="cam"><option value="">Back camera</option></select>
+  <select id="res">
+    <option value="1280x720">720p</option>
+    <option value="1920x1080" selected>1080p</option>
+    <option value="3840x2160">4K</option>
+  </select>
+  <select id="fps"><option>30</option><option selected>60</option></select>
+  <select id="pref" title="When the network or encoder can't keep up">
+    <option value="maintain-framerate" selected>Keep fps</option>
+    <option value="maintain-resolution">Keep sharpness</option>
+    <option value="balanced">Balanced</option>
+  </select>
+  <button id="go" class="go">Start</button>
+  <button id="ui-hide" title="Hide the controls; tap the screen to show them">Hide</button>
+  <div id="status">Hold the phone in landscape and keep it still. Tap Start.</div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const OFFER_URL = location.pathname.replace(/\\/$/, '') + '/offer';
+let stream = null, pc = null, running = false, wake = null, statsTimer = null, retryTimer = null;
+const status = (t) => ($('status').textContent = t);
+
+async function listCameras() {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  const cur = $('cam').value;
+  $('cam').replaceChildren(...[['', 'Back camera'], ...devs.map((d, i) => [d.deviceId, d.label || 'Camera ' + (i + 1)])].map(([v, l]) => {
+    const o = document.createElement('option'); o.value = v; o.textContent = l; return o;
+  }));
+  $('cam').value = cur;
+}
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  const [w, h] = $('res').value.split('x').map(Number);
+  const fps = Number($('fps').value);
+  const video = { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps, max: fps } };
+  if ($('cam').value) video.deviceId = { exact: $('cam').value }; else video.facingMode = { ideal: 'environment' };
+  stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+  $('v').srcObject = stream;
+  await listCameras().catch(() => {});
+}
+
+function iceDone(pc, ms) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((r) => {
+    const t = setTimeout(r, ms);
+    pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); r(); } });
+  });
+}
+
+async function connect() {
+  clearTimeout(retryTimer);
+  if (pc) pc.close();
+  const track = stream.getVideoTracks()[0];
+  const my = pc = new RTCPeerConnection({ iceServers: [] });
+  const fps = Number($('fps').value);
+  const tr = pc.addTransceiver(track, { direction: 'sendonly', streams: [stream], sendEncodings: [{ maxBitrate: 25e6, maxFramerate: fps }] });
+  try {
+    const p = tr.sender.getParameters();
+    p.degradationPreference = $('pref').value;
+    p.encodings = (p.encodings && p.encodings.length ? p.encodings : [{}]).map((e) => ({ ...e, maxBitrate: 25e6, maxFramerate: fps }));
+    await tr.sender.setParameters(p);
+  } catch {}
+  pc.onconnectionstatechange = () => {
+    if (my !== pc) return;
+    const s = pc.connectionState;
+    if (s === 'connected') status('Streaming…');
+    if (s === 'failed' || s === 'disconnected' || s === 'closed') { status('Connection ' + s + ', reconnecting…'); retry(); }
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await iceDone(pc, 3000);
+  const s = track.getSettings();
+  const res = await fetch(OFFER_URL, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sdp: pc.localDescription.sdp, info: { label: track.label, width: s.width, height: s.height, frameRate: s.frameRate, userAgent: navigator.userAgent } }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status);
+  if (my !== pc) return;
+  await pc.setRemoteDescription({ type: 'answer', sdp: body.sdp });
+  status('Connecting…');
+}
+
+function retry(ms = 2000) {
+  clearTimeout(retryTimer);
+  if (!running) return;
+  retryTimer = setTimeout(() => connect().catch((e) => { status('Waiting for the app: ' + e.message); retry(3000); }), ms);
+}
+
+async function stats() {
+  if (!pc || pc.connectionState !== 'connected') return;
+  const r = await pc.getStats();
+  r.forEach((x) => {
+    if (x.type !== 'outbound-rtp' || x.kind !== 'video') return;
+    const now = x.timestamp, bytes = x.bytesSent;
+    const kbps = stats.last ? Math.round(((bytes - stats.last.bytes) * 8) / (now - stats.last.t)) : 0;
+    stats.last = { bytes, t: now };
+    let codec = '';
+    if (x.codecId && r.get(x.codecId)) codec = r.get(x.codecId).mimeType.replace('video/', '');
+    const lim = x.qualityLimitationReason && x.qualityLimitationReason !== 'none' ? ' · limited by ' + x.qualityLimitationReason : '';
+    status('Streaming ' + (x.frameWidth || '?') + '×' + (x.frameHeight || '?') + ' @ ' + Math.round(x.framesPerSecond || 0) + ' fps · ' + (kbps / 1000).toFixed(1) + ' Mbit/s ' + codec + lim);
+  });
+}
+
+async function start() {
+  try {
+    running = true;
+    $('go').textContent = 'Restart';
+    status('Opening camera…');
+    await openCamera();
+    if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen').catch(() => null);
+    status('Connecting to the app…');
+    await connect();
+    clearInterval(statsTimer);
+    statsTimer = setInterval(() => stats().catch(() => {}), 1000);
+  } catch (e) {
+    status('Error: ' + e.message + (location.protocol !== 'https:' ? ' (needs https)' : ''));
+    retry(3000);
+  }
+}
+$('go').onclick = start;
+for (const id of ['cam', 'res', 'fps', 'pref']) $(id).onchange = () => { if (running) start(); };
+$('ui-hide').onclick = (e) => { e.stopPropagation(); $('ui').classList.add('hide'); };
+$('v').onclick = () => $('ui').classList.remove('hide');
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && running) {
+    if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen').catch(() => null);
+    if (!stream || stream.getVideoTracks()[0].readyState === 'ended') start();
+  }
+});
+if (!navigator.mediaDevices) status('The camera is not available here. Open the https:// address and accept the certificate warning.');
+</script></body></html>`;
+}
+
+// ---------- server ----------
+/**
+ * opts: { dataDir, port, host, onOffer({ sdp, info }) -> Promise<{ sdp }> }
+ * Returns { urls, port, token, close() }.
+ */
+async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', publicHost = null, onOffer }) {
+  const file = path.join(dataDir, 'phone-camera.json');
+  let saved = null;
+  try {
+    saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {}
+  const addrs = lanAddresses();
+  if (!saved || !saved.cert || !saved.key || !saved.token) {
+    const ips = [...new Set(addrs.map((a) => a.address).concat(publicHost && /^\d/.test(publicHost) ? [publicHost] : []))];
+    saved = { token: crypto.randomBytes(9).toString('base64url'), ...createCertificate({ ips, dns: ['localhost', os.hostname()] }) };
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(saved, null, 2), { mode: 0o600 });
+  }
+  const base = `/cam/${saved.token}`;
+  const page = Buffer.from(phonePage());
+
+  const server = https.createServer({ cert: saved.cert, key: saved.key }, async (req, res) => {
+    const reply = (status, body, type = 'application/json; charset=utf-8') => {
+      const buf = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+      res.writeHead(status, { 'Content-Type': type, 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+      res.end(buf);
+    };
+    const url = new URL(req.url, 'https://x');
+    const p = url.pathname.replace(/\/$/, '');
+    try {
+      if (req.method === 'GET' && p === base) return reply(200, page, 'text/html; charset=utf-8');
+      if (req.method === 'POST' && p === `${base}/offer`) {
+        const chunks = [];
+        let size = 0;
+        for await (const c of req) {
+          size += c.length;
+          if (size > 256 * 1024) return reply(413, { error: 'Body too large' });
+          chunks.push(c);
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (typeof body.sdp !== 'string') return reply(400, { error: 'sdp missing' });
+        const info = body.info && typeof body.info === 'object' ? body.info : {};
+        info.address = req.socket.remoteAddress;
+        return reply(200, await onOffer({ sdp: body.sdp, info }));
+      }
+      reply(404, { error: 'Not found (use the address shown in the app)' });
+    } catch (err) {
+      reply(err.status || 500, { error: err.message });
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, resolve);
+  });
+  const hosts = publicHost ? [publicHost] : addrs.map((a) => a.address);
+  return {
+    port,
+    token: saved.token,
+    urls: hosts.map((h) => `https://${h}:${port}${base}`),
+    close: () => server.close(),
+  };
+}
+
+module.exports = { startPhoneServer, createCertificate, lanAddresses, phonePage };

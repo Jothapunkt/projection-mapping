@@ -278,6 +278,7 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('GET', '/api/screenshot', async (req, p, q) => services.screenshot(imageOpts(q)));
   route('GET', '/api/webcam', async (req, p, q) => services.webcamFrame(imageOpts(q)));
   route('GET', '/api/webcam/devices', () => services.webcamDevices());
+  route('GET', '/api/phone', () => services.phone());
   route('POST', '/api/webcam', async (req) => services.setWebcam(await readJson(req)));
 
   const server = http.createServer(async (req, res) => {

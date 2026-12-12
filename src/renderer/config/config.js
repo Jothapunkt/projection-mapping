@@ -548,8 +548,18 @@ let webcamOpts = JSON.parse(localStorage.getItem('webcam') || '{}');
 async function startWebcam(opts = webcamOpts) {
   webcamOpts = { ...webcamOpts, ...opts };
   localStorage.setItem('webcam', JSON.stringify(webcamOpts));
-  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (stream && stream !== phone.stream) stream.getTracks().forEach((t) => t.stop());
   stream = null;
+  if (webcamOpts.deviceId === PHONE_ID) {
+    // The phone camera (WebRTC) as the main webcam; attached when the phone connects.
+    stream = phone.stream;
+    video.srcObject = stream;
+    $('webcamLarge').srcObject = stream;
+    if (stream) await new Promise((r) => (video.readyState >= 1 ? r() : (video.onloadedmetadata = r)));
+    $('webcamInfo').textContent = stream ? `Phone ${video.videoWidth}×${video.videoHeight}` : 'Waiting for the phone to connect…';
+    await refreshWebcamDevices();
+    return stream ? { deviceId: PHONE_ID, width: video.videoWidth, height: video.videoHeight } : { deviceId: PHONE_ID, waiting: true };
+  }
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       video: {
@@ -577,9 +587,165 @@ async function startWebcam(opts = webcamOpts) {
   return settings;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Phone camera over WebRTC: the phone opens the app's https page (src/main/phone.js) and sends an
+// offer; we answer here and receive its camera. Device id "phone" everywhere a webcam is chosen.
+// ---------------------------------------------------------------------------------------------
+const PHONE_ID = 'phone';
+const phone = { pc: null, stream: null, video: document.createElement('video'), info: null, stats: null, since: 0 };
+phone.video.muted = true;
+phone.video.playsInline = true;
+
+function iceDone(pc, ms) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((r) => {
+    const t = setTimeout(r, ms);
+    pc.addEventListener('icegatheringstatechange', () => {
+      if (pc.iceGatheringState === 'complete') {
+        clearTimeout(t);
+        r();
+      }
+    });
+  });
+}
+
+async function phoneOffer({ sdp, info }) {
+  if (phone.pc) phone.pc.close();
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  phone.pc = pc;
+  phone.info = info || {};
+  phone.stats = null;
+  pc.ontrack = (e) => {
+    if (pc !== phone.pc) return;
+    try {
+      e.receiver.jitterBufferTarget = 0; // lowest latency
+    } catch {}
+    phoneAttach(e.streams[0] || new MediaStream([e.track]));
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc !== phone.pc) return;
+    if (['failed', 'closed'].includes(pc.connectionState)) phoneAttach(null);
+    renderPhonePanel();
+  };
+  await pc.setRemoteDescription({ type: 'offer', sdp });
+  await pc.setLocalDescription(await pc.createAnswer());
+  await iceDone(pc, 3000);
+  renderPhonePanel();
+  return { sdp: lanBitrates(pc.localDescription.sdp) };
+}
+
+// The phone's encoder (libwebrtc, also in Safari) reads these from our answer: start high instead of
+// ramping up from 300 kbit/s, and don't drop below a few Mbit/s on the local network.
+function lanBitrates(sdp, { start = 8000, min = 2000, max = 30000 } = {}) {
+  const params = `x-google-start-bitrate=${start};x-google-min-bitrate=${min};x-google-max-bitrate=${max}`;
+  const lines = sdp.split('\r\n');
+  const out = [];
+  const videoPts = new Set(); // video payload types seen in rtpmap lines but not yet in an fmtp line
+  for (const line of lines) {
+    const fm = /^a=fmtp:(\d+) (.*)$/.exec(line);
+    if (fm && videoPts.has(fm[1])) {
+      out.push(`${line};${params}`);
+      videoPts.delete(fm[1]);
+      continue;
+    }
+    out.push(line);
+    const rm = /^a=rtpmap:(\d+) (H264|VP8|VP9|AV1|H265)\/90000/i.exec(line);
+    if (rm) videoPts.add(rm[1]);
+  }
+  // Codecs without an fmtp line get one right after their rtpmap.
+  for (const pt of videoPts) {
+    const i = out.findIndex((l) => l.startsWith(`a=rtpmap:${pt} `));
+    if (i >= 0) out.splice(i + 1, 0, `a=fmtp:${pt} ${params}`);
+  }
+  return out.join('\r\n');
+}
+
+async function phoneAttach(s) {
+  phone.stream = s;
+  phone.since = s ? Date.now() : 0;
+  phone.video.srcObject = s;
+  if (s) await phone.video.play().catch(() => {});
+  if (webcamOpts.deviceId === PHONE_ID) await startWebcam({});
+  else await refreshWebcamDevices();
+  renderPhonePanel();
+}
+
+async function phoneStats() {
+  const pc = phone.pc;
+  if (!pc || pc.connectionState !== 'connected') return (phone.stats = null);
+  const r = await pc.getStats();
+  r.forEach((x) => {
+    if (x.type !== 'inbound-rtp' || x.kind !== 'video') return;
+    const prev = phone.stats;
+    const dt = prev ? (x.timestamp - prev.t) / 1000 : 0;
+    phone.stats = {
+      t: x.timestamp,
+      bytes: x.bytesReceived,
+      frames: x.framesDecoded,
+      width: x.frameWidth,
+      height: x.frameHeight,
+      fps: dt > 0 ? Math.round((x.framesDecoded - prev.frames) / dt) : Math.round(x.framesPerSecond || 0),
+      mbps: dt > 0 ? Math.round(((x.bytesReceived - prev.bytes) * 8) / dt / 1e5) / 10 : 0,
+      codec: x.codecId && r.get(x.codecId) ? r.get(x.codecId).mimeType.replace('video/', '') : '',
+      jitterBufferMs: x.jitterBufferEmittedCount ? Math.round((x.jitterBufferDelay / x.jitterBufferEmittedCount) * 1000) : null,
+      dropped: x.framesDropped || 0,
+    };
+  });
+  return phone.stats;
+}
+
+function phoneStatus() {
+  const st = phone.stats;
+  return {
+    connected: !!phone.stream && phone.pc?.connectionState === 'connected',
+    state: phone.pc ? phone.pc.connectionState : 'none',
+    mainWebcam: webcamOpts.deviceId === PHONE_ID,
+    device: phone.info?.label || null,
+    address: phone.info?.address || null,
+    width: phone.video.videoWidth || null,
+    height: phone.video.videoHeight || null,
+    fps: st?.fps ?? null,
+    mbps: st?.mbps ?? null,
+    codec: st?.codec || null,
+    jitterBufferMs: st?.jitterBufferMs ?? null,
+    connectedSeconds: phone.since ? Math.round((Date.now() - phone.since) / 1000) : 0,
+  };
+}
+
+let phoneInfo = null;
+async function renderPhonePanel() {
+  const el = $('phonePanel');
+  if (!el) return;
+  phoneInfo ||= await pm.phoneInfo().catch(() => ({ enabled: false, urls: [] }));
+  const s = phoneStatus();
+  if (!phoneInfo.enabled) {
+    el.replaceChildren(h('div', { class: 'muted small' }, `Phone camera off${phoneInfo.error ? `: ${phoneInfo.error}` : ''}`));
+    return;
+  }
+  const line = s.connected
+    ? `● ${s.width}×${s.height} @ ${s.fps ?? '…'} fps · ${s.mbps ?? '…'} Mbit/s ${s.codec || ''}`
+    : phone.pc ? `Phone: ${s.state}…` : 'Phone: not connected';
+  const showQr = !s.connected;
+  el.replaceChildren(
+    h('div', { class: 'small', style: s.connected ? 'color:#8ce99a' : '' }, line),
+    showQr && phoneInfo.qr ? h('img', { src: phoneInfo.qr, style: 'width:160px;height:160px;display:block;margin:6px 0;image-rendering:pixelated' }) : null,
+    showQr ? h('div', { class: 'muted small' }, 'Scan with the phone camera, or open in Safari / Chrome on the phone (same Wi-Fi), accept the certificate warning, tap Start:') : null,
+    showQr ? h('div', { class: 'small', style: 'user-select:text;word-break:break-all' }, ...phoneInfo.urls.map((u) => h('div', {}, u))) : null,
+    s.connected && !s.mainWebcam ? h('div', { class: 'row' }, h('button', { onclick: () => startWebcam({ deviceId: PHONE_ID }) }, 'Use as main webcam')) : null,
+  );
+}
+setInterval(async () => {
+  await phoneStats().catch(() => {});
+  if (phone.pc) renderPhonePanel();
+}, 1000);
+renderPhonePanel();
+
 async function webcamDevices() {
   const devices = await navigator.mediaDevices.enumerateDevices();
-  return devices.filter((d) => d.kind === 'videoinput').map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` }));
+  return [
+    ...devices.filter((d) => d.kind === 'videoinput').map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` })),
+    { deviceId: PHONE_ID, label: 'Phone camera (WebRTC)', connected: !!phone.stream },
+  ];
 }
 
 async function refreshWebcamDevices() {
@@ -616,6 +782,10 @@ function grabWebcam({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null }
 const extraStreams = new Map(); // deviceId -> { video, stream }
 async function extraVideo(deviceId) {
   if (deviceId === webcamOpts.deviceId) return video;
+  if (deviceId === PHONE_ID) {
+    if (!phone.stream || !phone.video.videoWidth) throw new Error('The phone camera is not connected');
+    return phone.video;
+  }
   let e = extraStreams.get(deviceId);
   if (!e) {
     const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
@@ -711,6 +881,8 @@ pm.onRequest(async (channel, payload) => {
   if (channel === 'webcam:lock') return lockWebcam(payload);
   if (channel === 'webcam:devices') return { current: webcamOpts.deviceId || null, devices: await webcamDevices() };
   if (channel === 'webcam:set') return startWebcam(payload);
+  if (channel === 'phone:offer') return phoneOffer(payload);
+  if (channel === 'phone:status') return phoneStatus();
   throw new Error(`Unknown request ${channel}`);
 });
 

@@ -431,9 +431,15 @@ Workspaces save and copy them like media.
 | GET | `/api/webcam` | `format=jpeg\|png`, `quality=1-100`, `maxWidth=N`, `crop=x,y,w,h`, `diff=1` (projection on minus off), `gain`, `settle=ms` (wait first) | current webcam frame (JPEG by default) |
 | GET | `/api/webcam/devices` | | `{ current, devices: [{ deviceId, label }] }` |
 | POST | `/api/webcam` | `{ deviceId, width, height }` | switches camera, returns its settings |
+| GET | `/api/phone` | | phone camera: `{ enabled, urls, connected, state, mainWebcam, device, address, width, height, fps, mbps, codec, jitterBufferMs }` |
 | GET | `/api/screenshot` | `format=png\|jpeg`, `quality`, `maxWidth`, `crop=x,y,w,h` | a freshly rendered frame of the output window (PNG by default) |
 
 The webcam runs in the config window, so that window must stay open (it can be minimized).
+
+The phone camera (WebRTC, see README) is the device id `phone`: `POST /api/webcam {"deviceId":"phone"}`
+makes it the main webcam, `"source": { "kind": "device", "deviceId": "phone" }` adds it as an extra
+camera. It is served on a separate HTTPS port (`--phone-port`, default 7778, all interfaces), with
+only the page and its signaling endpoint behind a random key in the path.
 
 ## Displays
 

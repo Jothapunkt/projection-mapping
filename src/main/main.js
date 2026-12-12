@@ -10,6 +10,7 @@ const { createApiServer } = require('./api');
 const { createCalibrator } = require('./calib/runner');
 const { WorkspaceManager, EXTENSION } = require('./workspace');
 const { createHtmlHost } = require('./html');
+const { startPhoneServer } = require('./phone');
 
 // ---------- options ----------
 function arg(name, fallback) {
@@ -30,9 +31,15 @@ const OPTS = {
   // Simulated webcam for testing calibration without hardware: renders the modeled scene lit by the
   // projector from a hidden "true" projector pose (current pose + PM_SIM_OFFSET).
   simCamera: flag('sim-camera'),
+  // Phone camera over WebRTC (src/main/phone.js): HTTPS page on the LAN. 0 turns it off.
+  phonePort: parseInt(arg('phone-port', '7778'), 10),
+  phoneHost: arg('phone-host', null), // address shown to the phone, if the automatic choice is wrong
 };
 OPTS.project = path.resolve(arg('project', path.join(OPTS.dataDir, 'project.json')));
 OPTS.mediaDir = path.resolve(arg('media', path.join(OPTS.dataDir, 'media')));
+
+// WebRTC: offer real LAN addresses instead of mDNS names, so the phone can reach the app directly.
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 
 // For testing without a camera: a synthetic Chromium test video instead of a real webcam.
 if (flag('fake-webcam')) {
@@ -49,6 +56,8 @@ let configWin = null;
 let outputWin = null;
 let html = null; // HTML source host (src/main/html.js)
 let outputDisplayId = null;
+let phoneServer = null;
+let phoneError = null;
 
 // ---------- renderer request/response ----------
 let reqSeq = 0;
@@ -312,13 +321,13 @@ function buildMenu() {
           submenu: [
             ...(recent.length
               ? recent.map((r, i) => ({
-                  label: `${i < 9 ? `&${i + 1}  ` : ''}${r.name}`,
-                  sublabel: r.path,
-                  toolTip: r.path,
-                  enabled: r.exists,
-                  accelerator: i < 9 ? `CmdOrCtrl+Shift+${i + 1}` : undefined,
-                  click: () => wsOpen(r.path),
-                }))
+                label: `${i < 9 ? `&${i + 1}  ` : ''}${r.name}`,
+                sublabel: r.path,
+                toolTip: r.path,
+                enabled: r.exists,
+                accelerator: i < 9 ? `CmdOrCtrl+Shift+${i + 1}` : undefined,
+                click: () => wsOpen(r.path),
+              }))
               : [{ label: 'No recent workspaces', enabled: false }]),
             { type: 'separator' },
             { label: 'Clear Recent', enabled: recent.length > 0, click: () => workspace.clearRecent() },
@@ -397,8 +406,8 @@ function createOutputWindow() {
   outputWin.webContents.on('did-finish-load', () => {
     if (html) html.resetWindow('output');
     setTimeout(() => {
-      if (store.get().settings.dots && !calibrator.running) showPattern(null).catch(() => {});
-      if (drawing.items.length || drawing.mode === 'replace') setDrawing(drawing).catch(() => {});
+      if (store.get().settings.dots && !calibrator.running) showPattern(null).catch(() => { });
+      if (drawing.items.length || drawing.mode === 'replace') setDrawing(drawing).catch(() => { });
     }, 800);
   });
   handleHotkeys(outputWin);
@@ -480,7 +489,7 @@ async function fetchJpeg(url, timeoutMs = 8000) {
     const reader = res.body.getReader();
     let buf = Buffer.alloc(0);
     let skipped = false;
-    for (;;) {
+    for (; ;) {
       const { value, done } = await reader.read();
       if (done) throw new Error('stream ended');
       buf = Buffer.concat([buf, Buffer.from(value)]);
@@ -574,7 +583,7 @@ store.on('change', (st) => {
   const key = st.settings.dots ? JSON.stringify(st.calibration.dots) : 'null';
   if (key === lastDotsKey) return;
   lastDotsKey = key;
-  showPattern(null).catch(() => {});
+  showPattern(null).catch(() => { });
 });
 
 // ---------- services shared by IPC and the HTTP API ----------
@@ -655,6 +664,10 @@ const services = {
     return requestRenderer(configWin, 'webcam:devices', {});
   },
   webcamDevices: () => requestRenderer(configWin, 'webcam:devices', {}),
+  async phone() {
+    const status = await requestRenderer(configWin, 'phone:status', {}).catch(() => ({ connected: false }));
+    return { enabled: !!phoneServer, urls: phoneServer ? phoneServer.urls : [], error: phoneError, ...status };
+  },
   setWebcam: (opts) => requestRenderer(configWin, 'webcam:set', opts || {}),
   // Point the projector at a world position. Camera looks down -Z; rotation order YXZ.
   lookAt(target = {}) {
@@ -699,6 +712,14 @@ ipcMain.handle('pm:calibration:removeLandmarks', (_e, names, camera) => calibrat
 ipcMain.handle('pm:camera:frame', async (_e, camera) => {
   const r = await services.webcamFrame({ camera, format: 'jpeg', quality: 80, maxWidth: 1280 });
   return `data:${r.type};base64,${r.buffer.toString('base64')}`;
+});
+ipcMain.handle('pm:phone:info', async () => {
+  if (!phoneServer) return { enabled: false, urls: [], error: phoneError };
+  let qr = null;
+  try {
+    qr = await require('qrcode').toDataURL(phoneServer.urls[0], { margin: 1, width: 240 });
+  } catch { }
+  return { enabled: true, urls: phoneServer.urls, qr };
 });
 ipcMain.handle('pm:media:list', () => media.list());
 ipcMain.handle('pm:media:import', async () => {
@@ -759,6 +780,20 @@ app.whenReady().then(async () => {
     console.log(`API listening on http://${OPTS.host}:${OPTS.port}/api`);
   } catch (err) {
     dialog.showErrorBox('Projection Mapping', `Could not start the API on port ${OPTS.port}: ${err.message}\nStart with --port <other port>.`);
+  }
+  if (OPTS.phonePort > 0) {
+    try {
+      phoneServer = await startPhoneServer({
+        dataDir: OPTS.dataDir,
+        port: OPTS.phonePort,
+        publicHost: OPTS.phoneHost,
+        onOffer: (offer) => requestRenderer(configWin, 'phone:offer', offer, 15000),
+      });
+      console.log(`Phone camera: open ${phoneServer.urls.join(' or ')} on the phone`);
+    } catch (err) {
+      phoneError = err.message;
+      console.warn(`Phone camera server not started on port ${OPTS.phonePort}: ${err.message}`);
+    }
   }
   console.log(`Project file: ${OPTS.project}`);
   console.log(`Media folder: ${OPTS.mediaDir}`);

@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('pm', {
   calibrate: (opts) => ipcRenderer.invoke('pm:calibrate', opts),
   calibrationPoints: (opts) => ipcRenderer.invoke('pm:calibration:points', opts),
   cameraFrame: (camera) => ipcRenderer.invoke('pm:camera:frame', camera),
+  phoneInfo: () => ipcRenderer.invoke('pm:phone:info'),
   setLandmarks: (body) => ipcRenderer.invoke('pm:calibration:landmarks', body),
   removeLandmarks: (names, camera) => ipcRenderer.invoke('pm:calibration:removeLandmarks', names, camera),
   listMedia: () => ipcRenderer.invoke('pm:media:list'),

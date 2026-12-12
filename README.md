@@ -55,6 +55,8 @@ Pass after `npm start --` (or set the matching `PM_*` environment variable):
 | `--data DIR` | app data folder | Where `project.json` and `media/` live |
 | `--project FILE` | `DIR/project.json` | Scene file (autosaved on every change) |
 | `--fake-webcam` | off | Use Chromium's synthetic test video instead of a camera |
+| `--phone-port 7778` | 7778 | HTTPS port for the phone camera page (`PM_PHONE_PORT`); `0` turns it off |
+| `--phone-host IP` | auto | Address put in the phone URL / QR code, if the automatic choice (first LAN IPv4) is wrong |
 | `--sim-camera` | off | Simulated webcam that sees the modeled scene lit by a hidden "true" projector, for testing calibration |
 
 Example: `npm start -- --display 2 --port 8000`
@@ -135,6 +137,29 @@ The app can measure the projector itself with the webcam:
    projector pose, field of view and lens shift are set. The result shows the remaining error in
    projector pixels and warns about shapes that don't match.
 
+### Phone as a camera (WebRTC, live)
+
+The app serves a page for your phone on the local network, so no camera app is needed. The phone sends
+its camera to the app peer to peer over WebRTC: hardware H.264, up to 1080p60, with about 100 ms
+latency. That is much smoother than DroidCam-style apps or MJPEG.
+
+1. Phone and PC on the same Wi-Fi (or the PC on Ethernet in the same network). The first time, allow
+   the app through the firewall (Windows asks; tick *Private networks*).
+2. The config window's **Webcam** panel shows a QR code and the address
+   `https://<pc-ip>:7778/cam/<key>` (also `pm phone`). Open it with the iPhone camera / Safari.
+3. Safari warns about the certificate (it's self-signed, made by the app on first start): *Show
+   Details → visit this website*. Then tap **Start** and allow the camera.
+4. In the app pick **Phone camera (WebRTC)** as the webcam (or **Use as main webcam**), or add it under
+   **Auto calibration → Cameras** as an extra camera (`pm webcam use phone`,
+   `pm cameras add phone --device phone`).
+
+On the phone you can pick the lens (wide / ultra-wide / front), 720p / 1080p / 4K, 30 / 60 fps, and
+whether to keep fps or sharpness when the encoder or network can't keep up. The page keeps the screen
+awake and reconnects by itself (e.g. after an app restart). Keep the page in the foreground, because iOS
+stops the camera in background tabs. Mount the phone in landscape and don't rotate it, since rotating
+swaps the image size. The key in the URL and the certificate are stored in `<data>/phone-camera.json`.
+Delete that file to make new ones.
+
 More cameras help a lot when one webcam sees the scene from a poor angle. Add a second webcam or your
 phone (virtual webcam app like DroidCam/Iris, or an MJPEG/snapshot URL from an IP camera app) under
 **Auto calibration → Cameras** or with `pm cameras add`, mark its landmarks the same way, and
@@ -200,6 +225,8 @@ src/main/workspace.js   Workspace files: save / open / recent list
 src/main/api.js         HTTP API
 src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera,
                         Gray-code scan, 3D reconstruction and shape fitting (reconstruct.js)
+src/main/phone.js       Phone camera: HTTPS page + self-signed certificate + WebRTC signaling
+src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera
 src/preload.js          Bridge between windows and the main process
 src/renderer/shared/scene.js   Builds the three.js scene, GIF decoding, projector camera
 src/renderer/output/    Projector output window
