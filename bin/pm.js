@@ -8,6 +8,12 @@ const path = require('path');
 
 const HELP = `Usage: pm <command> [args] [--url http://127.0.0.1:7777] [--token TOKEN]
 
+Mapping mode (read it before every agent run; follow AGENTS.md, "Mode: <id>")
+  mode                               Current mode, its recipe, budget and the running timer
+  mode list                          All modes
+  mode set <id> [minutes=N rounds=N] Choose the mode (also in the config window); budget for fast-agent
+  mode start | mode stop             Start / stop the run timer (pm mode then shows the time left)
+
 Scene
   state                              Print the whole scene as JSON
   shapes                             List shapes (one line each)
@@ -156,6 +162,7 @@ Measuring shapes (needs a scan and a calibrated projector and webcam)
                                      The same comparison again after changing shapes (no new scan needed);
                                      --image saves a heat map: green = within 3 mm, blue = real surface behind
                                      the model, yellow/red = in front, magenta = not modeled, gray = floor
+  fit all [--dry-run]                Fit every visible shape that has measured points, one line each
   fit <id> [params=a,b,...] [--profile N] [--dry-run]
                                      Fit a shape to the measured points (least squares). Default params per type,
                                      e.g. params=position.x,position.z,radius. --profile N (lathe): measure the
@@ -787,7 +794,53 @@ const commands = {
     else printDeviation(r);
     if (opts.image) out(await saveImage('/api/reconstruct/image', opts.image === true ? path.join('captures', `deviation-${stamp()}.png`) : opts.image, 'png', imgQuery()));
   },
+  mode: async ([sub, ...args]) => {
+    const show = (m) => {
+      if (opts.json) return out(m);
+      const lines = [`Mapping mode: ${m.mode} (${m.label})`, `  ${m.summary}`, `  Recipe: ${m.recipe}`];
+      if (m.budget) lines.push(`  Budget: ${m.budget.minutes} min, ${m.budget.rounds} measure/fit rounds`);
+      if (m.run) lines.push(`  Run: started ${m.run.startedAt}, ${m.run.elapsedMinutes} min elapsed${m.run.remainingMinutes !== undefined ? `, ${m.run.remainingMinutes} min left${m.run.overBudget ? ' (OVER BUDGET: stop and report to the user now)' : ''}` : ''}`);
+      out(lines.join('\n'));
+    };
+    if (!sub || sub === 'get') return show(await api('GET', '/api/mapping'));
+    if (sub === 'list') {
+      const m = await api('GET', '/api/mapping');
+      if (opts.json) return out(m.modes);
+      return out(m.modes.map((x) => `${x.id === m.mode ? '*' : ' '} ${x.id.padEnd(16)} ${x.label}\n                   ${x.summary}`).join('\n'));
+    }
+    if (sub === 'set') {
+      const [id, ...kv] = args;
+      if (!id) throw new Error('Usage: mode set <id> [minutes=N rounds=N]');
+      const p = kvPatch(kv);
+      const body = { mode: id };
+      if (p.minutes !== undefined || p.rounds !== undefined) body.budget = { ...(p.minutes !== undefined ? { minutes: p.minutes } : {}), ...(p.rounds !== undefined ? { rounds: p.rounds } : {}) };
+      return show(await api('PATCH', '/api/mapping', body));
+    }
+    if (sub === 'start') return show(await api('POST', '/api/mapping/run', { action: 'start' }));
+    if (sub === 'stop') {
+      const r = await api('POST', '/api/mapping/run', { action: 'stop' });
+      return out(r.elapsedMinutes !== undefined ? `Run stopped after ${r.elapsedMinutes} min.` : 'No run was started.');
+    }
+    throw new Error('Usage: mode [list | set <id> | start | stop]');
+  },
   fit: async ([id, ...kv]) => {
+    if (id === 'all') {
+      const st = await api('GET', '/api/state');
+      const ids = st.shapes.filter((s) => s.visible && !s.mask).map((s) => s.id);
+      const rows = [];
+      for (const sid of ids) {
+        try {
+          const r = await api('POST', '/api/fit', { shape: sid, apply: !opts['dry-run'] });
+          rows.push(r);
+          if (!opts.json) out(`${sid.padEnd(14)} ${String(r.before.rmsMm).padStart(6)} -> ${String(r.after.rmsMm).padStart(6)} mm rms (${r.after.usedPoints} points)${r.applied ? ' applied' : ''}`);
+        } catch (err) {
+          rows.push({ shape: sid, error: err.message });
+          if (!opts.json) out(`${sid.padEnd(14)} skipped: ${err.message}`);
+        }
+      }
+      if (opts.json) out(rows);
+      return;
+    }
     const p = kvPatch(kv);
     const body = { shape: id, apply: !opts['dry-run'] };
     if (p.params) body.params = String(p.params).split(',');

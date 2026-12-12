@@ -139,6 +139,24 @@ function renderOutputPanel() {
   );
 }
 
+// Mapping mode: how this scene is mapped. Agents read it (pm mode) and follow that mode's recipe.
+const MODES = globalThis.PMModes;
+function renderModePanel() {
+  const m = () => state.mapping;
+  const def = MODES.byId(m().mode) || MODES.MODES[0];
+  const setBudget = (patch) => pm.call('patchMapping', { budget: patch });
+  $('modePanel').replaceChildren(
+    h('div', { class: 'row' }, select(MODES.MODES.map((x) => [x.id, x.label]), () => m().mode, (v) => pm.call('patchMapping', { mode: v }))),
+    h('div', { class: 'muted small' }, def.summary),
+    def.budget ? field('Budget',
+      input('number', () => m().budget.minutes, (v) => setBudget({ minutes: v }), { step: 1, min: 1, title: 'Minutes' }),
+      h('span', { class: 'muted small' }, 'min'),
+      input('number', () => m().budget.rounds, (v) => setBudget({ rounds: v }), { step: 1, min: 1, title: 'Measure / fit rounds' }),
+      h('span', { class: 'muted small' }, 'rounds')) : null,
+    h('div', { class: 'muted small' }, `Agents read this with "pm mode" and follow ${MODES.recipe(def.id)}.`)
+  );
+}
+
 function renderProjectorPanel() {
   const p = () => state.projector;
   const set = (patch) => pm.call('patchProjector', patch);
@@ -322,11 +340,13 @@ function render() {
     state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible, x.group, x.mask]),
     (state.groups || []).map((g) => g.id), state.settings.solo, state.html,
     calibCamera, state.calibration.cameras.map((c) => [c.id, c.landmarks.map((l) => l.point)]), cameraDeviceOptions.length,
+    state.mapping.mode,
   ]);
   renderShapeList();
   if (key !== structureKey) {
     structureKey = key;
     bindings = [];
+    renderModePanel();
     renderOutputPanel();
     renderProjectorPanel();
     renderCalibPanel();

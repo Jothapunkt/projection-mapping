@@ -27,6 +27,17 @@ surface. Every face can show a flat color, an image, an animated GIF or a video,
   `http://127.0.0.1:7777`, plus a webcam snapshot and a screenshot of the output. See
   [docs/API.md](docs/API.md).
 
+## Mapping modes
+
+The **Mapping mode** dropdown at the top of the config window says how a scene gets mapped; it is
+saved with the workspace, and agents read it (`pm mode`) before a run and follow that mode's recipe in
+[AGENTS.md](AGENTS.md):
+
+| Mode | |
+|---|---|
+| Max effort | Full 3D model of every object, calibrated and measured to millimeters. Most accurate, slow. |
+| Fast agent | The same tools with simple shapes and a fixed time / round budget (set next to the dropdown); then the agent hands over what is left. |
+
 ## Run it
 
 Needs [Node.js](https://nodejs.org) 22.12 or newer (24 LTS recommended; on Windows, [nvm-windows](https://github.com/coreybutler/nvm-windows) makes switching easy). Works on Windows, macOS and Linux.

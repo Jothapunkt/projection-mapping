@@ -8,7 +8,32 @@ The app runs on the user's PC with a projector (second monitor) and a webcam. Dr
 from the repo root, `node bin/pm.js <command>` (written `pm` below; the app must be running, default
 API `http://127.0.0.1:7777`). `pm help` lists everything.
 
+## Mapping modes: read the mode first
+
+The user chooses how a scene is mapped in the config window ("Mapping mode"), and the choice is saved
+with the workspace. **Before every run, read it:**
+
+```sh
+pm mode            # mode, what it means, its recipe (section below), budget and run timer
+```
+
+Then follow only that mode's recipe below ("Mode: <id>"), not another one, even if you think another
+would be better: say so to the user instead. Don't change the mode yourself unless the user asks
+(`pm mode set <id>`). `pm mode list` lists all modes.
+
+| Mode | When | Recipe |
+|---|---|---|
+| `max-effort` | The most accurate 3D model, needed for 3D effects; slow (an hour or more) | "Mode: max-effort" |
+| `fast-agent` | The 3D workflow with simple shapes, a fixed time and round budget, then hand over | "Mode: fast-agent" |
+
+Start the run timer with `pm mode start` at the beginning and `pm mode stop` at the end; `pm mode`
+then shows the time spent (and, with a budget, the time left).
+
 ## Principles
+
+These hold in every mode, except where a mode's recipe says otherwise: the detail rules ("map every
+surface", "model every object in detail") are for max-effort; the other modes say how much detail
+they need.
 
 - **Let the app measure. Don't eyeball and brute-force.** This holds for shapes too: `pm reconstruct`
   measures them in millimeters (step 5). `pm calibrate` and `pm measure` return
@@ -33,7 +58,10 @@ API `http://127.0.0.1:7777`). `pm help` lists everything.
 - **Change one thing at a time** between measurements when you diagnose, and keep the numbers from
   every run so you can compare.
 
-## Workflow
+## Mode: max-effort
+
+The full 3D workflow: model every object in detail, calibrate, measure with the scan and refine every
+shape until the numbers say it fits. No time limit; keep going until the "Done" criteria in step 5 hold.
 
 ### 1. Look at the scene once
 
@@ -231,6 +259,36 @@ real object; a gap between the line and the object's edge shows where the form i
 Only for tiny final touches: `pm nudge projector rotation.y=0.2`, `pm nudge <id> position.x=0.005`.
 Keep steps small (0.2–1° rotation, 5 mm position). Rotation order is YXZ (yaw, pitch, roll), and the
 projector looks down −Z.
+
+## Mode: fast-agent
+
+The same 3D tools as max-effort, with simple shapes and a **hard budget**: `pm mode` shows it
+(default 15 minutes and 2 measure/fit rounds; the user sets it in the config window). When the budget
+is used up, stop and report, even if something is still off. A person fixes a 2 cm error by hand in
+seconds; an agent loop costs an hour. Don't eyeball and nudge in a loop: every step below runs once
+(steps 4 and 5 once per round).
+
+1. `pm mode start`, then `pm mode` (budget). Check the time with `pm mode` after every step.
+2. **Look once**: `pm state`, `pm capture --max-width 1280`. List the surfaces that will get content.
+3. **Model in one batch** with the simplest type that covers each object (cuboid, cylinder, panel; a
+   cone or bevel only when it's obvious). Skip objects smaller than a few centimeters and things the
+   user didn't ask for. One `pm batch` file, sizes from the image or from the user.
+4. **Calibrate once**: skip landmarks if `pm landmarks` already lists 6+ and the camera hasn't moved,
+   otherwise mark 6–8 clear corners in one `pm landmarks set` call. `pm dots suggest --apply`,
+   `pm calibrate`. If the result is `poor`, don't iterate: go to step 7 with the worst landmark and
+   surface named.
+5. **Measure and fit, once per round**: `pm scan` (only in the first round, or if something moved),
+   `pm reconstruct`, `pm fit all`. In the next round: `pm calibrate`, `pm reconstruct`, `pm fit all`.
+   Stop after the budgeted rounds.
+6. **Verify once**: `pm measure` and one `pm capture --max-width 1280`.
+7. **Stop and report** (also as soon as `pm mode` says the budget is used up): `pm save`,
+   `pm mode stop`, then tell the user in a short table what is done (per shape: rms mm or "not
+   measured") and what is still off, each with the next step for them: a measurement you need (e.g.
+   "height of the vase"), a shape to touch up by hand, or switching to `max-effort` for that object.
+
+Not allowed in this mode: more rounds than the budget, hand nudges in a loop (at most one
+`pm do ... --measure` per shape), `pm fit --profile` and `pm scanmesh` (they belong to max-effort),
+and looking at more than one or two images per round.
 
 ## Cameras and precision
 
