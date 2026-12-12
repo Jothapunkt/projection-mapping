@@ -239,6 +239,7 @@ function createOutputWindow() {
   outputWin.webContents.on('did-finish-load', () => {
     setTimeout(() => {
       if (store.get().settings.dots && !calibrator.running) showPattern(null).catch(() => {});
+      if (drawing.items.length || drawing.mode === 'replace') setDrawing(drawing).catch(() => {});
     }, 800);
   });
   handleHotkeys(outputWin);
@@ -307,6 +308,31 @@ const calibrator = createCalibrator(store, {
   webcamSize: async () => (OPTS.simCamera ? { width: simulation().width, height: simulation().height } : requestRenderer(configWin, 'webcam:size', {})),
   lockExposure: (lock) => (OPTS.simCamera ? Promise.resolve() : requestRenderer(configWin, 'webcam:lock', { lock })),
 });
+
+// Drawing overlay in projector image coordinates (pm overlay): { mode: 'over'|'replace', background, items }
+let drawing = { mode: 'over', background: '#000000', items: [] };
+const DRAW_TYPES = ['rect', 'line', 'grid', 'point', 'text'];
+async function setDrawing(next) {
+  drawing = next;
+  await requestRenderer(outputWin, 'overlay:set', drawing);
+  return drawing;
+}
+const overlayService = {
+  get: () => drawing,
+  /** body: { items: [...], mode, background, replace } (replace = drop existing items first) */
+  async add(body = {}) {
+    const items = [].concat(body.items || (body.type ? [body] : []));
+    for (const it of items) {
+      if (!DRAW_TYPES.includes(it.type)) throw Object.assign(new Error(`Item type must be one of ${DRAW_TYPES.join(', ')}`), { status: 400 });
+    }
+    return setDrawing({
+      mode: body.mode === 'replace' || body.mode === 'over' ? body.mode : drawing.mode,
+      background: body.background || drawing.background,
+      items: [...(body.replace ? [] : drawing.items), ...items],
+    });
+  },
+  clear: () => setDrawing({ mode: 'over', background: '#000000', items: [] }),
+};
 
 // Keep the hand-toggled dot grid (settings.dots) in sync with the scene.
 let lastDotsKey = 'null';
@@ -383,6 +409,7 @@ const services = {
     return dataUrlToResult(dataUrl);
   },
   calibrator,
+  overlay: overlayService,
   simTruth: () => (OPTS.simCamera ? simulation().truth : null),
   webcamDevices: () => requestRenderer(configWin, 'webcam:devices', {}),
   setWebcam: (opts) => requestRenderer(configWin, 'webcam:set', opts || {}),

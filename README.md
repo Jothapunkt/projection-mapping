@@ -84,7 +84,7 @@ The app can measure the projector itself with the webcam:
 
 Dot density, size and colors are configurable; **Show dots** projects the grid by hand. Lock the webcam's
 exposure if your camera software allows it. From the command line: `pm calibrate`, `pm measure`
-(measure without changing anything), `pm dots suggest` (pick a dot color), see `pm help`. Agents: see [AGENTS.md](AGENTS.md).
+(measure without changing anything), `pm dots suggest` (pick a dot color), `pm overlay` (draw in the projector image), `pm scan` + `pm lookup` (webcam pixel → projector pixel), `pm solve` (pose from your own points), see `pm help`. Agents: see [AGENTS.md](AGENTS.md).
 
 ### By hand
 
