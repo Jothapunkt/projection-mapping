@@ -152,7 +152,7 @@ function renderModePanel() {
       input('number', () => m().budget.minutes, (v) => setBudget({ minutes: v }), { step: 1, min: 1, title: 'Minutes' }),
       h('span', { class: 'muted small' }, 'min'),
       input('number', () => m().budget.rounds, (v) => setBudget({ rounds: v }), { step: 1, min: 1, title: 'Measure / fit rounds' }),
-      h('span', { class: 'muted small' }, 'rounds')) : null,
+      h('span', { class: 'muted small' }, 'rounds')) : '',
     h('div', { class: 'muted small' }, `Agents read this with "pm mode" and follow ${MODES.recipe(def.id)}.`)
   );
 }
