@@ -257,10 +257,10 @@ class WorkspaceManager extends EventEmitter {
     return { ...this.status(), opened: file, imported, renamed: renames, warnings, state: this.store.get() };
   }
 
-  /** Start an untitled workspace: no shapes. The projector and its calibration are kept by default. */
+  /** Start an untitled workspace: no shapes or groups. The projector, its calibration and the cameras are kept by default (landmarks are dropped: they name shapes). */
   newWorkspace({ keepProjector = true } = {}) {
     const cur = this.store.get();
-    const next = keepProjector ? { projector: cur.projector, calibration: { ...cur.calibration, landmarks: [] }, settings: cur.settings, shapes: [] } : { settings: cur.settings, shapes: [] };
+    const next = keepProjector ? { projector: cur.projector, calibration: { ...cur.calibration, landmarks: [], cameras: (cur.calibration.cameras || []).map((c) => ({ ...c, landmarks: [] })) }, settings: { ...cur.settings, solo: null }, shapes: [] } : { settings: { ...cur.settings, solo: null }, shapes: [] };
     this.store.replace(next);
     this.current = null;
     this.baseline = JSON.stringify(workspaceScene(this.store.get()));

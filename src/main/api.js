@@ -6,7 +6,7 @@
 const http = require('http');
 const fs = require('fs');
 const { URL } = require('url');
-const { httpError } = require('./state');
+const { httpError, shelfOps } = require('./state');
 
 const MAX_BODY = 512 * 1024 * 1024;
 
@@ -88,6 +88,7 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     diff: q.get('diff') === '1' || q.get('diff') === 'true',
     gain: q.has('gain') ? parseFloat(q.get('gain')) || 1 : 1,
     settle: q.has('settle') ? parseInt(q.get('settle'), 10) || 0 : 0,
+    camera: q.get('camera') || 'main',
   });
   const png = (buffer) => ({ type: 'image/png', buffer });
 
@@ -158,20 +159,58 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('GET', '/api/calibration', () => ({ ...store.get().calibration, last: cal.last() }));
   route('PATCH', '/api/calibration', async (req) => store.patchCalibration(await readJson(req)));
   route('POST', '/api/calibration/run', async (req) => cal.run(await readJson(req)));
-  route('GET', '/api/calibration/points', () => cal.points());
+  route('GET', '/api/calibration/points', (req, p, q) => cal.points({ camera: q.get('camera') || 'main' }));
   route('POST', '/api/calibration/suggest-color', async (req) => cal.suggestColor(await readJson(req)));
-  route('GET', '/api/calibration/landmarks', () => store.get().calibration.landmarks);
+  route('GET', '/api/calibration/landmarks', (req, p, q) => store.cameraCalibration(q.get('camera') || 'main').landmarks);
   route('PUT', '/api/calibration/landmarks', async (req) => {
     const body = await readJson(req);
     return cal.setLandmarks(Array.isArray(body) ? { landmarks: body, replace: true } : { ...body, replace: true });
   });
   route('POST', '/api/calibration/landmarks', async (req) => cal.setLandmarks(await readJson(req)));
-  route('DELETE', '/api/calibration/landmarks', (req, p, q) => cal.removeLandmarks(q.get('points') ? q.get('points').split(',') : []));
-  route('GET', '/api/calibration/debug', () => png(cal.debugImage()));
+  route('DELETE', '/api/calibration/landmarks', (req, p, q) => cal.removeLandmarks(q.get('points') ? q.get('points').split(',') : [], q.get('camera') || 'main'));
+  route('GET', '/api/calibration/debug', (req, p, q) => png(cal.debugImage(q.get('camera') || 'main')));
   route('GET', '/api/calibration/overlay', async (req, p, q) =>
-    png(await cal.overlay({ grid: q.has('grid') ? parseInt(q.get('grid'), 10) || 100 : 0, maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0, crop: parseCrop(q), snap: q.has('snap') ? (parseFloat(q.get('snap')) || true) : false }))
+    png(await cal.overlay({ grid: q.has('grid') ? parseInt(q.get('grid'), 10) || 100 : 0, maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0, crop: parseCrop(q), snap: q.has('snap') ? (parseFloat(q.get('snap')) || true) : false, camera: q.get('camera') || 'main' }))
   );
+  // Gray-code scan: which projector pixel lights each webcam pixel
+  route('POST', '/api/scan', async (req) => cal.runScan(await readJson(req)));
+  route('POST', '/api/scan/lookup', async (req) => cal.scanLookup(await readJson(req)));
+  route('GET', '/api/scan/image', (req, p, q) => png(cal.scanPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0 })));
+  // Pose from known 3D points and where they appear in the projector or webcam image
+  route('POST', '/api/solve', async (req) => cal.solvePoints(await readJson(req)));
+
+  // Drawing overlay in projector image coordinates (u, v = 0..1)
+  route('GET', '/api/overlay', () => services.overlay.get());
+  route('POST', '/api/overlay', async (req) => services.overlay.add(await readJson(req)));
+  route('PUT', '/api/overlay', async (req) => services.overlay.add({ ...(await readJson(req)), replace: true }));
+  route('DELETE', '/api/overlay', () => services.overlay.clear());
+
+  // Cameras: "main" (the config window's webcam) plus extra ones
+  route('GET', '/api/cameras', () => [
+    { id: 'main', name: 'Main webcam', source: { kind: 'main' }, landmarks: store.get().calibration.landmarks.length, solved: !!store.get().calibration.camera },
+    ...store.get().calibration.cameras.map((c) => ({ id: c.id, name: c.name, source: c.source, landmarks: c.landmarks.length, solved: !!c.camera })),
+  ]);
+  route('POST', '/api/cameras', async (req) => store.addCamera(await readJson(req)));
+  route('PATCH', '/api/cameras/:id', async (req, p) => store.patchCamera(p.id, await readJson(req)));
+  route('DELETE', '/api/cameras/:id', (req, p) => store.removeCamera(p.id));
+  route('GET', '/api/cameras/:id/size', (req, p) => services.cameraSize(p.id));
+
   route('GET', '/api/sim', () => services.simTruth() || { sim: false });
+
+  // Groups: shapes that move together
+  route('GET', '/api/groups', () => store.get().groups);
+  route('POST', '/api/groups', async (req) => store.addGroup(await readJson(req)));
+  route('GET', '/api/groups/:id', (req, p) => store.getGroup(p.id));
+  route('PATCH', '/api/groups/:id', async (req, p) => store.patchGroup(p.id, await readJson(req)));
+  route('DELETE', '/api/groups/:id', (req, p, q) => store.removeGroup(p.id, { deleteShapes: q.get('deleteShapes') === '1' }));
+  // Body: { shapes: [ids] } joins (keeping world positions); POST /api/groups/none/shapes ungroups.
+  route('POST', '/api/groups/:id/shapes', async (req, p) => store.setShapesGroup([].concat((await readJson(req)).shapes || []), p.id === 'none' ? null : p.id));
+
+  // Templates: build common objects as a group of shapes in one undo step
+  route('POST', '/api/templates/shelf', async (req) => {
+    const r = store.batch(shelfOps(await readJson(req)));
+    return { created: r.results, group: r.results[0] };
+  });
 
   // Shapes
   route('GET', '/api/shapes', () => store.get().shapes);

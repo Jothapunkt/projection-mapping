@@ -88,3 +88,55 @@ test('calibration settings are normalized and kept', () => {
   assert.strictEqual(c.dots.color, '#00ff00');
   assert.strictEqual(c.landmarks.length, 1);
 });
+
+test('groups keep world positions when shapes join, and move them together', () => {
+  const { worldTransform } = require('../src/main/state');
+  const store = new SceneStore(null);
+  const before = worldTransform(store.get(), store.getShape('box1'));
+  store.addGroup({ id: 'board', shapes: ['box1', 'cyl1'], rotation: { y: 30 } });
+  const after = worldTransform(store.get(), store.getShape('box1'));
+  for (const k of ['x', 'y', 'z']) assert.ok(Math.abs(before.position[k] - after.position[k]) < 1e-6);
+  assert.ok(Math.abs(before.rotation.y - after.rotation.y) < 1e-6);
+  store.patchGroup('board', { position: { x: store.getGroup('board').position.x + 0.1 } });
+  const moved = worldTransform(store.get(), store.getShape('box1'));
+  assert.ok(Math.abs(moved.position.x - before.position.x - 0.1) < 1e-6);
+  store.removeGroup('board');
+  assert.ok(Math.abs(store.getShape('box1').position.x - moved.position.x) < 1e-6);
+  assert.strictEqual(store.getShape('box1').group, undefined);
+});
+
+test('shelf template builds a group of boards in one step', () => {
+  const { shelfOps } = require('../src/main/state');
+  const store = new SceneStore(null);
+  const r = store.batch(shelfOps({ id: 'shelf', width: 0.8, height: 1, depth: 0.3, cols: 2, rows: 3 }));
+  const boards = store.get().shapes.filter((s) => s.group === 'shelf');
+  assert.strictEqual(boards.length, 4 + 1 + 2 + 1); // sides, top, bottom + 1 divider + 2 boards + back
+  assert.strictEqual(r.results[0], 'shelf');
+  store.undo();
+  assert.strictEqual(store.get().groups.length, 0);
+});
+
+test('panel shapes have one face and corner landmarks; raycast hits them', () => {
+  const { landmarkPoints, raycast } = require('../src/main/calib/model');
+  const store = new SceneStore(null);
+  store.addShape({ type: 'panel', id: 'sign', position: { x: 0, y: 1, z: 0.5 }, size: { x: 0.4, y: 0.2 } });
+  const s = store.getShape('sign');
+  assert.deepStrictEqual(Object.keys(s.faces), ['front']);
+  assert.ok(landmarkPoints(store.get()).some((l) => l.name === 'sign:top-left'));
+  const hit = raycast(store.get(), { x: 0.1, y: 1, z: 2 }, { x: 0, y: 0, z: -1 }, { floor: false });
+  assert.strictEqual(hit.surface, 'sign:front');
+});
+
+test('extra cameras keep their own landmarks and pose', () => {
+  const store = new SceneStore(null);
+  store.addCamera({ id: 'phone', source: { kind: 'url', url: 'http://192.168.0.5:8080/video' } });
+  assert.throws(() => store.addCamera({ id: 'phone', source: { kind: 'url', url: 'http://x' } }), /already exists/);
+  assert.throws(() => store.addCamera({ id: 'cam3', source: { kind: 'ftp' } }), /source/);
+  store.patchCameraCalibration('phone', { landmarks: [{ point: 'box1:top-front-left', u: 0.2, v: 0.3 }] });
+  store.patchCameraCalibration('main', { landmarks: [{ point: 'box1:top-front-right', u: 0.6, v: 0.3 }] });
+  assert.strictEqual(store.cameraCalibration('phone').landmarks[0].point, 'box1:top-front-left');
+  assert.strictEqual(store.cameraCalibration('main').landmarks[0].point, 'box1:top-front-right');
+  assert.throws(() => store.cameraCalibration('nope'), /No camera/);
+  store.removeCamera('phone');
+  assert.strictEqual(store.get().calibration.cameras.length, 0);
+});

@@ -391,6 +391,7 @@ function createOutputWindow() {
   outputWin.webContents.on('did-finish-load', () => {
     setTimeout(() => {
       if (store.get().settings.dots && !calibrator.running) showPattern(null).catch(() => {});
+      if (drawing.items.length || drawing.mode === 'replace') setDrawing(drawing).catch(() => {});
     }, 800);
   });
   handleHotkeys(outputWin);
@@ -410,34 +411,88 @@ function broadcast(channel, payload) {
 
 // ---------- calibration ----------
 let patternSpec = null; // dot frame currently drawn over the output (null = the scene)
-let sim = null;
+const sims = new Map(); // camera id -> simulation
+let simTruthProjector = null;
 
-function simulation() {
-  if (sim) return sim;
+function simulation(id = 'main') {
+  if (sims.has(id)) return sims.get(id);
   const { createSimulation } = require('./calib/sim');
   const { deepMerge } = require('./state');
   const st = store.get();
-  const offset = JSON.parse(process.env.PM_SIM_OFFSET || '{"position":{"x":0.04,"y":0.05,"z":-0.05},"rotation":{"x":-2,"y":1.5,"z":0.8},"fov":-3,"lensShift":{"y":0.1}}');
-  const add = (a, b) => (typeof a === 'number' ? a + (Number(b) || 0) : deepMerge(a, Object.fromEntries(Object.entries(b || {}).map(([k, v]) => [k, add(a[k], v)]))));
-  const out = outputWin && !outputWin.isDestroyed() ? outputWin.getContentBounds() : { width: 1280, height: 720 };
-  const sf = screen.getDisplayMatching(out).scaleFactor || 1;
-  const truthProjector = { ...add(st.projector, offset), width: Math.round(out.width * sf), height: Math.round(out.height * sf) };
-  // Webcam: up and to the right of the projector, looking at the middle of the shapes.
+  if (!simTruthProjector) {
+    const offset = JSON.parse(process.env.PM_SIM_OFFSET || '{"position":{"x":0.04,"y":0.05,"z":-0.05},"rotation":{"x":-2,"y":1.5,"z":0.8},"fov":-3,"lensShift":{"y":0.1}}');
+    const add = (a, b) => (typeof a === 'number' ? a + (Number(b) || 0) : deepMerge(a, Object.fromEntries(Object.entries(b || {}).map(([k, v]) => [k, add(a[k], v)]))));
+    const out = outputWin && !outputWin.isDestroyed() ? outputWin.getContentBounds() : { width: 1280, height: 720 };
+    const sf = screen.getDisplayMatching(out).scaleFactor || 1;
+    simTruthProjector = { ...add(st.projector, offset), width: Math.round(out.width * sf), height: Math.round(out.height * sf) };
+    console.log('Simulated cameras. True projector:', JSON.stringify(simTruthProjector));
+  }
+  // Cameras look at the middle of the shapes: "main" up and to the right of the projector,
+  // extra cameras higher and to the left (then further around).
   const c = st.shapes.length ? st.shapes.reduce((a, x) => ({ x: a.x + x.position.x / st.shapes.length, y: a.y + x.position.y / st.shapes.length, z: a.z + x.position.z / st.shapes.length }), { x: 0, y: 0, z: 0 }) : { x: 0, y: 0, z: 0 };
-  const pos = JSON.parse(process.env.PM_SIM_CAMERA || 'null') || { x: c.x + 0.6, y: c.y + 0.75, z: c.z + 1.6 };
+  const k = id === 'main' ? 0 : 1 + st.calibration.cameras.findIndex((x) => x.id === id);
+  const presets = [{ x: 0.6, y: 0.75, z: 1.6 }, { x: -0.9, y: 1.2, z: 1.2 }, { x: 1.2, y: 1.3, z: 0.6 }, { x: -0.3, y: 1.6, z: 1.0 }];
+  const off = presets[k % presets.length];
+  const pos = (id === 'main' && JSON.parse(process.env.PM_SIM_CAMERA || 'null')) || { x: c.x + off.x, y: c.y + off.y, z: c.z + off.z };
   const d = { x: c.x - pos.x, y: c.y - pos.y, z: c.z - pos.z };
   const L = Math.hypot(d.x, d.y, d.z);
   const camera = { position: pos, rotation: { x: (Math.asin(d.y / L) * 180) / Math.PI, y: (Math.atan2(-d.x, -d.z) * 180) / Math.PI, z: 0 }, fov: 45, lensShift: { x: 0, y: 0 }, width: 960, height: 540 };
-  sim = { ...createSimulation({ state: st, projector: truthProjector, camera }), truth: { projector: truthProjector, camera } };
-  console.log('Simulated webcam ready. True projector:', JSON.stringify(truthProjector));
+  const sim = { ...createSimulation({ state: st, projector: simTruthProjector, camera }), truth: { projector: simTruthProjector, camera } };
+  sims.set(id, sim);
   return sim;
 }
 
 const WHITE = { width: 1, height: 1, background: '#ffffff', color: '#ffffff', radius: 0, points: [] };
-function simFrame() {
-  const s = simulation();
+function simFrame(id = 'main') {
+  const s = simulation(id);
   const st = store.get();
   return s.render(patternSpec || (st.settings.blackout ? null : WHITE));
+}
+
+// ---------- extra cameras: other webcams (incl. virtual ones like DroidCam / Iris) and URL streams ----------
+function cameraSource(id) {
+  if (!id || id === 'main') return { kind: 'main' };
+  const cam = store.get().calibration.cameras.find((c) => c.id === id);
+  if (!cam) throw Object.assign(new Error(`No camera "${id}"`), { status: 404 });
+  return cam.source;
+}
+
+/** One JPEG from a URL: a snapshot URL (image/jpeg) or an MJPEG stream (multipart). */
+async function fetchJpeg(url, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const type = res.headers.get('content-type') || '';
+    if (!type.includes('multipart')) return Buffer.from(await res.arrayBuffer());
+    // MJPEG: read until one complete JPEG (FFD8 ... FFD9). Skip the first one, which may be stale.
+    const reader = res.body.getReader();
+    let buf = Buffer.alloc(0);
+    let skipped = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error('stream ended');
+      buf = Buffer.concat([buf, Buffer.from(value)]);
+      const start = buf.indexOf(Buffer.from([0xff, 0xd8]));
+      const end = start >= 0 ? buf.indexOf(Buffer.from([0xff, 0xd9]), start + 2) : -1;
+      if (end > 0) {
+        if (!skipped) {
+          skipped = true;
+          buf = buf.subarray(end + 2);
+          continue;
+        }
+        const jpeg = Buffer.from(buf.subarray(start, end + 2));
+        ctrl.abort();
+        return jpeg;
+      }
+      if (buf.length > 20e6) throw new Error('no JPEG found in stream');
+    }
+  } catch (err) {
+    throw Object.assign(new Error(`Camera URL ${url}: ${err.name === 'AbortError' ? 'timed out' : err.message}`), { status: 502 });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function showPattern(spec) {
@@ -446,19 +501,59 @@ async function showPattern(spec) {
   await requestRenderer(outputWin, 'calib:show', spec);
 }
 
-async function grabRaw({ maxWidth = 0 } = {}) {
-  if (OPTS.simCamera) return simFrame();
-  const f = await requestRenderer(configWin, 'webcam:raw', { maxWidth });
+async function grabRaw({ maxWidth = 0, camera = 'main' } = {}) {
+  if (OPTS.simCamera) return simFrame(camera);
+  const src = cameraSource(camera);
+  let f;
+  if (src.kind === 'url') {
+    // Decoded in the config window (reliable RGBA from any JPEG).
+    f = await requestRenderer(configWin, 'image:decode', { bytes: await fetchJpeg(src.url), maxWidth });
+  } else {
+    f = await requestRenderer(configWin, 'webcam:raw', { maxWidth, deviceId: src.kind === 'device' ? src.deviceId : undefined });
+  }
   return { width: f.width, height: f.height, data: new Uint8ClampedArray(f.data.buffer || f.data, f.data.byteOffset || 0, f.width * f.height * 4) };
+}
+
+async function cameraSize(camera = 'main') {
+  if (OPTS.simCamera) return { width: simulation(camera).width, height: simulation(camera).height };
+  const src = cameraSource(camera);
+  if (src.kind === 'main') return requestRenderer(configWin, 'webcam:size', {});
+  const f = await grabRaw({ camera });
+  return { width: f.width, height: f.height };
 }
 
 const calibrator = createCalibrator(store, {
   outputSize: () => requestRenderer(outputWin, 'calib:size', {}),
   showPattern,
   grabFrame: grabRaw,
-  webcamSize: async () => (OPTS.simCamera ? { width: simulation().width, height: simulation().height } : requestRenderer(configWin, 'webcam:size', {})),
+  webcamSize: (camera) => cameraSize(camera),
   lockExposure: (lock) => (OPTS.simCamera ? Promise.resolve() : requestRenderer(configWin, 'webcam:lock', { lock })),
 });
+
+// Drawing overlay in projector image coordinates (pm overlay): { mode: 'over'|'replace', background, items }
+let drawing = { mode: 'over', background: '#000000', items: [] };
+const DRAW_TYPES = ['rect', 'line', 'grid', 'point', 'text'];
+async function setDrawing(next) {
+  drawing = next;
+  await requestRenderer(outputWin, 'overlay:set', drawing);
+  return drawing;
+}
+const overlayService = {
+  get: () => drawing,
+  /** body: { items: [...], mode, background, replace } (replace = drop existing items first) */
+  async add(body = {}) {
+    const items = [].concat(body.items || (body.type ? [body] : []));
+    for (const it of items) {
+      if (!DRAW_TYPES.includes(it.type)) throw Object.assign(new Error(`Item type must be one of ${DRAW_TYPES.join(', ')}`), { status: 400 });
+    }
+    return setDrawing({
+      mode: body.mode === 'replace' || body.mode === 'over' ? body.mode : drawing.mode,
+      background: body.background || drawing.background,
+      items: [...(body.replace ? [] : drawing.items), ...items],
+    });
+  },
+  clear: () => setDrawing({ mode: 'over', background: '#000000', items: [] }),
+};
 
 // Keep the hand-toggled dot grid (settings.dots) in sync with the scene.
 let lastDotsKey = 'null';
@@ -497,7 +592,7 @@ const services = {
     img = resizeImage(img, maxWidth);
     return format === 'jpeg' ? { type: 'image/jpeg', buffer: img.toJPEG(quality) } : { type: 'image/png', buffer: img.toPNG() };
   },
-  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null, diff = false, gain = 1, settle = 0 } = {}) {
+  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null, diff = false, gain = 1, settle = 0, camera = 'main' } = {}) {
     if (settle > 0) await new Promise((r) => setTimeout(r, Math.min(5000, settle)));
     if (diff) {
       // Projection on minus projection off: only the projected light remains.
@@ -508,11 +603,11 @@ const services = {
       await requestRenderer(outputWin, 'calib:show', { width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] });
       patternSpec = { width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] };
       await wait();
-      const off = await grabRaw();
+      const off = await grabRaw({ camera });
       patternSpec = prev;
       await requestRenderer(outputWin, 'calib:show', prev);
       await wait();
-      const on = await grabRaw();
+      const on = await grabRaw({ camera });
       const data = new Uint8ClampedArray(on.data.length);
       for (let i = 0; i < data.length; i += 4) {
         for (let k = 0; k < 3; k++) data[i + k] = (on.data[i + k] - off.data[i + k]) * gain;
@@ -524,9 +619,9 @@ const services = {
       const png = image.encodePNG(f);
       return format === 'png' ? { type: 'image/png', buffer: png } : { type: 'image/jpeg', buffer: nativeImage.createFromBuffer(png).toJPEG(quality) };
     }
-    if (OPTS.simCamera) {
+    if (OPTS.simCamera || (camera && camera !== 'main')) {
       const image = require('./calib/image');
-      let f = simFrame();
+      let f = await grabRaw({ camera });
       if (crop) f = image.crop(f, crop);
       f = image.resize(f, maxWidth);
       const png = image.encodePNG(f);
@@ -536,7 +631,12 @@ const services = {
     return dataUrlToResult(dataUrl);
   },
   calibrator,
-  simTruth: () => (OPTS.simCamera ? simulation().truth : null),
+  overlay: overlayService,
+  simTruth: () => (OPTS.simCamera ? { ...simulation('main').truth, cameras: Object.fromEntries(['main', ...store.get().calibration.cameras.map((c) => c.id)].map((id) => [id, simulation(id).truth.camera])) } : null),
+  cameraSize,
+  async webcamDevicesAll() {
+    return requestRenderer(configWin, 'webcam:devices', {});
+  },
   webcamDevices: () => requestRenderer(configWin, 'webcam:devices', {}),
   setWebcam: (opts) => requestRenderer(configWin, 'webcam:set', opts || {}),
   // Point the projector at a world position. Camera looks down -Z; rotation order YXZ.
@@ -555,7 +655,7 @@ const services = {
 };
 
 // Methods the config window may call over IPC.
-const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchCalibration', 'batch', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
+const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
 
 ipcMain.handle('pm:info', () => ({
   apiBase: `http://${OPTS.host === '0.0.0.0' ? '127.0.0.1' : OPTS.host}:${OPTS.port}`,
@@ -575,9 +675,14 @@ ipcMain.handle('pm:calibrate', async (_e, opts) => {
     return { ok: false, error: err.message };
   }
 });
-ipcMain.handle('pm:calibration:points', () => calibrator.points());
+ipcMain.handle('pm:calibration:points', (_e, opts) => calibrator.points(opts || {}));
 ipcMain.handle('pm:calibration:landmarks', (_e, body) => calibrator.setLandmarks(body));
-ipcMain.handle('pm:calibration:removeLandmarks', (_e, names) => calibrator.removeLandmarks(names));
+ipcMain.handle('pm:calibration:removeLandmarks', (_e, names, camera) => calibrator.removeLandmarks(names, camera));
+// Frame of any camera as a JPEG data URL (for the config window's view of extra cameras).
+ipcMain.handle('pm:camera:frame', async (_e, camera) => {
+  const r = await services.webcamFrame({ camera, format: 'jpeg', quality: 80, maxWidth: 1280 });
+  return `data:${r.type};base64,${r.buffer.toString('base64')}`;
+});
 ipcMain.handle('pm:media:list', () => media.list());
 ipcMain.handle('pm:media:import', async () => {
   const res = await dialog.showOpenDialog(configWin, {

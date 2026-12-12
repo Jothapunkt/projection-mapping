@@ -162,6 +162,17 @@ function faceEditor(shape, face) {
   );
 }
 
+function groupFields(gid) {
+  const g = () => (state.groups || []).find((x) => x.id === gid) || { position: {}, rotation: {} };
+  return h('div', { class: 'face' },
+    h('div', { class: 'face-title' }, `Group ${g().name || gid} (moves all its shapes)`),
+    vecField('Position (m)', () => g().position, (v) => pm.call('patchGroup', gid, { position: v }), 0.005),
+    vecField('Rotation (°)', () => g().rotation, (v) => pm.call('patchGroup', gid, { rotation: v }), 0.5),
+    h('div', { class: 'row' },
+      h('button', { onclick: () => pm.call('patchSettings', { solo: state.settings.solo === gid ? null : gid }) }, state.settings.solo === gid ? 'Unsolo group' : 'Solo group'),
+      h('button', { onclick: () => pm.call('removeGroup', gid) }, 'Ungroup')));
+}
+
 function renderInspector() {
   const el = $('inspector');
   const s = selected();
@@ -173,7 +184,15 @@ function renderInspector() {
     field('Visible', input('checkbox', () => get().visible, (v) => set({ visible: v }))),
     vecField('Position (m)', () => get().position, (v) => set({ position: v }), 0.005),
     vecField('Rotation (°)', () => get().rotation, (v) => set({ rotation: v }), 0.5),
-    s.type === 'cuboid'
+    field('Mask', input('checkbox', () => get().mask, (v) => set({ mask: v || null }), { title: 'Always black, hides what is behind it' })),
+    field('Solo', input('checkbox', () => state.settings.solo === s.id, (v) => pm.call('patchSettings', { solo: v ? s.id : null }), { title: 'Light only this shape (white), everything else black' })),
+    field('Group', select([['', '— none —'], ...(state.groups || []).map((g) => [g.id, g.name || g.id])], () => get().group || '', (v) => pm.call('setShapesGroup', [s.id], v || null))),
+    get().group ? groupFields(get().group) : null,
+    s.type === 'panel'
+      ? field('Size (m)',
+          input('number', () => round(get().size.x), (v) => set({ size: { x: v } }), { step: 0.005, title: 'Width' }),
+          input('number', () => round(get().size.y), (v) => set({ size: { y: v } }), { step: 0.005, title: 'Height' }))
+      : s.type === 'cuboid'
       ? vecField('Size (m)', () => get().size, (v) => set({ size: v }), 0.005)
       : [
           field('Radius (m)', input('number', () => round(get().radius), (v) => set({ radius: v }), { step: 0.005 })),
@@ -184,6 +203,13 @@ function renderInspector() {
       h('button', { class: 'danger', onclick: () => pm.call('removeShape', s.id).then(() => select_(null)) }, 'Delete')),
     h('h3', {}, 'Faces'),
     (s.type === 'cuboid' ? ['front', 'back', 'left', 'right', 'top', 'bottom'] : facesFor(s.type)).map((face) => faceEditor(s, face)),
+    h('div', { class: 'row' }, h('button', {
+      onclick: async () => {
+        let n = 1;
+        while ((state.groups || []).some((g) => g.id === `group${n}`)) n++;
+        await pm.call('addGroup', { id: `group${n}`, shapes: [s.id] });
+      },
+    }, 'New group with this shape')),
   ].flat(Infinity));
 }
 
@@ -208,7 +234,9 @@ function render() {
   const key = JSON.stringify([
     selectedId, s?.type, s && Object.values(s.faces).map((f) => f.kind),
     mediaList.map((m) => m.name), displayList.map((d) => [d.id, d.output]),
-    state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible]),
+    state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible, x.group, x.mask]),
+    (state.groups || []).map((g) => g.id), state.settings.solo,
+    calibCamera, state.calibration.cameras.map((c) => [c.id, c.landmarks.map((l) => l.point)]), cameraDeviceOptions.length,
   ]);
   renderShapeList();
   if (key !== structureKey) {
@@ -247,6 +275,7 @@ async function duplicateSelected() {
 
 $('addCuboid').onclick = () => addShape('cuboid');
 $('addCylinder').onclick = () => addShape('cylinder');
+$('addPanel').onclick = () => addShape('panel');
 $('addMedia').onclick = () => pm.importMedia();
 $('undo').onclick = () => pm.call('undo');
 $('redo').onclick = () => pm.call('redo');
@@ -388,14 +417,15 @@ canvas.addEventListener('pointerup', (e) => {
   if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || view !== 'orbit') return;
   const r = canvas.getBoundingClientRect();
   raycaster.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), orbitCam);
-  const hit = raycaster.intersectObjects(shapes.children, false)[0];
+  const hit = raycaster.intersectObjects(shapes.children, true).find((x) => x.object.userData.shapeId);
   if (hit) select_(hit.object.userData.shapeId);
 });
 
 function showView(v) {
   view = v;
   document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x.dataset.view === v));
-  $('webcamLarge').style.display = view === 'webcam' ? 'block' : 'none';
+  $('webcamLarge').style.display = view === 'webcam' && calibCamera === 'main' ? 'block' : 'none';
+  $('cameraImg').style.display = view === 'webcam' && calibCamera !== 'main' ? 'block' : 'none';
   $('webcamMarks').style.display = view === 'webcam' ? 'block' : 'none';
   canvas.style.display = view === 'webcam' ? 'none' : 'block';
   controls.enabled = view === 'orbit';
@@ -451,6 +481,7 @@ async function webcamDevices() {
 
 async function refreshWebcamDevices() {
   const devs = await webcamDevices();
+  cameraDeviceOptions = devs;
   const sel = $('webcamSelect');
   sel.replaceChildren(...devs.map((d) => h('option', { value: d.deviceId }, d.label)));
   if (!devs.length) sel.replaceChildren(h('option', {}, 'No camera found'));
@@ -477,9 +508,48 @@ function grabWebcam({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null }
   return format === 'png' ? c.toDataURL('image/png') : c.toDataURL('image/jpeg', Math.max(0.1, Math.min(1, quality / 100)));
 }
 
+// Extra cameras that are webcams (incl. virtual webcams for phones, e.g. DroidCam or Iris):
+// each gets its own hidden video element, opened on first use and kept running.
+const extraStreams = new Map(); // deviceId -> { video, stream }
+async function extraVideo(deviceId) {
+  if (deviceId === webcamOpts.deviceId) return video;
+  let e = extraStreams.get(deviceId);
+  if (!e) {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.srcObject = s;
+    await v.play();
+    await new Promise((r) => (v.videoWidth ? r() : (v.onloadeddata = r)));
+    e = { video: v, stream: s };
+    extraStreams.set(deviceId, e);
+  }
+  return e.video;
+}
+
+function rawFrom(source, srcW, srcH, maxWidth) {
+  let w = srcW;
+  let hgt = srcH;
+  if (maxWidth > 0 && w > maxWidth) {
+    hgt = Math.round((hgt * maxWidth) / w);
+    w = maxWidth;
+  }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = hgt;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(source, 0, 0, w, hgt);
+  return { width: w, height: hgt, data: new Uint8Array(g.getImageData(0, 0, w, hgt).data.buffer) };
+}
+
 // Raw RGBA pixels for the calibration (no compression artifacts).
 let rawCanvas = null;
-function grabWebcamRaw({ maxWidth = 0 } = {}) {
+async function grabWebcamRaw({ maxWidth = 0, deviceId } = {}) {
+  if (deviceId) {
+    const v = await extraVideo(deviceId);
+    return rawFrom(v, v.videoWidth, v.videoHeight, maxWidth);
+  }
   if (!stream || !video.videoWidth) throw new Error('Webcam is not running');
   let w = video.videoWidth;
   let hgt = video.videoHeight;
@@ -525,6 +595,12 @@ async function lockWebcam({ lock }) {
 pm.onRequest(async (channel, payload) => {
   if (channel === 'webcam:frame') return grabWebcam(payload);
   if (channel === 'webcam:raw') return grabWebcamRaw(payload);
+  if (channel === 'image:decode') {
+    const bmp = await createImageBitmap(new Blob([payload.bytes], { type: 'image/jpeg' }));
+    const r = rawFrom(bmp, bmp.width, bmp.height, payload.maxWidth || 0);
+    bmp.close();
+    return r;
+  }
   if (channel === 'webcam:size') {
     if (!stream || !video.videoWidth) throw new Error('Webcam is not running');
     return { width: video.videoWidth, height: video.videoHeight };
@@ -540,12 +616,16 @@ pm.onRequest(async (channel, payload) => {
 // ---------------------------------------------------------------------------------------------
 let calibPoints = [];
 let pickPoint = '';
+let calibCamera = 'main'; // which camera's landmarks are edited and shown in the Webcam view
+let newCamUrl = '';
+const camCal = () => (calibCamera === 'main' ? state.calibration : state.calibration.cameras.find((c) => c.id === calibCamera) || state.calibration);
 let lastCalib = null;
 let calibBusy = false;
 
 async function refreshCalibPoints() {
   try {
-    calibPoints = await pm.calibrationPoints();
+    if (calibCamera !== 'main' && !state.calibration.cameras.some((c) => c.id === calibCamera)) calibCamera = 'main';
+    calibPoints = await pm.calibrationPoints({ camera: calibCamera });
   } catch {
     calibPoints = [];
   }
@@ -562,7 +642,8 @@ function renderCalibPanel() {
           ...(lastCalib.warnings || []).map((w) => h('div', { class: 'muted' }, '⚠ ' + w)))
       : h('div', { class: 'small', style: 'color:#ff8787' }, lastCalib.error)
     : null;
-  const lms = c().landmarks;
+  const lms = camCal().landmarks;
+  const cams = state.calibration.cameras;
   $('calibPanel').replaceChildren(
     field('Dots', input('number', () => c().dots.cols, (v) => setDots({ cols: v }), { step: 1, min: 2, title: 'Columns' }),
       input('number', () => c().dots.rows, (v) => setDots({ rows: v }), { step: 1, min: 2, title: 'Rows' })),
@@ -571,7 +652,24 @@ function renderCalibPanel() {
       input('color', () => c().dots.background, (v) => setDots({ background: v }), { title: 'Background' })),
     field('Settle (ms)', input('number', () => c().settleMs, (v) => pm.call('patchCalibration', { settleMs: v }), { step: 50, min: 0 })),
     field('Show dots', input('checkbox', () => state.settings.dots, (v) => pm.call('patchSettings', { dots: v }))),
-    h('h3', {}, `Webcam landmarks (${lms.length}, need 6+)`),
+    h('h3', {}, 'Cameras'),
+    h('div', { class: 'muted small' }, 'Extra cameras (a second webcam, a phone as a virtual webcam, or a phone stream URL) are measured together with the main webcam.'),
+    h('ul', { class: 'list small' },
+      [['main', 'Main webcam (right panel)'], ...cams.map((x) => [x.id, `${x.name || x.id} · ${x.source.kind === 'url' ? x.source.url : x.source.label || 'webcam'}`])].map(([id, label]) =>
+        h('li', { class: id === calibCamera ? 'selected' : '', onclick: async () => {
+          calibCamera = id;
+          await refreshCalibPoints();
+          structureKey = '';
+          render();
+          showView('webcam');
+        } }, h('span', {}, label), id !== 'main' ? h('button', { onclick: (e) => { e.stopPropagation(); pm.call('removeCamera', id); } }, '×') : null))),
+    h('div', { class: 'row' },
+      h('select', { id: 'newCamDevice' }, h('option', { value: '' }, '+ Add webcam…'), ...cameraDeviceOptions.map((d) => h('option', { value: d.deviceId }, d.label))),
+    ),
+    h('div', { class: 'row' },
+      h('input', { type: 'text', id: 'newCamUrl', placeholder: 'or stream URL, e.g. http://phone:8080/video', value: newCamUrl, oninput: (e) => (newCamUrl = e.target.value) }),
+      h('button', { onclick: () => addCamera({ kind: 'url', url: newCamUrl }) }, 'Add URL')),
+    h('h3', {}, `Landmarks for ${calibCamera === 'main' ? 'the main webcam' : calibCamera} (${lms.length}, need 6+)`),
     h('div', { class: 'muted small' }, 'Pick a model corner, then click exactly on it in the Webcam view.'),
     h('div', { class: 'row' },
       select(calibPoints.map((p) => [p.name, `${p.set ? '✓ ' : ''}${p.name}`]), () => pickPoint, (v) => {
@@ -579,14 +677,28 @@ function renderCalibPanel() {
         showView('webcam');
       })),
     h('ul', { class: 'list small' },
-      lms.map((l) => h('li', {}, h('span', {}, l.point), h('button', { onclick: () => pm.removeLandmarks([l.point]) }, '×')))),
+      lms.map((l) => h('li', {}, h('span', {}, l.point), h('button', { onclick: () => pm.removeLandmarks([l.point], calibCamera) }, '×')))),
     h('div', { class: 'row' },
       h('button', { disabled: calibBusy, onclick: () => runCalibration(true) }, calibBusy ? 'Measuring…' : 'Calibrate'),
       h('button', { disabled: calibBusy, onclick: () => runCalibration(false), title: 'Measure without changing the projector' }, 'Measure only'),
-      lms.length ? h('button', { onclick: () => pm.removeLandmarks([]) }, 'Clear landmarks') : null),
+      lms.length ? h('button', { onclick: () => pm.removeLandmarks([], calibCamera) }, 'Clear landmarks') : null),
     result
   );
 }
+
+let cameraDeviceOptions = [];
+async function addCamera(source) {
+  if (source.kind === 'url' && !/^https?:\/\//.test(source.url || '')) return;
+  let n = 2;
+  while (state.calibration.cameras.some((c) => c.id === `cam${n}`)) n++;
+  await pm.call('addCamera', { id: `cam${n}`, source });
+  newCamUrl = '';
+}
+document.addEventListener('change', (e) => {
+  if (e.target.id !== 'newCamDevice' || !e.target.value) return;
+  const d = cameraDeviceOptions.find((x) => x.deviceId === e.target.value);
+  addCamera({ kind: 'device', deviceId: d.deviceId, label: d.label });
+});
 
 async function runCalibration(apply) {
   calibBusy = true;
@@ -601,10 +713,11 @@ async function runCalibration(apply) {
 // Landmark markers over the large webcam view, and click to place one.
 const markCanvas = $('webcamMarks');
 function videoRect() {
-  const big = $('webcamLarge');
-  const r = big.getBoundingClientRect();
-  const vw = big.videoWidth || 16;
-  const vh = big.videoHeight || 9;
+  const extra = calibCamera !== 'main';
+  const big = extra ? $('cameraImg') : $('webcamLarge');
+  const r = $('viewport').getBoundingClientRect();
+  const vw = (extra ? big.naturalWidth : big.videoWidth) || 16;
+  const vh = (extra ? big.naturalHeight : big.videoHeight) || 9;
   const s = Math.min(r.width / vw, r.height / vh);
   return { x: (r.width - vw * s) / 2, y: (r.height - vh * s) / 2, w: vw * s, h: vh * s, r };
 }
@@ -617,7 +730,7 @@ function drawMarks() {
   const g = markCanvas.getContext('2d');
   g.scale(dpr, dpr);
   g.font = '11px sans-serif';
-  for (const l of state.calibration.landmarks) {
+  for (const l of camCal().landmarks) {
     const x = vr.x + l.u * vr.w;
     const y = vr.y + l.v * vr.h;
     g.strokeStyle = l.point === pickPoint ? '#ff922b' : '#ffd43b';
@@ -638,7 +751,7 @@ markCanvas.addEventListener('click', async (e) => {
   const u = (e.clientX - vr.r.left - vr.x) / vr.w;
   const v = (e.clientY - vr.r.top - vr.y) / vr.h;
   if (u < 0 || v < 0 || u > 1 || v > 1) return;
-  await pm.setLandmarks({ landmarks: [{ point: pickPoint, u, v }] });
+  await pm.setLandmarks({ camera: calibCamera, landmarks: [{ point: pickPoint, u, v }] });
   await refreshCalibPoints();
   const next = calibPoints.find((p) => !p.set);
   if (next) pickPoint = next.name;
@@ -646,6 +759,18 @@ markCanvas.addEventListener('click', async (e) => {
   render();
 });
 setInterval(drawMarks, 250);
+// Extra cameras are shown as frequently refreshed still frames.
+let camBusy = false;
+setInterval(async () => {
+  if (view !== 'webcam' || calibCamera === 'main' || camBusy) return;
+  camBusy = true;
+  try {
+    $('cameraImg').src = await pm.cameraFrame(calibCamera);
+  } catch (err) {
+    $('viewHint').textContent = String(err.message || err);
+  }
+  camBusy = false;
+}, 700);
 
 // ---------------------------------------------------------------------------------------------
 // State sync

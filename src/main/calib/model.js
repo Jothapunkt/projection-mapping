@@ -3,6 +3,7 @@
 // ray casting against the shapes (plus the floor y = 0).
 
 const { rotationMatrix, mat3Vec, mat3T, sub, add, scale, dot, prepared, project } = require('./math');
+const { worldShapes } = require('../state');
 
 function toWorld(shape, local) {
   return add(mat3Vec(rotationMatrix(shape.rotation), local), shape.position);
@@ -15,9 +16,13 @@ function toWorld(shape, local) {
  */
 function landmarkPoints(state) {
   const out = [];
-  for (const s of state.shapes) {
+  for (const s of worldShapes(state)) {
     if (!s.visible) continue;
-    if (s.type === 'cuboid') {
+    if (s.type === 'panel') {
+      for (const y of [1, -1]) for (const x of [-1, 1]) {
+        out.push({ name: `${s.id}:${y > 0 ? 'top' : 'bottom'}-${x > 0 ? 'right' : 'left'}`, shape: s.id, world: toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: 0 }) });
+      }
+    } else if (s.type === 'cuboid') {
       for (const y of [1, -1]) for (const z of [1, -1]) for (const x of [-1, 1]) {
         const name = `${s.id}:${y > 0 ? 'top' : 'bottom'}-${z > 0 ? 'front' : 'back'}-${x > 0 ? 'right' : 'left'}`;
         out.push({ name, shape: s.id, world: toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: (z * s.size.z) / 2 }) });
@@ -37,9 +42,12 @@ function landmarkPoints(state) {
 /** Straight edges of the model (for drawing wireframes into debug images). Cylinders get rims + 2 sides. */
 function modelEdges(state) {
   const edges = [];
-  for (const s of state.shapes) {
+  for (const s of worldShapes(state)) {
     if (!s.visible) continue;
-    if (s.type === 'cuboid') {
+    if (s.type === 'panel') {
+      const c = (x, y) => toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: 0 });
+      edges.push([c(-1, -1), c(1, -1)], [c(1, -1), c(1, 1)], [c(1, 1), c(-1, 1)], [c(-1, 1), c(-1, -1)]);
+    } else if (s.type === 'cuboid') {
       const c = (x, y, z) => toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: (z * s.size.z) / 2 });
       for (const a of [-1, 1]) for (const b of [-1, 1]) {
         edges.push([c(-1, a, b), c(1, a, b)], [c(a, -1, b), c(a, 1, b)], [c(a, b, -1), c(a, b, 1)]);
@@ -67,13 +75,14 @@ function raycast(state, origin, dir, { floor = true, floorExtent = 1.0, planes =
   const consider = (hit) => {
     if (hit && hit.t > 1e-6 && (!best || hit.t < best.t)) best = hit;
   };
-  for (const s of state.shapes) {
+  const shapes = worldShapes(state);
+  for (const s of shapes) {
     if (!s.visible) continue;
     const R = rotationMatrix(s.rotation);
     const Rt = mat3T(R);
     const o = mat3Vec(Rt, sub(origin, s.position));
     const d = mat3Vec(Rt, dir);
-    const local = s.type === 'cuboid' ? hitBox(o, d, s) : hitCylinder(o, d, s);
+    const local = s.type === 'cuboid' ? hitBox(o, d, s) : s.type === 'panel' ? hitPanel(o, d, s) : hitCylinder(o, d, s);
     if (local) {
       consider({
         t: local.t,
@@ -89,9 +98,9 @@ function raycast(state, origin, dir, { floor = true, floorExtent = 1.0, planes =
   if (floor) {
     // The floor around the shapes (their footprint + floorExtent).
     let [x0, x1, z0, z1] = [-floorExtent, floorExtent, -floorExtent, floorExtent];
-    if (state.shapes.length) {
-      const xs = state.shapes.map((s) => s.position.x);
-      const zs = state.shapes.map((s) => s.position.z);
+    if (shapes.length) {
+      const xs = shapes.map((s) => s.position.x);
+      const zs = shapes.map((s) => s.position.z);
       [x0, x1, z0, z1] = [Math.min(...xs) - floorExtent, Math.max(...xs) + floorExtent, Math.min(...zs) - floorExtent, Math.max(...zs) + floorExtent];
     }
     allPlanes.push({ name: 'floor', point: { x: 0, y: 0, z: 0 }, normal: { x: 0, y: 1, z: 0 }, bounds: (p) => p.x >= x0 && p.x <= x1 && p.z >= z0 && p.z <= z1 });
@@ -144,6 +153,18 @@ function hitBox(o, d, s) {
   let edge = Infinity;
   for (let i = 0; i < 3; i++) if (i !== axis) edge = Math.min(edge, h[i] - Math.abs(p[i]));
   return { t: tn, n: { x: n[0], y: n[1], z: n[2] }, face: faces[axis][sign > 0 ? 1 : 0], edge };
+}
+
+function hitPanel(o, d, s) {
+  if (Math.abs(d.z) < 1e-12) return null;
+  const t = -o.z / d.z;
+  if (t <= 0) return null;
+  const x = o.x + d.x * t;
+  const y = o.y + d.y * t;
+  const hx = s.size.x / 2;
+  const hy = s.size.y / 2;
+  if (Math.abs(x) > hx || Math.abs(y) > hy) return null;
+  return { t, n: { x: 0, y: 0, z: d.z < 0 ? 1 : -1 }, face: 'front', edge: Math.min(hx - Math.abs(x), hy - Math.abs(y)) };
 }
 
 function hitCylinder(o, d, s) {

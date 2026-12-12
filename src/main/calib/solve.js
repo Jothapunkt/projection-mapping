@@ -82,33 +82,34 @@ function solveCamera(state, landmarks, width, height, { previous } = {}) {
  * input: { state, frames, layout, landmarks: [{ point, u, v }] (0..1), options }
  * options: { floor: true, floorExtent: 1, edgeMargin: 0.008, fix: [], threshold }
  */
-function calibrate({ state, frames, layout, landmarks, options = {} }) {
-  const warnings = [];
+/**
+ * Prepare one camera: find its dots, solve its pose from its landmarks, and turn its dots into
+ * 3D <-> projector pixel pairs. Throws (with status 422/400) if the camera can't be used.
+ */
+function prepareView(state, layout, v, options, warnings) {
+  const { frames } = v;
   const { width: cw, height: ch } = frames.all;
+  const label = v.id === 'main' ? 'webcam' : `camera "${v.id}"`;
   const dots = findDots(frames, layout, options);
   const decoded = dots.blobs.filter((b) => b.id >= 0);
   if (decoded.length < 6) {
     throw Object.assign(
       new Error(
-        `Only ${decoded.length} of ${layout.dots.length} dots were found and decoded in the webcam image (${dots.blobs.length} bright spots). ` +
-          'Check that the webcam sees the projection, lock its exposure if you can, try a longer --settle, bigger dots (--size) or fewer dots.'
+        `Only ${decoded.length} of ${layout.dots.length} dots were found and decoded in the ${label} image (${dots.blobs.length} bright spots). ` +
+          'Check that the camera sees the projection, lock its exposure if you can, try a longer --settle, bigger dots (--size) or fewer dots.'
       ),
-      { status: 422, details: { dots: summarizeDots(dots, layout) } }
+      { status: 422, details: { camera: v.id, dots: summarizeDots(dots, layout) } }
     );
   }
-
-  // Webcam pose from the landmarks.
-  let lms = (landmarks || []).map((l) => ({ point: l.point, x: l.u * cw, y: l.v * ch }));
+  let lms = (v.landmarks || []).map((l) => ({ point: l.point, x: l.u * cw, y: l.v * ch }));
   // Snap clicked landmarks to the nearest image corner (default radius: 1.2% of the image width).
   const snap = options.snap === false ? 0 : options.snap === true || options.snap === undefined ? 0.012 * cw : Number(options.snap);
   if (snap > 0) lms = snapLandmarks(frames.white, lms, snap);
-  let camera = solveCamera(state, lms, cw, ch, { previous: state.calibration?.camera });
-  if (camera.unknown.length) warnings.push(`Unknown landmark names ignored: ${camera.unknown.join(', ')}`);
-  const camDiag = Math.hypot(cw, ch);
-  if (camera.stats.rms > 0.01 * camDiag) {
-    warnings.push(`Webcam landmarks fit poorly (rms ${camera.stats.rms} px). Check the landmark with the largest errorPx, or the shape sizes.`);
+  const camera = solveCamera(state, lms, cw, ch, { previous: v.previous });
+  if (camera.unknown.length) warnings.push(`${label}: unknown landmark names ignored: ${camera.unknown.join(', ')}`);
+  if (camera.stats.rms > 0.01 * Math.hypot(cw, ch)) {
+    warnings.push(`${label}: landmarks fit poorly (rms ${camera.stats.rms} px). Check the landmark with the largest errorPx, or the shape sizes.`);
   }
-
   // Dots -> 3D points on the model.
   const cam = M.prepared(camera.view);
   // A dot cut by a face border has a shifted center, so skip dots closer to a border than their size.
@@ -123,15 +124,40 @@ function calibrate({ state, frames, layout, landmarks, options = {} }) {
     if (hit.edgeDistance < (options.edgeMargin ?? 0.003) + 1.5 * dotRadius) continue;
     if (Math.abs(M.dot(hit.normal, ray.dir)) < 0.2) continue; // grazing
     const d = layout.dots[b.id];
-    pairs.push({ id: b.id, cam: { x: b.x, y: b.y }, world: hit.point, proj: { x: d.x, y: d.y }, surface: hit.surface });
+    pairs.push({ id: b.id, view: v.id, cam: { x: b.x, y: b.y }, world: hit.point, proj: { x: d.x, y: d.y }, surface: hit.surface });
   }
+  const all = decoded.map((b) => ({ cam: { x: b.x, y: b.y }, proj: layout.dots[b.id] }));
+  return { id: v.id, dots, camera, lms, pairs, all };
+}
+
+/**
+ * Full solve.
+ * input: { state, layout, views: [{ id, frames, landmarks: [{ point, u, v }], previous }], options }
+ *   (or the single-camera form { state, frames, layout, landmarks, options })
+ * options: { floor: true, floorExtent: 1, edgeMargin: 0.003, fix: [], threshold, fovRange, snap, joint }
+ */
+function calibrate({ state, frames, layout, landmarks, views, options = {} }) {
+  const warnings = [];
+  views = views || [{ id: 'main', frames, landmarks, previous: state.calibration?.camera }];
+  const prepared = [];
+  let firstError = null;
+  for (const v of views) {
+    try {
+      prepared.push(prepareView(state, layout, v, options, warnings));
+    } catch (err) {
+      if (views.length === 1) throw err;
+      firstError ||= err;
+      warnings.push(`Camera "${v.id}" skipped: ${err.message}`);
+    }
+  }
+  if (!prepared.length) throw firstError;
+  const pairs = prepared.flatMap((pv) => pv.pairs);
   if (pairs.length < 6) {
     throw Object.assign(
-      new Error(`Only ${pairs.length} decoded dots land on the modeled shapes or floor as seen from the solved webcam pose. Check the landmarks and the shape positions.`),
-      { status: 422, details: { dots: summarizeDots(dots, layout), camera: cameraSummary(camera) } }
+      new Error(`Only ${pairs.length} decoded dots land on the modeled shapes or floor as seen from the solved camera pose(s). Check the landmarks and the shape positions.`),
+      { status: 422, details: { cameras: prepared.map((pv) => ({ id: pv.id, dots: summarizeDots(pv.dots, layout), camera: cameraSummary(pv.camera) })) } }
     );
   }
-
   // Projector from the 3D <-> projector pixel pairs.
   const P3 = pairs.map((p) => p.world);
   const P2 = pairs.map((p) => p.proj);
@@ -173,11 +199,10 @@ function calibrate({ state, frames, layout, landmarks, options = {} }) {
   // Joint refinement: adjust webcam and projector together, so the many dots also correct small
   // errors in the clicked landmarks.
   if (options.joint !== false) {
-    const all = decoded.map((b) => ({ cam: { x: b.x, y: b.y }, proj: layout.dots[b.id] }));
-    const joint = jointRefine({ state, camera, lms, pairs, inliers, view, free, all, fovRange });
+    const joint = jointRefine({ state, prepared, pairs, inliers, view, free, fovRange });
     if (joint) {
       view = joint.projector;
-      camera = joint.camera;
+      joint.cameras.forEach((c, k) => (prepared[k].camera = c));
       pairs.forEach((p, i) => (p.world = joint.worlds[i] || p.world));
       P3.splice(0, P3.length, ...pairs.map((p) => p.world));
     }
@@ -234,11 +259,23 @@ function calibrate({ state, frames, layout, landmarks, options = {} }) {
     solved: free,
     ...(fovRange ? { fovRange: fovRange.map(r3) } : {}),
     perSurface,
-    dots: summarizeDots(dots, layout, pairs.length),
-    camera: cameraSummary(camera),
+    dots: sumDots(prepared, layout),
+    // The main camera (first one), and every camera that took part.
+    camera: cameraSummary(prepared[0].camera),
+    cameras: prepared.map((pv) => ({
+      id: pv.id,
+      ...cameraSummary(pv.camera),
+      dots: summarizeDots(pv.dots, layout, pv.pairs.length),
+    })),
     warnings,
-    // For the debug image (not returned over the API).
-    _debug: { blobs: dots.blobs, pairs, inliers, errors, cameraView: camera.view, landmarks: camera.landmarks, projectorView: view },
+    // For the debug images (not returned over the API).
+    _debug: {
+      projectorView: view,
+      views: prepared.map((pv) => {
+        const idx = pairs.map((p, i) => (p.view === pv.id ? i : -1)).filter((i) => i >= 0);
+        return { id: pv.id, blobs: pv.dots.blobs, pairs: idx.map((i) => pairs[i]), inliers: idx.map((i) => inliers[i]), cameraView: pv.camera.view, landmarks: pv.camera.landmarks };
+      }),
+    },
   };
 }
 
@@ -354,27 +391,16 @@ function snapLandmarks(img, lms, radius) {
   });
 }
 
-function jointRefine({ state, camera, lms, pairs, inliers, view, free, all, fovRange }) {
+function jointRefine({ state, prepared, pairs, inliers, view, free, fovRange }) {
   const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
-  const L = lms.filter((l) => named.has(l.point));
-  const used = pairs.filter((_, i) => inliers[i]);
-  if (used.length < 10) return null;
-  // Each dot's surface as its tangent plane at the current hit (keeps the residual smooth).
-  const cam0 = M.prepared(camera.view);
-  const planes = used.map((p) => {
-    const ray = M.pixelRay(cam0, p.cam.x, p.cam.y);
-    const hit = raycast(state, ray.origin, ray.dir, { floor: true, floorExtent: 1e3 });
-    return { point: p.world, normal: hit ? hit.normal : { x: 0, y: 1, z: 0 } };
-  });
-  const sigmaL = 3 * Math.max(1, camera.stats.rms || 1);
-  const projErr = M.reprojectionErrors(view, used.map((p) => p.world), used.map((p) => p.proj));
+  const K = prepared.length;
+  const usedIdx = pairs.map((_, i) => i).filter((i) => inliers[i]);
+  if (usedIdx.length < 10) return null;
+  const projErr = M.reprojectionErrors(view, usedIdx.map((i) => pairs[i].world), usedIdx.map((i) => pairs[i].proj));
   const sigmaD = Math.max(0.3, Math.sqrt(projErr.reduce((a, e) => a + e * e, 0) / projErr.length));
-  const camFree = [...CAMERA_POSE, 'fov'].map((n) => M.PARAMS.indexOf(n));
-  const projFree = free.map((n) => M.PARAMS.indexOf(n) + 9);
-  const x0 = [...M.toVec(camera.view), ...M.toVec(view)];
-  // Every decoded dot, on the model or not (walls, other objects), also says that the webcam ray and the
-  // projector ray through it meet somewhere: the dot must lie on the epipolar line of the webcam ray in
-  // the projector image. That pins the webcam-projector geometry with hundreds of points.
+  // Every decoded dot, on the model or not (walls, other objects), also says that the camera ray and the
+  // projector ray through it meet somewhere: the dot must lie on the epipolar line of the camera ray in
+  // the projector image. That pins the camera-projector geometry with hundreds of points.
   const epiDist = (cam, proj, d) => {
     const ray = M.pixelRay(cam, d.cam.x, d.cam.y);
     const a = M.project(proj, M.add(ray.origin, M.scale(ray.dir, 0.2)));
@@ -386,63 +412,73 @@ function jointRefine({ state, camera, lms, pairs, inliers, view, free, all, fovR
     if (L < 1e-9) return null;
     return ((d.proj.x - a.x) * ly - (d.proj.y - a.y) * lx) / L;
   };
-  const epi0 = all.map((d) => epiDist(cam0, M.prepared(view), d));
-  const epiAbs = epi0.filter((e) => e !== null).map(Math.abs);
-  const epiThr = Math.max(2, 3 * 1.4826 * M.median(epiAbs));
-  const epiUse = all.filter((d, i) => epi0[i] !== null && Math.abs(epi0[i]) < epiThr);
-  const worldsFor = (cam) =>
-    used.map((p, i) => {
-      const ray = M.pixelRay(cam, p.cam.x, p.cam.y);
-      const pl = planes[i];
-      const den = M.dot(ray.dir, pl.normal);
-      if (Math.abs(den) < 1e-6) return null;
-      const t = M.dot(M.sub(pl.point, ray.origin), pl.normal) / den;
-      return t > 0 ? M.add(ray.origin, M.scale(ray.dir, t)) : null;
+  const proj0 = M.prepared(view);
+  const per = prepared.map((pv) => {
+    const cam0 = M.prepared(pv.camera.view);
+    const L = pv.lms.filter((l) => named.has(l.point));
+    const used = usedIdx.filter((i) => pairs[i].view === pv.id).map((i) => pairs[i]);
+    // Each dot's surface as its tangent plane at the current hit (keeps the residual smooth).
+    const planes = used.map((p) => {
+      const ray = M.pixelRay(cam0, p.cam.x, p.cam.y);
+      const hit = raycast(state, ray.origin, ray.dir, { floor: true, floorExtent: 1e3 });
+      return { point: p.world, normal: hit ? hit.normal : { x: 0, y: 1, z: 0 } };
     });
+    const epi0 = pv.all.map((d) => epiDist(cam0, proj0, d));
+    const epiAbs = epi0.filter((e) => e !== null).map(Math.abs);
+    const epiThr = Math.max(2, 3 * 1.4826 * M.median(epiAbs));
+    const epiUse = pv.all.filter((d, i) => epi0[i] !== null && Math.abs(epi0[i]) < epiThr);
+    return { pv, L, used, planes, epiUse, sigmaL: 3 * Math.max(1, pv.camera.stats.rms || 1) };
+  });
+  const camFreeBase = [...CAMERA_POSE, 'fov'].map((n) => M.PARAMS.indexOf(n));
+  const idx = [...per.flatMap((_, k) => camFreeBase.map((i) => i + 9 * k)), ...free.map((n) => M.PARAMS.indexOf(n) + 9 * K)];
+  const x0 = [...per.flatMap((c) => M.toVec(c.pv.camera.view)), ...M.toVec(view)];
+  const steps = [...per.flatMap(() => M.STEPS), ...M.STEPS];
   const residuals = (x) => {
-    const cam = M.prepared(M.fromVec(x.slice(0, 9), camera.view));
-    const proj = M.prepared(M.fromVec(x.slice(9), view));
-    if (!(cam.fov > 1 && cam.fov < 170 && proj.fov > 0.5 && proj.fov < 170)) return null;
+    const proj = M.prepared(M.fromVec(x.slice(9 * K), view));
+    if (!(proj.fov > 0.5 && proj.fov < 170)) return null;
     const r = [];
-    for (const l of L) {
-      const q = M.project(cam, named.get(l.point));
-      r.push(q ? (q.x - l.x) / sigmaL : 1e4, q ? (q.y - l.y) / sigmaL : 1e4);
-    }
-    for (const d of epiUse) {
-      const e = epiDist(cam, proj, d);
-      r.push(e === null ? 0 : e / sigmaD);
+    for (let k = 0; k < K; k++) {
+      const c = per[k];
+      const cam = M.prepared(M.fromVec(x.slice(9 * k, 9 * k + 9), c.pv.camera.view));
+      if (!(cam.fov > 1 && cam.fov < 170)) return null;
+      for (const l of c.L) {
+        const q = M.project(cam, named.get(l.point));
+        r.push(q ? (q.x - l.x) / c.sigmaL : 1e4, q ? (q.y - l.y) / c.sigmaL : 1e4);
+      }
+      for (const d of c.epiUse) {
+        const e = epiDist(cam, proj, d);
+        r.push(e === null ? 0 : e / sigmaD);
+      }
+      c.used.forEach((p, i) => {
+        const ray = M.pixelRay(cam, p.cam.x, p.cam.y);
+        const pl = c.planes[i];
+        const den = M.dot(ray.dir, pl.normal);
+        const t = Math.abs(den) < 1e-6 ? -1 : M.dot(M.sub(pl.point, ray.origin), pl.normal) / den;
+        const q = t > 0 && M.project(proj, M.add(ray.origin, M.scale(ray.dir, t)));
+        r.push(q ? (q.x - p.proj.x) / sigmaD : 1e4, q ? (q.y - p.proj.y) / sigmaD : 1e4);
+      });
     }
     if (fovRange) r.push(M.fovPenalty(proj.fov, fovRange));
-    worldsFor(cam).forEach((w, i) => {
-      const q = w && M.project(proj, w);
-      r.push(q ? (q.x - used[i].proj.x) / sigmaD : 1e4, q ? (q.y - used[i].proj.y) / sigmaD : 1e4);
-    });
     return r;
   };
-  const { x } = M.levenberg(residuals, x0, [...camFree, ...projFree], [...M.STEPS, ...M.STEPS], { maxIter: 100 });
-  const camView = M.fromVec(x.slice(0, 9), camera.view);
-  const projView = M.fromVec(x.slice(9), view);
-  delete camView._R;
+  const { x } = M.levenberg(residuals, x0, idx, steps, { maxIter: 100 });
+  const projView = M.fromVec(x.slice(9 * K), view);
   delete projView._R;
-  // Re-cast all pairs (not just inliers) with the refined webcam.
-  const cam = M.prepared(camView);
+  const cameras = per.map((c, k) => {
+    const camView = M.fromVec(x.slice(9 * k, 9 * k + 9), c.pv.camera.view);
+    delete camView._R;
+    const errs = M.reprojectionErrors(camView, c.L.map((l) => named.get(l.point)), c.L);
+    return { ...c.pv.camera, view: camView, landmarks: c.pv.camera.landmarks.map((l, i) => ({ ...l, errorPx: r3(errs[i]) })), stats: M.stats(errs) };
+  });
+  // Re-cast all pairs (not just inliers) with the refined cameras.
+  const byId = new Map(per.map((c, k) => [c.pv.id, M.prepared(cameras[k].view)]));
   const worlds = pairs.map((p) => {
+    const cam = byId.get(p.view);
     const ray = M.pixelRay(cam, p.cam.x, p.cam.y);
     const hit = raycast(state, ray.origin, ray.dir, { floor: true, floorExtent: 1e3 });
     return hit ? hit.point : null;
   });
-  const P3 = L.map((l) => named.get(l.point));
-  const errs = M.reprojectionErrors(camView, P3, L);
-  return {
-    projector: projView,
-    worlds,
-    camera: {
-      ...camera,
-      view: camView,
-      landmarks: camera.landmarks.map((l, i) => ({ ...l, errorPx: r3(errs[i]) })),
-      stats: M.stats(errs),
-    },
-  };
+  return { projector: projView, worlds, cameras };
 }
 
 /** Vertical fov range (degrees) for a throw ratio range (distance / image width) and image aspect (w/h). */
@@ -450,6 +486,17 @@ function fovRangeFromThrowRatio(tr, aspect) {
   if (!tr) return null;
   const fov = (t) => (2 * Math.atan(1 / (2 * t * aspect))) / M.DEG;
   return [fov(tr.max), fov(tr.min)];
+}
+
+function sumDots(prepared, layout) {
+  const each = prepared.map((pv) => summarizeDots(pv.dots, layout, pv.pairs.length));
+  return {
+    projected: layout.dots.length,
+    detected: each.reduce((a, d) => a + d.detected, 0),
+    decoded: each.reduce((a, d) => a + d.decoded, 0),
+    threshold: each[0].threshold,
+    onModel: each.reduce((a, d) => a + d.onModel, 0),
+  };
 }
 
 function summarizeDots(dots, layout, onModel) {

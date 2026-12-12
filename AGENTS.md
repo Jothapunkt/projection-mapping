@@ -53,7 +53,16 @@ add cuboid id=book2  position.x=-0.31 position.y=0.51 position.z=0.02  size.x=0.
 add cylinder id=vase position.x=0.30 position.y=0.51 radius=0.05 height=0.20
 ```
 
-`pm batch shelf.txt`. JSON works too (`[{ "op": "add", ... }]`, see docs/API.md, "Batch"). `pm undo`
+`pm batch shelf.txt`. Faster for furniture: `pm shelf shelf1 width=0.8 height=1.2 depth=0.3 rows=4 cols=1
+position.x=...` builds the boards as one group. Then add the books inside it.
+
+- **Groups.** Things that move together (a board made of 8 panels, a shelf and its books) go in a
+  group: `pm group create board panel1 panel2 ...` (shapes keep their place). `pm nudge board
+  position.x=0.01 rotation.y=1` moves all of them. Lines in batch files: `group create|join|leave|rm ...`.
+- **Panels** (`add panel ... size.x= size.y=`) are flat, one-sided surfaces: posters, a TV, the front of
+  a cabinet you don't need in 3D.
+- **Masks.** `pm mask <id> on` makes a shape always black while it still hides what's behind it. Use it
+  for objects in front that must not be lit (a lamp, a plant, a person's chair). JSON works too (`[{ "op": "add", ... }]`, see docs/API.md, "Batch"). `pm undo`
 reverts the whole batch. Shape `position` is the center. Y is up, the floor (table top) is y = 0, and
 +Z points toward the viewer.
 
@@ -107,6 +116,9 @@ surface's error). When the shapes are right, run `pm calibrate` again to refit t
 
 ### 6. Check visually (only when needed)
 
+- `pm solo <shape|group>` lights only that shape white and everything else black. It's the quickest
+  way to check one object at a time in a webcam frame. `pm solo off` ends it.
+
 - `pm calibrate --debug` (or `pm measure --debug`) saves the webcam frame with the dots (green used,
   orange rejected, blue not on the model, red not decoded), the landmarks (yellow, with a line from the
   click to the snapped corner) and the model wireframe from the solved webcam pose (magenta). A
@@ -115,6 +127,19 @@ surface's error). When the shapes are right, run `pm calibrate` again to refit t
   light remains. That makes it easy to read even on dark surfaces. `--gain 2` brightens it.
 - `pm pattern on` + `pm capture --max-width 800` shows the labelled test pattern on the real objects.
   `pm webcam --crop x,y,w,h` keeps images small. `pm pattern off` afterwards.
+
+### Projector image tools
+
+- `pm overlay rect|line|grid|point|text ...` draws in projector u/v (0..1) over the scene without
+  changing it; `pm overlay clear` removes it. Use it to test "what lands where" instead of moving the
+  projector or adding stand-in shapes. Add `--replace` to draw on black.
+- `pm scan` (~20–40 s) maps every webcam pixel to the projector pixel that lights it.
+  `pm lookup 412,233 530,240` then gives exact projector positions for spots in the webcam image.
+  `pm scan image` shows the map. Rescan after the projector or webcam moves.
+- `pm solve projector --points file.json` solves the pose from your own 3D ↔ projector pairs
+  (e.g. measured corners plus `pm lookup` results, or u/v found with the overlay). `pm solve webcam`
+  does the same for the webcam. Keep the fov limited (throw ratio, `--fov`, `--fov-range`), or a flat
+  set of points lets it drift.
 
 ### Manual fallback
 
@@ -137,6 +162,40 @@ projector looks down −Z.
   agents downscaled.
 - In a dark room with dark surfaces, use difference images (`--diff`) and longer `--settle`.
 
+## Several cameras
+
+One webcam position is often too far away or too flat to pin the projector down. Add more cameras;
+each gets its own landmarks and solved pose, and `pm calibrate` captures the dots on all of them at
+once and solves everything together (one projector, every camera, all dots). In the simulator, two
+cameras halved the projector position error compared with either one alone.
+
+```sh
+pm webcam devices                                   # USB webcams and virtual ones (DroidCam, Iris, OBS)
+pm cameras add phone --device 1                     # a second device, by index or deviceId
+pm cameras add phone --stream http://192.168.0.23:8080/video   # or a phone/IP camera stream (MJPEG or JPEG snapshot URL)
+pm cameras                                          # list: id, source, landmarks, [pose solved]
+pm webcam phone.jpg --camera phone                  # check the image
+pm landmarks overlay --grid 100 --camera phone      # then mark 6+ corners for it, like for the main webcam
+pm landmarks set box1:top-front-left=412,233 ... --camera phone
+pm calibrate                                        # uses every camera with 6+ landmarks; --cameras main,phone to choose
+```
+
+- The main webcam is the one chosen in the config window, id `main`. Every per-camera command
+  (`webcam`, `landmarks ...`, `scan`, `lookup`, `solve webcam`, `dots suggest`) takes `--camera <id>`.
+- Phone as a camera: either a virtual webcam app (DroidCam, Iris/EpocCam, Camo; it then appears in
+  `pm webcam devices`) or an IP camera app that serves MJPEG (e.g. "IP Webcam" on Android:
+  `http://<phone-ip>:8080/video`, snapshot `.../shot.jpg`). The phone must be on the same network and
+  must not move after its landmarks are set. Lock its exposure and focus in the app.
+- A camera without 6 landmarks is skipped with a warning; one that can't be read is reported and the
+  others are used.
+- Placement: put the second camera somewhere clearly different from the first, e.g. close up and
+  high, looking down on top surfaces. Two cameras next to each other add little.
+- Judge each camera's `rms over N landmarks` line. A camera with a large landmark error drags the
+  solution: fix its worst landmark or leave it out with `--cameras`.
+- Don't trust a single camera's `measure` alone when the scene is mostly flat: it can fit the dots well
+  (low rms) with a wrong pose. Compare the projector pose against the run that used all cameras.
+- `--debug` writes one debug image per camera (`calibration-<time>-<id>.png`).
+
 ## Saving the result
 
 Changes are autosaved, but save a finished or known-good mapping as a workspace so it can be restored:
@@ -147,5 +206,6 @@ risky experiment on a mapping the user is happy with, `pm save` first.
 ## Testing without hardware
 
 Start the app with `--sim-camera`: a simulated webcam sees the modeled scene lit by a hidden "true"
-projector (current pose + `PM_SIM_OFFSET`). `pm raw GET /api/sim` returns the truth, and
+projector (current pose + `PM_SIM_OFFSET`). Any extra camera you add is simulated too, from a
+second preset position. `pm raw GET /api/sim` returns the truth, and
 `pm calibrate` should recover it to a few millimeters. See CLAUDE.md, "Development".

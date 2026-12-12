@@ -12,7 +12,7 @@ Scene
   state                              Print the whole scene as JSON
   shapes                             List shapes (one line each)
   shape <id>                         Print one shape as JSON
-  add <cuboid|cylinder> [k=v ...]    Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
+  add <cuboid|cylinder|panel> [k=v ...]    Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
   set <id|projector|settings|calibration> k=v ..
                                      Set values by dotted path, e.g. set box1 position.x=0.12 rotation.y=30
   nudge <id|projector> k=delta ..    Add to numeric values, e.g. nudge projector rotation.x=-0.5 position.z=0.01
@@ -29,6 +29,19 @@ Workspaces (shapes, projector, calibration, settings and media references in one
   recent [clear]                     List recently used workspaces (or clear the list)
   new [--clear-projector]            Start an untitled workspace without shapes (keeps the projector
                                      and its calibration unless --clear-projector)
+
+Groups, solo, masks, templates
+  group                              List groups
+  group create <id> [shape ...] [position.x=..]  New group; listed shapes join and keep their place
+  group join <id> <shape ...>        Shapes join a group (keep their place in the world)
+  group leave <shape ...>            Shapes leave their group
+  group rm <id> [--delete-shapes]    Remove a group (its shapes stay, unless --delete-shapes)
+                                     Move a group with set/nudge: nudge board position.x=0.01 rotation.y=1
+  solo <shape|group> | solo off      Light only that shape or group (white), everything else black
+  mask <shape> on|off                Mask / occluder: always black, hides what is behind it
+  shelf <id> [width=0.8 height=0.8 depth=0.3 cols=1 rows=3 thickness=0.018 back=true position.x=..]
+                                     Build a shelf (sides, top, bottom, boards, dividers, back) as a group
+  add panel id=sign size.x=0.4 size.y=0.3   Flat panel (one face, "front" = +Z)
 
 Projector and output
   projector                          Print projector pose and lens
@@ -55,7 +68,7 @@ Feedback loop images (default folder: ./captures)
 
 Bulk changes (one call, one undo step)
   batch <file|-> [...] [--measure]   Apply many operations from JSON files ([{op, ...}] or {ops:[...]}),
-                                     text files with one CLI command per line (add/set/nudge/rm/face),
+                                     text files with one CLI command per line (add/set/nudge/rm/face/mask/group),
                                      or "-" for stdin. --measure runs a measuring calibration afterwards.
   do "<cmd>" "<cmd>" ... [--measure] Same with commands as arguments, e.g.
                                      do "set box1 position.x=0.1" "nudge cyl1 rotation.y=2" "add cuboid id=box2"
@@ -70,7 +83,8 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
       --fov-range MIN,MAX            Allowed vertical fov (default: from projector.throwRatio if set)
       --no-floor                     Don't use dots on the floor (y = 0)
       --snap PX | --no-snap          Snap landmarks to image corners within PX (default 1.2% of width)
-      --debug [file]                 Save the debug image (dots, landmarks, model wireframe)
+      --debug [file]                 Save the debug image (dots, landmarks, model wireframe; one per camera)
+      --cameras main,cam2            Use only these cameras (default: every camera with 6+ landmarks)
   measure [options]                  Same as calibrate --dry-run: how far off is the current mapping?
   dots on|off [--cols N ...]         Show the dot grid by hand (and change its settings)
   dots suggest [--apply]             Pick the dot color that conflicts least with the scene (greenscreen-style)
@@ -81,6 +95,30 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
   landmarks rm <point ...|all>
   landmarks overlay [file] [--grid 100] [--max-width N] [--crop x,y,w,h] [--snap]
                                      Webcam frame with landmarks, solved model wireframe, pixel grid
+      landmarks, webcam, scan, lookup, solve webcam and dots suggest take --camera <id> (default: main)
+
+Cameras (each has its own landmarks and solved pose; calibrate combines all of them)
+  cameras                            List cameras
+  cameras add <id> --device <index|deviceId>   Another webcam device (DroidCam, Iris, USB...), see "webcam devices"
+  cameras add <id> --stream <url>    Phone or IP camera: MJPEG stream or JPEG snapshot URL
+  cameras rm <id>
+
+Projector image tools
+  overlay rect <u0> <u1> <v0> <v1> [#color] [--fill] [--width PX]
+  overlay line <u0> <v0> <u1> <v1> [#color] [--width PX]
+  overlay grid <cols> <rows> [#color] [--width PX]       Grid over the whole projector image
+  overlay point <u> <v> [#color] [--radius PX]
+  overlay text <u> <v> <text> [#color] [--size PX]
+  overlay clear | overlay                                Remove everything / print the overlay
+      u, v = 0..1 across and down the projector image. Drawn over the scene without changing it;
+      --replace draws on black instead of the scene, --new drops earlier items first.
+  scan [--skip N] [--settle MS]      Gray-code scan (~20-40 s): which projector pixel lights each webcam pixel
+  scan image [file]                  Save the scan as an image (red = projector x, green = projector y)
+  lookup <x>,<y> ... [--image-width W] [--radius PX]
+                                     Projector pixel and u/v for webcam pixels (needs a scan)
+  solve <projector|webcam> --points <file.json> [--fov DEG] [--fov-range MIN,MAX] [--fix ...] [--dry-run]
+                                     Pose from known 3D points and their image positions. File: [{ "world": {x,y,z}
+                                     or "point": "box1:top-front-left", "u", "v" (or "x","y" pixels) }]
 
 Other
   raw <METHOD> <path> [json]         Call any API endpoint, e.g. raw GET /api
@@ -96,7 +134,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain'];
+const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -177,6 +215,7 @@ function kvPatch(pairs) {
   return patch;
 }
 
+const camQ = () => (opts.camera ? `?camera=${encodeURIComponent(opts.camera)}` : '');
 const out = (v) => console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2));
 const onOff = (v) => {
   if (!['on', 'off', 'true', 'false', '1', '0'].includes(v)) throw new Error('Expected on or off');
@@ -193,6 +232,7 @@ function imgQuery(extra = {}) {
   if (opts.diff) q.set('diff', '1');
   if (opts.gain) q.set('gain', opts.gain);
   if (opts['settle-ms']) q.set('settle', opts['settle-ms']);
+  if (opts.camera) q.set('camera', opts.camera);
   return q.toString() ? `?${q}` : '';
 }
 
@@ -203,9 +243,20 @@ async function saveImage(endpoint, file, ext, query) {
   return path.resolve(file);
 }
 
+let groupIds = null;
+async function isGroup(id) {
+  if (['projector', 'settings', 'calibration'].includes(id)) return false;
+  if (!groupIds) groupIds = (await api('GET', '/api/groups').catch(() => [])).map((g) => g.id);
+  return groupIds.includes(id);
+}
+
 async function target(id) {
   if (id === 'projector') return { kind: 'projector', get: () => api('GET', '/api/projector'), patch: (b) => api('PATCH', '/api/projector', b) };
   if (id === 'settings') return { kind: 'settings', get: () => api('GET', '/api/settings'), patch: (b) => api('PATCH', '/api/settings', b) };
+  if (await isGroup(id)) {
+    const enc = encodeURIComponent(id);
+    return { kind: 'group', get: () => api('GET', `/api/groups/${enc}`), patch: (b) => api('PATCH', `/api/groups/${enc}`, b) };
+  }
   if (id === 'calibration') return { kind: 'calibration', get: () => api('GET', '/api/calibration'), patch: (b) => api('PATCH', '/api/calibration', b) };
   const enc = encodeURIComponent(id);
   return { kind: 'shape', get: () => api('GET', `/api/shapes/${enc}`), patch: (b) => api('PATCH', `/api/shapes/${enc}`, b) };
@@ -386,11 +437,11 @@ const commands = {
   },
   landmarks: async ([sub, ...args]) => {
     if (!sub) {
-      const list = await api('GET', '/api/calibration/landmarks');
+      const list = await api('GET', `/api/calibration/landmarks${camQ()}`);
       return out(list.length ? list.map((l) => `${l.point.padEnd(28)} u ${l.u.toFixed(4)} v ${l.v.toFixed(4)}`).join('\n') : 'No landmarks. Use "pm landmarks points" and "pm landmarks set".');
     }
     if (sub === 'points') {
-      const pts = await api('GET', '/api/calibration/points');
+      const pts = await api('GET', `/api/calibration/points${camQ()}`);
       return out(pts.map((p) => `${String(p.index).padStart(2)} ${p.name.padEnd(28)} world ${fmt(p.world)}${p.webcam !== undefined ? `  webcam ${p.webcam ? `${p.webcam.x},${p.webcam.y}` : 'behind camera'}` : ''}${p.set ? '  [set]' : ''}`).join('\n'));
     }
     if (sub === 'set') {
@@ -400,14 +451,17 @@ const commands = {
         return { point: m[1], x: +m[2], y: +m[3] };
       });
       const body = { landmarks };
+      if (opts.camera) body.camera = opts.camera;
       if (opts['image-width']) body.imageWidth = +opts['image-width'];
       if (opts['image-height']) body.imageHeight = +opts['image-height'];
       const list = await api('POST', '/api/calibration/landmarks', body);
       return out(`${list.length} landmarks set${list.length < 6 ? ' (need at least 6)' : ''}.`);
     }
     if (sub === 'rm') {
-      const q = args.includes('all') || !args.length ? '' : `?points=${encodeURIComponent(args.join(','))}`;
-      const list = await api('DELETE', `/api/calibration/landmarks${q}`);
+      const qs = new URLSearchParams();
+      if (!(args.includes('all') || !args.length)) qs.set('points', args.join(','));
+      if (opts.camera) qs.set('camera', opts.camera);
+      const list = await api('DELETE', `/api/calibration/landmarks${qs.toString() ? `?${qs}` : ''}`);
       return out(`${list.length} landmarks left.`);
     }
     if (sub === 'overlay') {
@@ -416,10 +470,130 @@ const commands = {
       if (opts['max-width']) q.set('maxWidth', opts['max-width']);
       if (opts.crop) q.set('crop', opts.crop);
       if (opts.snap) q.set('snap', opts.snap === true ? '1' : opts.snap);
+      if (opts.camera) q.set('camera', opts.camera);
       const file = args[0] || path.join('captures', `landmarks-${stamp()}.png`);
       return out(await saveImage('/api/calibration/overlay', file, 'png', q.toString() ? `?${q}` : ''));
     }
     throw new Error('Usage: landmarks [points | set <point>=<x>,<y> ... | rm <point...|all> | overlay [file]]');
+  },
+  cameras: async ([sub, id]) => {
+    if (!sub) {
+      const list = await api('GET', '/api/cameras');
+      return out(list.map((c) => `${c.id.padEnd(8)} ${c.source.kind === 'url' ? c.source.url : c.source.kind === 'device' ? `webcam ${c.source.label || c.source.deviceId}` : 'main webcam (config window)'}  landmarks ${c.landmarks}${c.solved ? '  [pose solved]' : ''}`).join('\n'));
+    }
+    if (sub === 'add') {
+      if (!id) throw new Error('Usage: cameras add <id> --device <index|deviceId> | --stream <http://...>');
+      let source;
+      if (opts.stream) source = { kind: 'url', url: opts.stream };
+      else if (opts.device !== undefined) {
+        const { devices } = await api('GET', '/api/webcam/devices');
+        const d = /^\d+$/.test(String(opts.device)) ? devices[+opts.device] : devices.find((x) => x.deviceId === opts.device || x.label === opts.device);
+        if (!d) throw new Error(`No webcam "${opts.device}". "pm webcam devices" lists them.`);
+        source = { kind: 'device', deviceId: d.deviceId, label: d.label };
+      } else throw new Error('Give --device <index|deviceId> or --stream <url>');
+      return out(await api('POST', '/api/cameras', { id, source }));
+    }
+    if (sub === 'rm') return out(await api('DELETE', `/api/cameras/${encodeURIComponent(id)}`));
+    throw new Error('Usage: cameras [add <id> --device N | --stream URL | rm <id>]');
+  },
+  group: async ([sub, id, ...rest]) => {
+    if (!sub) {
+      const [groups, shapes] = await Promise.all([api('GET', '/api/groups'), api('GET', '/api/shapes')]);
+      if (!groups.length) return out('No groups.');
+      return out(groups.map((g) => `${g.id.padEnd(10)} pos ${fmt(g.position)} rot ${fmt(g.rotation)}  shapes: ${shapes.filter((s) => s.group === g.id).map((s) => s.id).join(', ') || '-'}`).join('\n'));
+    }
+    if (sub === 'create') {
+      const kv = rest.filter((x) => x.includes('='));
+      const ids = rest.filter((x) => !x.includes('='));
+      return out(await api('POST', '/api/groups', { id, shapes: ids, ...kvPatch(kv) }));
+    }
+    if (sub === 'join') return out((await api('POST', `/api/groups/${encodeURIComponent(id)}/shapes`, { shapes: rest })).map((s) => s.id).join(', ') + ` joined ${id}`);
+    if (sub === 'leave') return out((await api('POST', '/api/groups/none/shapes', { shapes: [id, ...rest] })).map((s) => s.id).join(', ') + ' left their group');
+    if (sub === 'rm') return out(await api('DELETE', `/api/groups/${encodeURIComponent(id)}${opts['delete-shapes'] ? '?deleteShapes=1' : ''}`));
+    throw new Error('Usage: group [create <id> [shape...] | join <id> <shape...> | leave <shape...> | rm <id>]');
+  },
+  solo: async ([id]) => {
+    const s = await api('PATCH', '/api/settings', { solo: !id || id === 'off' ? null : id });
+    out(s.solo ? `Solo: ${s.solo} (white), everything else black. "pm solo off" ends it.` : 'Solo off.');
+  },
+  mask: async ([id, v]) => {
+    const s = await api('PATCH', `/api/shapes/${encodeURIComponent(id)}`, { mask: onOff(v || 'on') ? true : null });
+    out(`${s.id}: ${s.mask ? 'mask (always black)' : 'normal'}`);
+  },
+  shelf: async ([id, ...kv]) => {
+    if (!id) throw new Error('Usage: shelf <id> [width= height= depth= cols= rows= thickness= back= position.x= ...]');
+    const r = await api('POST', '/api/templates/shelf', { id, ...kvPatch(kv) });
+    out(`Shelf group "${r.group}" with ${r.created.length - 1} boards: ${r.created.slice(1).join(', ')}`);
+  },
+  overlay: async ([type, ...a]) => {
+    if (!type) return out(await api('GET', '/api/overlay'));
+    if (type === 'clear') return out((await api('DELETE', '/api/overlay')) && 'Overlay cleared.');
+    const color = a.find((x) => /^#[0-9a-f]{6}$/i.test(x));
+    const nums = a.filter((x) => x !== color);
+    const n = (i) => {
+      const v = parseFloat(nums[i]);
+      if (!Number.isFinite(v)) throw new Error(`overlay ${type}: argument ${i + 1} must be a number`);
+      return v;
+    };
+    let item;
+    if (type === 'rect') item = { type, u0: n(0), u1: n(1), v0: n(2), v1: n(3), fill: !!opts.fill };
+    else if (type === 'line') item = { type, u0: n(0), v0: n(1), u1: n(2), v1: n(3) };
+    else if (type === 'grid') item = { type, cols: n(0), rows: n(1) };
+    else if (type === 'point') item = { type, u: n(0), v: n(1), radius: opts.radius ? +opts.radius : undefined };
+    else if (type === 'text') item = { type, u: n(0), v: n(1), text: nums.slice(2).join(' '), size: opts.size ? +opts.size : undefined };
+    else throw new Error('Usage: overlay <rect|line|grid|point|text|clear> ...');
+    if (color) item.color = color;
+    if (opts.width) item.width = +opts.width;
+    const body = { items: [item], replace: !!opts.new };
+    if (opts.replace) body.mode = 'replace';
+    const r = await api('POST', '/api/overlay', body);
+    out(`Overlay: ${r.items.length} item(s), ${r.mode === 'replace' ? 'instead of' : 'over'} the scene.`);
+  },
+  scan: async ([sub, file]) => {
+    if (sub === 'image') {
+      const f = file || path.join('captures', `scan-${stamp()}.png`);
+      return out(await saveImage('/api/scan/image', f, 'png', imgQuery()));
+    }
+    const body = {};
+    if (opts.skip) body.skip = +opts.skip;
+    if (opts.settle) body.settleMs = +opts.settle;
+    if (opts.camera) body.camera = opts.camera;
+    const r = await api('POST', '/api/scan', body);
+    if (opts.json) return out(r);
+    out(`Scan done in ${r.seconds} s: ${r.frames} frames, ${Math.round(r.decodedFraction * 100)}% of webcam pixels (${r.webcam.width}x${r.webcam.height}) mapped to projector pixels (${r.projector.width}x${r.projector.height}).`);
+  },
+  lookup: async (args) => {
+    const points = args.map((a) => {
+      const m = /^(-?[\d.]+),(-?[\d.]+)$/.exec(a);
+      if (!m) throw new Error(`Expected <x>,<y>, got "${a}"`);
+      return { x: +m[1], y: +m[2] };
+    });
+    const body = { points };
+    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    if (opts.radius) body.radius = +opts.radius;
+    const r = await api('POST', '/api/scan/lookup', body);
+    if (opts.json) return out(r);
+    out(r.map((p) => `${p.x},${p.y} -> ${p.projector ? `projector ${p.projector.x},${p.projector.y}  u ${p.projector.u} v ${p.projector.v}  (±${p.projector.precisionPx / 2} px)` : 'not lit by the projector / not decoded'}`).join('\n'));
+  },
+  solve: async ([target]) => {
+    if (!['projector', 'webcam'].includes(target) || !opts.points) throw new Error('Usage: solve <projector|webcam> --points <file.json> [--fov DEG] [--dry-run]');
+    const j = JSON.parse(fs.readFileSync(opts.points, 'utf8'));
+    const body = { target, ...(Array.isArray(j) ? { points: j } : j) };
+    if (opts.fov) body.fov = +opts.fov;
+    if (opts['fov-range']) body.fovRange = String(opts['fov-range']).split(',').map(Number);
+    if (opts.fix) body.fix = String(opts.fix).split(',');
+    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    if (opts['dry-run']) body.apply = false;
+    if (opts.camera) body.camera = opts.camera;
+    const r = await api('POST', '/api/solve', body);
+    if (opts.json) return out(r);
+    const v = r[target];
+    const f = (o, d = 4) => `(${[o.x, o.y, o.z].filter((x) => x !== undefined).map((x) => +x.toFixed(d)).join(', ')})`;
+    out([
+      `Solved ${target} (${r.applied ? 'applied, pm undo reverts' : 'not applied'}): error ${r.error.rms} px rms, max ${r.error.max}, ${r.error.inliers}/${r.error.points} points agree`,
+      `  pos ${f(v.position)} rot ${f(v.rotation, 3)} fov ${v.fov}${r.fovRange ? ` (allowed ${r.fovRange.map((x) => x.toFixed(2)).join('-')})` : ''} lensShift ${f(v.lensShift)}`,
+      `  per point: ${r.points.map((p) => `${p.index}:${p.errorPx}${p.inlier ? '' : '!'}`).join(' ')}`,
+    ].join('\n'));
   },
   raw: async ([method, p, body]) => out(await api(method.toUpperCase(), p, body ? JSON.parse(body) : undefined)),
 };
@@ -453,6 +627,16 @@ function lineToOp(line) {
     }
     case 'rm':
       return { op: 'remove', id };
+    case 'mask':
+      return { op: 'patch', id, mask: kv[0] === 'off' ? null : true };
+    case 'group': {
+      const [gid, ...more] = kv;
+      if (id === 'create') return { op: 'group', id: gid, shapes: more.filter((x) => !x.includes('=')), ...kvPatch(more.filter((x) => x.includes('='))) };
+      if (id === 'join') return { op: 'joinGroup', id: gid, shapes: more };
+      if (id === 'leave') return { op: 'leaveGroup', shapes: [gid, ...more] };
+      if (id === 'rm') return { op: 'removeGroup', id: gid };
+      throw new Error(`Unknown group line "${line}"`);
+    }
     case 'face': {
       const [faces, kind, value, ...rest] = kv;
       const content = { kind };
@@ -463,7 +647,7 @@ function lineToOp(line) {
       return { op: 'faces', id, faces: faces === 'all' ? 'all' : faces.split(','), content };
     }
     default:
-      throw new Error(`Batch lines support add, set, nudge, rm and face; got "${line}"`);
+      throw new Error(`Batch lines support add, set, nudge, rm, face, mask and group; got "${line}"`);
   }
 }
 
@@ -491,6 +675,7 @@ function calibOptions() {
   if (opts.fix) body.fix = String(opts.fix).split(',');
   if (opts['fov-range']) body.fovRange = String(opts['fov-range']).split(',').map(Number);
   if (opts['no-floor']) body.floor = false;
+  if (opts.cameras) body.cameras = String(opts.cameras).split(',');
   if (opts['no-snap']) body.snap = false;
   else if (opts.snap) body.snap = opts.snap === true ? true : +opts.snap;
   return body;
@@ -504,13 +689,18 @@ async function calibRun(body) {
     if (opts.debug) await saveDebug().catch(() => {});
     throw err;
   }
-  if (opts.debug) r.debugImage = await saveDebug();
+  if (opts.debug) r.debugImage = await saveDebug((r.cameras || []).map((c) => c.id));
   return r;
 }
 
-async function saveDebug() {
-  const file = typeof opts.debug === 'string' ? opts.debug : path.join('captures', `calibration-${stamp()}.png`);
-  return saveImage('/api/calibration/debug', file, 'png', '');
+async function saveDebug(cameras = ['main']) {
+  const files = [];
+  for (const c of cameras) {
+    const base = typeof opts.debug === 'string' ? opts.debug.replace(/\.png$/i, '') : path.join('captures', `calibration-${stamp()}`);
+    const file = cameras.length > 1 || c !== 'main' ? `${base}-${c}.png` : `${base}.png`;
+    files.push(await saveImage('/api/calibration/debug', file, 'png', `?camera=${encodeURIComponent(c)}`));
+  }
+  return files.join(', ');
 }
 
 function printCalibration(r) {
@@ -520,15 +710,17 @@ function printCalibration(r) {
   const sg = (o, d = 4) => `(${[o.x, o.y, o.z].filter((x) => x !== undefined).map((n) => (n >= 0 ? '+' : '') + +n.toFixed(d)).join(', ')})`;
   const p = r.projector;
   const c = r.change;
-  const worst = r.camera.landmarks.reduce((a, l) => (l.errorPx > (a?.errorPx ?? -1) ? l : a), null);
   const lines = [
     `Calibration ${r.quality.toUpperCase()} (${r.applied ? 'applied, pm undo reverts' : 'not applied'}) in ${r.seconds.total} s`,
     `  error      ${r.error.rms} px rms, median ${r.error.median}, max ${r.error.max} over ${r.error.inliers}/${r.error.matched} dots  (before: ${r.before.rms} px rms)`,
     `  projector  pos ${v(p.position)} rot ${v(p.rotation, 3)} fov ${p.fov}${r.fovRange ? ` (allowed ${r.fovRange.join('-')})` : ''} lensShift ${v(p.lensShift)}`,
     `  change     pos ${sg(c.position)} rot ${sg(c.rotation, 3)} fov ${c.fov >= 0 ? '+' : ''}${c.fov} lensShift ${sg(c.lensShift)}`,
     `  surfaces   ${Object.entries(r.perSurface).map(([k, s]) => `${k} ${s.inliers}/${s.dots} ${s.rmsPx ?? '-'}px (before ${s.beforeRmsPx ?? '-'})`).join(' | ')}`,
-    `  webcam     ${r.camera.error.rms} px rms over ${r.camera.landmarks.length} landmarks${worst ? ` (worst ${worst.point} ${worst.errorPx} px)` : ''}`,
-    `  dots       ${r.dots.projected} projected, ${r.dots.detected} found, ${r.dots.decoded} decoded, ${r.dots.onModel} on the model`,
+    ...(r.cameras || [{ id: 'main', ...r.camera, dots: r.dots }]).map((cam) => {
+      const w = cam.landmarks.reduce((a, l) => (l.errorPx > (a?.errorPx ?? -1) ? l : a), null);
+      return `  ${(cam.id === 'main' ? 'webcam' : cam.id).padEnd(10)} ${cam.error.rms} px rms over ${cam.landmarks.length} landmarks${w ? ` (worst ${w.point} ${w.errorPx} px)` : ''}, ${cam.dots.decoded} dots decoded, ${cam.dots.onModel} on the model`;
+    }),
+    `  dots       ${r.dots.projected} projected; all cameras: ${r.dots.detected} found, ${r.dots.decoded} decoded, ${r.dots.onModel} on the model`,
     ...r.warnings.map((w) => `  ! ${w}`),
   ];
   if (r.debugImage) lines.push(`  debug      ${r.debugImage}`);

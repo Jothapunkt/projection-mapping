@@ -18,7 +18,11 @@ started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`
 | POST | `/api/shapes/:id/faces` | `{ "faces": "all" \| ["front","top"], "content": {face} }` | shape |
 | GET / PATCH | `/api/projector` | partial projector | projector |
 | POST | `/api/projector/look-at` | `{ x, y, z }` | projector (rotation updated, roll kept) |
-| GET / PATCH | `/api/settings` | `{ testPattern, showEdges, blackout, dots, background }` | settings |
+| GET / PATCH | `/api/settings` | `{ testPattern, showEdges, blackout, dots, solo, background }` | settings (`solo`: shape or group id lit white, all else black; `null` = off) |
+| GET / POST | `/api/groups` | POST `{ id, name, position, rotation, shapes: [ids] }` | groups / new group (listed shapes join and keep their world place) |
+| GET / PATCH / DELETE | `/api/groups/:id` | PATCH: partial group; DELETE `?deleteShapes=1` | group (moving it moves its shapes) |
+| POST | `/api/groups/:id/shapes` | `{ shapes: [ids] }` (`:id` = `none` to ungroup) | shapes join, keeping their world place |
+| POST | `/api/templates/shelf` | `{ id, width, height, depth, cols, rows, thickness, back, position, rotation }` | `{ group, created }`: a shelf of cuboid boards as a group, one undo step |
 | POST | `/api/batch` | `[ops]` or `{ "ops": [...], "calibrate": {options} }` | `{ applied, results, calibration?, state }` |
 
 PATCH merges objects, so `{"position":{"x":0.1}}` changes only x. `null` removes a key (it then
@@ -53,6 +57,11 @@ falls back to its default).
 }
 ```
 
+Shape `type` can also be `panel`: a flat rectangle (`size.x`, `size.y`) with one face, `front` (+Z).
+Any shape can have `"group": "<group id>"` (its position/rotation are then relative to the group) and
+`"mask": true` (always black, but hides what is behind it, like an occluder). The scene has a
+`groups` array: `[{ id, name, position, rotation }]`.
+
 Units: meters and degrees; Y up; rotation order YXZ. Projector `fov` is vertical; `lensShift` is a
 fraction of the image size. Face `kind`: `color`, `media` (falls back to `color` while loading or if
 missing) or `off` (black). `fit`: `stretch`, `cover` (crop) or `contain` (letterbox).
@@ -76,6 +85,9 @@ nothing is applied and the error names the operation.
   { "op": "calibration", "dots": { "cols": 32 } }
 ], "calibrate": { "apply": false } }
 ```
+
+Group operations in batches: `{ "op": "group", "id", "shapes": [...], "position"? }`, `{ "op": "joinGroup", "id", "shapes" }`,
+`{ "op": "leaveGroup", "shapes" }`, `{ "op": "removeGroup", "id", "deleteShapes"? }`. `patch` and `nudge` also work on group ids.
 
 With `"calibrate"` the app measures right after applying (same options and result as
 `POST /api/calibration/run`, default `apply: false`), so one call does "change, wait, capture, measure".
@@ -144,8 +156,81 @@ Result (abridged):
 gets a warning: that shape is probably modeled in the wrong place or size. Applying stores the
 projector and the webcam pose as one undo step.
 
+### Cameras
+
+The main webcam (id `main`, chosen in the config window) can be joined by more cameras: other webcam
+devices (also virtual ones like DroidCam or Iris) or a phone/IP camera URL (MJPEG stream or JPEG
+snapshot). Each camera has its own landmarks and solved pose. A calibration run captures every dot
+frame on all cameras and solves the projector and all camera poses together.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/cameras` | | `[{ id, name, source, landmarks, solved }]` |
+| POST | `/api/cameras` | `{ "id": "phone", "name": "Phone", "source": { "kind": "url", "url": "http://192.168.0.23:8080/video" } }` or `"source": { "kind": "device", "deviceId": "...", "label": "..." }` | camera |
+| PATCH | `/api/cameras/:id` | `{ name?, source? }` | camera |
+| DELETE | `/api/cameras/:id` | | `{ removed }` |
+| GET | `/api/cameras/:id/size` | | `{ width, height }` of its frames |
+
+Per-camera endpoints take `camera=<id>` (query) or `"camera": "<id>"` (body), default `main`:
+`/api/webcam`, `/api/calibration/points`, `/landmarks` (all methods), `/overlay`, `/debug`,
+`/suggest-color`, `/api/scan`, `/api/scan/lookup`, `/api/solve` (target `webcam`).
+`POST /api/calibration/run` takes `"cameras": ["main", "phone"]`; by default it uses every camera
+with 6+ landmarks (or a solved pose) and warns about the rest. The result then has
+`cameras: [{ id, position, rotation, fov, error, landmarks, dots }]` (`camera` stays the main one), and
+applying stores every camera pose in the same undo step as the projector.
+
 `settings.dots: true` shows the dot grid by hand. Started with `--sim-camera`, the app replaces the webcam
-with a simulated one (hidden true projector = current + `PM_SIM_OFFSET`); `GET /api/sim` returns the truth.
+with a simulated one (hidden true projector = current + `PM_SIM_OFFSET`); `GET /api/sim` returns the truth, including
+`cameras` (extra cameras are simulated from preset positions).
+
+## Projector image tools
+
+### Drawing overlay
+
+Rectangles, lines, grids, points and text in projector image coordinates (u, v = 0..1 across and
+down the output), drawn over the scene without changing it, or instead of it (`mode: "replace"`).
+
+| Method | Path | Body | |
+|---|---|---|---|
+| GET | `/api/overlay` | | `{ mode, background, items }` |
+| POST | `/api/overlay` | `{ items: [...], mode?, background?, replace? }` or one item | adds items (`replace: true` drops earlier ones) |
+| PUT | `/api/overlay` | same | replaces all items |
+| DELETE | `/api/overlay` | | clears it |
+
+Items: `{ type: "rect", u0, u1, v0, v1, color, fill, width }`, `{ type: "line", u0, v0, u1, v1, color, width }`,
+`{ type: "grid", cols, rows, u0?, u1?, v0?, v1?, color, width }`, `{ type: "point", u, v, radius, color }`,
+`{ type: "text", u, v, text, size, color }`. `width`/`radius`/`size` are in output pixels. Screenshots include the overlay.
+
+### Gray-code scan
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/api/scan` | `{ skip, settleMs, maxWidth }` | `{ frames, decodedFraction, seconds, ... }` |
+| POST | `/api/scan/lookup` | `{ points: [{ x, y }], imageWidth, radius }` | each point with `projector: { x, y, u, v, samples, precisionPx }` or `null` |
+| GET | `/api/scan/image` | `maxWidth` | PNG: red = projector x, green = projector y, black = not decoded |
+
+Projects black, white and Gray-code stripes (column and row codes, each with its inverse, ~40 frames)
+and decodes, for every webcam pixel, which projector pixel lights it. Stripes finer than the webcam can
+resolve fall back to the coarser position (`precisionPx` says how coarse). The scan stays in memory
+until the next scan or restart.
+
+### Pose from points
+
+`POST /api/solve` solves the projector (or the webcam) from known 3D points and where they appear in
+its image:
+
+```json
+{ "target": "projector", "points": [
+    { "point": "box1:top-front-left", "u": 0.31, "v": 0.42 },
+    { "world": { "x": 0.5, "y": 0.77, "z": -0.1 }, "x": 512, "y": 140 } ],
+  "fov": 21, "apply": true }
+```
+
+Projector `x`/`y` are output pixels, webcam ones pixels of an image `imageWidth` wide (default full
+frame). The fov is fixed with `fov`, limited with `fovRange`, or by default limited by
+`projector.throwRatio`. Fewer than 6 points: only the pose is solved. Returns the pose, the error per
+point and which points agree. `target: "webcam"` stores the result as the webcam pose
+(`calibration.camera`).
 
 ## Workspaces
 
