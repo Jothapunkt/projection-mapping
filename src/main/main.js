@@ -2,11 +2,12 @@
 // Electron main process: owns the scene state, the two windows and the HTTP API.
 
 const path = require('path');
-const { app, BrowserWindow, ipcMain, screen, session, dialog, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, session, dialog, nativeImage, Menu } = require('electron');
 const { SceneStore } = require('./state');
 const { MediaLibrary } = require('./media');
 const { createApiServer } = require('./api');
 const { createCalibrator } = require('./calib/runner');
+const { WorkspaceManager, EXTENSION } = require('./workspace');
 
 // ---------- options ----------
 function arg(name, fallback) {
@@ -39,6 +40,7 @@ if (flag('fake-webcam')) {
 
 const store = new SceneStore(OPTS.project);
 const media = new MediaLibrary(OPTS.mediaDir);
+const workspace = new WorkspaceManager({ store, media, file: path.join(OPTS.dataDir, 'workspaces.json') });
 let configWin = null;
 let outputWin = null;
 let outputDisplayId = null;
@@ -189,6 +191,154 @@ function handleHotkeys(win) {
   });
 }
 
+// ---------- workspaces (File menu) ----------
+const WS_FILTERS = [
+  { name: 'Projection mapping workspace', extensions: [EXTENSION] },
+  { name: 'JSON (older pm save files)', extensions: ['json'] },
+  { name: 'All files', extensions: ['*'] },
+];
+
+function windowTitle() {
+  const st = workspace.status();
+  return `${st.name}${st.dirty ? ' •' : ''} — Projection Mapping`;
+}
+
+function wsDefaultPath(name) {
+  const dir = workspace.current ? path.dirname(workspace.current) : app.getPath('documents');
+  return name ? path.join(dir, name) : dir;
+}
+
+function wsError(err) {
+  if (configWin && !configWin.isDestroyed()) dialog.showMessageBox(configWin, { type: 'error', title: 'Workspace', message: err.message });
+  else console.error(err);
+  return { ok: false, error: err.message };
+}
+
+// Before replacing the scene: offer to save unsaved changes. Returns false if the user cancels.
+async function confirmDiscard() {
+  if (!workspace.dirty || !configWin || configWin.isDestroyed()) return true;
+  const { response } = await dialog.showMessageBox(configWin, {
+    type: 'question',
+    title: 'Unsaved changes',
+    message: `Save changes to "${workspace.status().name}"?`,
+    detail: 'Your changes are kept in the app either way, but are not in the workspace file yet.',
+    buttons: ['Save', "Don't save", 'Cancel'],
+    defaultId: 0,
+    cancelId: 2,
+  });
+  if (response === 2) return false;
+  if (response === 0) return (await wsSave()).ok !== false;
+  return true;
+}
+
+async function wsSaveAs() {
+  const res = await dialog.showSaveDialog(configWin, {
+    title: 'Save workspace as',
+    defaultPath: wsDefaultPath(`${workspace.status().name}.${EXTENSION}`),
+    filters: WS_FILTERS.slice(0, 1),
+  });
+  if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+  try {
+    return { ok: true, ...workspace.save(res.filePath) };
+  } catch (err) {
+    return wsError(err);
+  }
+}
+
+async function wsSave() {
+  if (!workspace.current) return wsSaveAs();
+  try {
+    return { ok: true, ...workspace.save() };
+  } catch (err) {
+    return wsError(err);
+  }
+}
+
+function reportOpen(r) {
+  const notes = [...r.warnings];
+  if (r.imported.length) notes.push(`Added to the media library: ${r.imported.join(', ')}`);
+  if (notes.length && configWin && !configWin.isDestroyed()) {
+    dialog.showMessageBox(configWin, { type: r.warnings.length ? 'warning' : 'info', title: 'Workspace opened', message: `Opened "${r.name}"`, detail: notes.join('\n') });
+  }
+}
+
+async function wsOpen(file) {
+  if (!(await confirmDiscard())) return { ok: false, canceled: true };
+  if (!file) {
+    const res = await dialog.showOpenDialog(configWin, { title: 'Open workspace', defaultPath: wsDefaultPath(), properties: ['openFile'], filters: WS_FILTERS });
+    if (res.canceled || !res.filePaths.length) return { ok: false, canceled: true };
+    file = res.filePaths[0];
+  }
+  try {
+    const { state, ...r } = workspace.open(file);
+    reportOpen(r);
+    return { ok: true, ...r };
+  } catch (err) {
+    return wsError(err);
+  }
+}
+
+async function wsNew() {
+  if (!(await confirmDiscard())) return { ok: false, canceled: true };
+  const { state, ...r } = workspace.newWorkspace();
+  return { ok: true, ...r };
+}
+
+const WS_COMMANDS = {
+  new: () => wsNew(),
+  open: (file) => wsOpen(file),
+  save: () => wsSave(),
+  saveAs: () => wsSaveAs(),
+  clearRecent: () => ({ ok: true, ...workspace.clearRecent() }),
+};
+
+function buildMenu() {
+  const recent = workspace.recent();
+  const isMac = process.platform === 'darwin';
+  const template = [
+    ...(isMac ? [{ role: 'appMenu' }] : []),
+    {
+      label: '&File',
+      submenu: [
+        { label: 'New Workspace', accelerator: 'CmdOrCtrl+N', click: () => wsNew() },
+        { label: 'Open Workspace…', accelerator: 'CmdOrCtrl+O', click: () => wsOpen() },
+        {
+          label: 'Open Recent',
+          submenu: [
+            ...(recent.length
+              ? recent.map((r, i) => ({
+                  label: `${i < 9 ? `&${i + 1}  ` : ''}${r.name}`,
+                  sublabel: r.path,
+                  toolTip: r.path,
+                  enabled: r.exists,
+                  accelerator: i < 9 ? `CmdOrCtrl+Shift+${i + 1}` : undefined,
+                  click: () => wsOpen(r.path),
+                }))
+              : [{ label: 'No recent workspaces', enabled: false }]),
+            { type: 'separator' },
+            { label: 'Clear Recent', enabled: recent.length > 0, click: () => workspace.clearRecent() },
+          ],
+        },
+        { type: 'separator' },
+        { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => wsSave() },
+        { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => wsSaveAs() },
+        { type: 'separator' },
+        isMac ? { role: 'close' } : { role: 'quit' },
+      ],
+    },
+    // Undo/redo stay with the config window (Ctrl+Z / Ctrl+Shift+Z undo scene changes).
+    { label: '&Edit', submenu: [{ role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+    { label: '&View', submenu: [{ role: 'reload' }, { role: 'toggleDevTools' }, { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }] },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+workspace.on('change', (st) => {
+  buildMenu();
+  if (configWin && !configWin.isDestroyed()) configWin.setTitle(windowTitle());
+  broadcast('pm:workspace', st);
+});
+
 // ---------- windows ----------
 const webPreferences = {
   preload: path.join(__dirname, '..', 'preload.js'),
@@ -204,11 +354,13 @@ function createConfigWindow() {
     y: wa.y + 40,
     width: Math.min(1500, wa.width - 80),
     height: Math.min(950, wa.height - 80),
-    title: 'Projection Mapping — Config',
+    title: windowTitle(),
     backgroundColor: '#1b1d22',
     webPreferences,
   });
   configWin.loadFile(path.join(__dirname, '..', 'renderer', 'config', 'index.html'));
+  // Keep our title (workspace name) instead of the page's <title>.
+  configWin.on('page-title-updated', (e) => e.preventDefault());
   handleHotkeys(configWin);
   configWin.on('closed', () => {
     configWin = null;
@@ -328,6 +480,7 @@ function resizeImage(img, maxWidth) {
 const services = {
   store,
   media,
+  workspace,
   displays,
   setOutput,
   async screenshot({ format = 'png', quality = 85, maxWidth = 0, crop = null } = {}) {
@@ -443,6 +596,11 @@ ipcMain.handle('pm:media:remove', (_e, name) => {
   return r;
 });
 ipcMain.handle('pm:displays', () => displays());
+ipcMain.handle('pm:workspace', () => workspace.status());
+ipcMain.handle('pm:workspace:command', (_e, cmd, arg) => {
+  if (!WS_COMMANDS[cmd]) throw new Error(`Unknown workspace command ${cmd}`);
+  return WS_COMMANDS[cmd](arg);
+});
 ipcMain.handle('pm:output', (_e, opts) => setOutput(opts));
 
 store.on('change', (state) => broadcast('pm:state', state));
@@ -470,6 +628,7 @@ app.whenReady().then(async () => {
   console.log(`Project file: ${OPTS.project}`);
   console.log(`Media folder: ${OPTS.mediaDir}`);
 
+  buildMenu();
   createConfigWindow();
   createOutputWindow();
 

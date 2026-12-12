@@ -105,6 +105,31 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('POST', '/api/undo', () => store.undo());
   route('POST', '/api/redo', () => store.redo());
 
+  // Workspaces: save / open / recent (see docs/API.md, "Workspaces")
+  const ws = services.workspace;
+  route('GET', '/api/workspace', () => ws.status());
+  route('POST', '/api/workspace/save', async (req) => {
+    const body = await readJson(req);
+    return ws.save(body.path, { copyMedia: !!body.copyMedia });
+  });
+  route('POST', '/api/workspace/open', async (req) => {
+    const body = await readJson(req);
+    let file = body.path;
+    if (file === undefined && body.recent !== undefined) {
+      const r = ws.recent()[parseInt(body.recent, 10) - 1];
+      if (!r) throw httpError(404, `No recent workspace number ${body.recent}`);
+      file = r.path;
+    }
+    const { state, ...rest } = ws.open(file);
+    return rest;
+  });
+  route('POST', '/api/workspace/new', async (req) => {
+    const { state, ...rest } = ws.newWorkspace(await readJson(req));
+    return rest;
+  });
+  route('GET', '/api/workspace/recent', () => ws.recent());
+  route('DELETE', '/api/workspace/recent', () => ws.clearRecent());
+
   // Projector pose / lens
   route('GET', '/api/projector', () => store.get().projector);
   route('PATCH', '/api/projector', async (req) => store.patchProjector(await readJson(req)));

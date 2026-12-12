@@ -250,6 +250,31 @@ $('addCylinder').onclick = () => addShape('cylinder');
 $('addMedia').onclick = () => pm.importMedia();
 $('undo').onclick = () => pm.call('undo');
 $('redo').onclick = () => pm.call('redo');
+// Workspace: the File menu has the same commands with keyboard shortcuts.
+function renderWorkspace(ws) {
+  $('wsName').textContent = ws.name;
+  $('wsName').title = ws.path ? `${ws.path}${ws.dirty ? '\nUnsaved changes' : ''}` : 'Not saved to a file yet';
+  $('wsName').classList.toggle('dirty', ws.dirty);
+  $('wsRecent').replaceChildren(
+    h('option', { value: '' }, ws.recent.length ? 'Open recent…' : 'No recent workspaces'),
+    ...ws.recent.map((r) => h('option', { value: r.path, title: r.path, disabled: !r.exists }, `${r.name}${r.exists ? '' : ' (missing)'}`)),
+    ws.recent.length ? h('option', { value: '__clear' }, 'Clear recent list') : null
+  );
+  $('wsRecent').value = '';
+}
+$('wsNew').onclick = () => pm.workspaceCommand('new');
+$('wsOpen').onclick = () => pm.workspaceCommand('open');
+$('wsSave').onclick = () => pm.workspaceCommand('save');
+$('wsSaveAs').onclick = () => pm.workspaceCommand('saveAs');
+$('wsRecent').onchange = async (e) => {
+  const v = e.target.value;
+  e.target.value = '';
+  if (v === '__clear') await pm.workspaceCommand('clearRecent');
+  else if (v) await pm.workspaceCommand('open', v);
+};
+pm.onWorkspace(renderWorkspace);
+renderWorkspace(await pm.workspace());
+
 window.addEventListener('keydown', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z') return;
   if (document.activeElement?.tagName === 'INPUT' && document.activeElement.type === 'text') return;
