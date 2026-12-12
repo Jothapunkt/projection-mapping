@@ -103,7 +103,7 @@ function shapeMesh(s) {
 }
 
 // ---------------------------------------------------------------------------------------------
-function prepare(mesh) {
+function prepare(mesh, light = false) {
   const P = mesh.positions;
   const I = mesh.indices;
   const nt = I.length / 3;
@@ -120,7 +120,7 @@ function prepare(mesh) {
   }
   const m = { mesh, positions: P, indices: I, faceOf, normals, triangles: nt };
   m.bvh = buildBVH(m);
-  buildEdges(m);
+  if (!light) buildEdges(m);
   return m;
 }
 
@@ -382,4 +382,4 @@ function extremes(m) {
   return out;
 }
 
-module.exports = { setModelDir, loadModel, modelInfo, shapeMesh, isAnalytic, hitMesh, wireEdges, extremes, edgeDistance, intersect, EDGE_MAX };
+module.exports = { prepare, setModelDir, loadModel, modelInfo, shapeMesh, isAnalytic, hitMesh, wireEdges, extremes, edgeDistance, intersect, EDGE_MAX };

@@ -189,13 +189,16 @@ export class MediaCache {
     return e;
   }
 
-  // Drop entries for files that no longer exist (or were replaced).
-  sync(names) {
+  // Drop entries for files that no longer exist or were replaced (same name, new content).
+  // list: media list entries ({ name, bytes, mtime }) or plain names.
+  sync(list) {
+    const stamp = new Map(list.map((m) => (typeof m === 'string' ? [m, null] : [m.name, `${m.bytes}:${m.mtime}`])));
     for (const [name, e] of this.entries) {
-      if (!names.includes(name)) {
+      const s = stamp.get(name);
+      if (s === undefined || (s && e.stamp && s !== e.stamp)) {
         e.dispose();
         this.entries.delete(name);
-      }
+      } else if (s) e.stamp = s;
     }
   }
 

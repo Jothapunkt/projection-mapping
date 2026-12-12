@@ -13,12 +13,14 @@
 const D = require('./dots');
 const { calibrate, findDots, snapLandmarks } = require('./solve');
 const { landmarkPoints, projectLandmarks } = require('./model');
-const { drawOverlay } = require('./overlay');
+const { drawOverlay, drawModel } = require('./overlay');
+const X = require('./reconstruct');
+const G3 = require('../../shared/geometry');
 const img = require('./image');
 const G = require('./graycode');
 const M = require('./math');
 const { fovRangeFromThrowRatio, roundView } = require('./solve');
-const { httpError } = require('../state');
+const { httpError, normalizeShape } = require('../state');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -399,6 +401,117 @@ function createCalibrator(store, io) {
     return img.encodePNG(img.resize(G.scanImage(scan), maxWidth));
   }
 
+  // ---------- 3D measurement: triangulated scan, deviation per shape, fitting, scanned meshes ----------
+  let cloud = null;
+
+  function needCloud() {
+    if (!cloud) throw httpError(404, 'No measurement yet. Run pm scan, then pm reconstruct.');
+    return cloud;
+  }
+
+  /** opts: { step (webcam pixels between points, default 2), maxGap (m, default 0.01) } */
+  function reconstruct(opts = {}) {
+    if (!scan) throw httpError(404, 'No scan yet. Run POST /api/scan (pm scan) first.');
+    const state = store.get();
+    const cam = store.cameraCalibration(scan.camera).camera;
+    if (!cam) throw httpError(422, `Camera "${scan.camera}" has no solved pose yet. Set landmarks and run pm calibrate first.`);
+    const t0 = Date.now();
+    cloud = X.triangulate(scan, cam, state.projector, { step: Math.max(1, Math.round(opts.step ?? 2)), maxGap: opts.maxGap ?? 0.01 });
+    cloud.cameraId = scan.camera;
+    cloud.white = scan.white;
+    if (cloud.n < 50) throw httpError(422, `Only ${cloud.n} points could be triangulated (${cloud.rejected} rejected). Check the projector and webcam calibration (pm measure) and the scan (pm scan image).`);
+    const dev = X.deviation(cloud, state, { tolerance: opts.tolerance ?? 0.03 });
+    const warnings = [];
+    if (cloud.medianGapMm > 3) warnings.push(`The camera and projector rays miss each other by ${cloud.medianGapMm} mm (median): the poses are off. Calibrate again before trusting the measurement.`);
+    if (dev.unmodeled > 0.2 * cloud.n) warnings.push(`${dev.unmodeled} measured points are not on any modeled shape: objects are missing from the model, or are far from where they are modeled.`);
+    return { points: cloud.n, rejected: cloud.rejected, medianGapMm: cloud.medianGapMm, camera: cloud.cameraId, seconds: (Date.now() - t0) / 1000, ...dev, warnings };
+  }
+
+  function deviationReport({ shapes = null, tolerance = 0.03 } = {}) {
+    const c = needCloud();
+    return X.deviation(c, store.get(), { tolerance, shapes });
+  }
+
+  function deviationPicture({ maxWidth = 0, crop = null, tolerance = 0.03 } = {}) {
+    const c = needCloud();
+    const state = store.get();
+    let out = X.deviationImage(c, X.classify(c, state, { tolerance }), c.white);
+    drawModel(out, state, c.camera, '#ffffff');
+    if (crop) out = img.crop(out, crop);
+    return img.encodePNG(img.resize(out, maxWidth));
+  }
+
+  function pointCloud({ shape = null, tolerance = 0.03 } = {}) {
+    const c = needCloud();
+    const idx = shape ? X.shapePoints(c, store.get(), shape, { tolerance, maxPoints: Infinity }) : null;
+    return { type: 'text/plain', buffer: Buffer.from(X.toPLY(c, idx)) };
+  }
+
+  /**
+   * Fit a shape to the measurement. body: { shape, params?: [...], profile?: bins (lathe: measure the
+   * profile), apply (default true), tolerance, margin }.
+   */
+  function fit(body = {}) {
+    const c = needCloud();
+    const state = store.get();
+    const id = String(body.shape || '');
+    const s = store.getShape(id);
+    const opts = { tolerance: body.tolerance ?? 0.03, margin: body.margin ?? 0.03 };
+    let fitState = { ...state, shapes: state.shapes.map((x) => (x.id === id ? { ...x, visible: true } : x)) };
+    let converted = false;
+    if (body.profile && s.type === 'cylinder') {
+      // Measuring a profile turns a cylinder / cone into a lathe around the same center (same faces).
+      const hh = s.height / 2;
+      const lathe = { ...s, type: 'lathe', profile: [[0, -hh], [s.radius, -hh], [s.radiusTop ?? s.radius, hh], [0, hh]] };
+      fitState = { ...fitState, shapes: fitState.shapes.map((x) => (x.id === id ? normalizeShape({ ...lathe, visible: true }) : x)) };
+      converted = true;
+    } else if (body.profile && s.type !== 'lathe') throw httpError(400, '--profile works on lathe and cylinder shapes');
+    const res = body.profile
+      ? X.fitLatheProfile(c, fitState, id, { ...opts, bins: Number(body.profile) || 12 })
+      : X.fitShape(c, fitState, id, { ...opts, params: body.params });
+    const keys = ['position', 'rotation', 'size', 'radius', 'radiusTop', 'height', 'bevel', 'profile', 'outline', 'depth', 'scale'];
+    const patch = converted ? { type: 'lathe', faces: s.faces } : {};
+    for (const k of keys) if (res.shape[k] !== undefined && JSON.stringify(res.shape[k]) !== JSON.stringify(s[k])) patch[k] = res.shape[k];
+    const apply = body.apply !== false && res.after.rmsMm <= res.before.rmsMm;
+    if (apply && Object.keys(patch).length) store.patchShape(id, patch);
+    return { shape: id, applied: apply, params: res.params, values: res.values, before: res.before, after: res.after, change: patch };
+  }
+
+  /**
+   * Mesh of the measured surface of one object, saved as an OBJ model and added as a mesh shape.
+   * body: { shape (take the points of this shape) | crop: {x,y,width,height} (webcam pixels), id,
+   *   smooth (rounds, default 2), jump (m, default 0.015), hide (hide the shape it replaces) }
+   */
+  function scanMesh(body = {}) {
+    const c = needCloud();
+    const state = store.get();
+    let idx;
+    if (body.crop) {
+      const f = body.imageWidth ? c.width / Number(body.imageWidth) : 1;
+      const r = body.crop;
+      idx = X.pointsInRect(c, { x: r.x * f, y: r.y * f, width: r.width * f, height: r.height * f });
+    } else if (body.shape) {
+      store.getShape(body.shape);
+      // Measure against the shape itself, even if hidden or already replaced by an earlier scanned mesh.
+      const newId = String(body.id || `${body.shape}-scan`);
+      const st = { ...state, shapes: state.shapes.filter((x) => x.id !== newId).map((x) => (x.id === body.shape ? { ...x, visible: true } : x)) };
+      idx = X.shapePoints(c, st, body.shape, { tolerance: body.tolerance ?? 0.03, margin: body.margin ?? 0.03, maxPoints: Infinity });
+    } else throw httpError(400, 'Give a shape (its measured points) or a crop rectangle');
+    const res = X.surfaceMesh(c, idx, { smooth: body.smooth ?? 2, jump: body.jump ?? 0.015 });
+    if (!res) throw httpError(422, `Too few connected points (${idx.length}) to build a mesh. Scan with the object lit, or use a smaller step in pm reconstruct.`);
+    const id = String(body.id || (body.shape ? `${body.shape}-scan` : 'scan1'));
+    const file = `${id.replace(/[^\w.-]+/g, '_')}.obj`;
+    if (!io.saveModel) throw httpError(500, 'Saving models is not available');
+    io.saveModel(file, Buffer.from(G3.toOBJ(res.mesh, `Measured surface from a Gray-code scan, ${new Date().toISOString()}\nWorld axes, origin at ${JSON.stringify(res.origin)}`)));
+    const exists = state.shapes.some((x) => x.id === id);
+    const ops = [exists
+      ? { op: 'patch', id, type: 'mesh', model: file, anchor: 'origin', scale: { x: 1, y: 1, z: 1 }, position: res.origin, rotation: { x: 0, y: 0, z: 0 } }
+      : { op: 'add', id, type: 'mesh', name: body.shape ? `${body.shape} (scanned)` : 'Scanned surface', model: file, anchor: 'origin', position: res.origin }];
+    if (body.shape && body.hide !== false) ops.push({ op: 'patch', id: body.shape, visible: false });
+    store.batch(ops);
+    return { id, model: file, triangles: res.mesh.indices.length / 3, points: idx.length, position: res.origin, hidden: body.shape && body.hide !== false ? body.shape : null };
+  }
+
   // ---------- pose from a list of known points ----------
   /**
    * body: { target: 'projector' | 'webcam', points: [{ world: {x,y,z} | point: '<landmark name>',
@@ -486,6 +599,12 @@ function createCalibrator(store, io) {
     runScan,
     scanLookup,
     scanPicture,
+    reconstruct,
+    deviationReport,
+    deviationPicture,
+    pointCloud,
+    fit,
+    scanMesh,
     solvePoints,
     get running() {
       return running;

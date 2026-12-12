@@ -239,6 +239,48 @@ and decodes, for every webcam pixel, which projector pixel lights it. Stripes fi
 resolve fall back to the coarser position (`precisionPx` says how coarse). The scan stays in memory
 until the next scan or restart.
 
+### Measuring shapes
+
+With the webcam pose (landmarks) and the projector pose (calibration) known, each scanned webcam pixel
+and its projector pixel are two rays that meet on the real surface. Triangulating them gives a point
+cloud of everything the camera sees and the projector lights, accurate to about a projector pixel
+(~2 mm at 2 m). The model is then compared with it, fitted to it, or replaced by it.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| POST | `/api/reconstruct` | `{ step: 2, maxGap: 0.01, tolerance: 0.03 }` | points, `medianGapMm` (how well the rays meet; > 3 mm = poses off), `onFloor`, `unmodeled`, `shapes`, `warnings` |
+| GET | `/api/reconstruct/deviation` | `shapes=a,b`, `tolerance` | `{ shapes: { id: { points, rmsMm, meanMm, p90Mm, overhang, beyond, inFront, hint } } }` against the current model |
+| GET | `/api/reconstruct/image` | `maxWidth`, `crop`, `tolerance` | PNG heat map on the webcam frame (see below) with the model wireframe in white |
+| GET | `/api/reconstruct/points` | `shape` | ASCII PLY of the points (all, or the shape's) |
+| POST | `/api/fit` | `{ shape, params?: [...], profile?: N, apply: true, tolerance, margin }` | `{ applied, params, values, before, after, change }` |
+| POST | `/api/reconstruct/mesh` | `{ shape \| crop: {x,y,width,height}, imageWidth?, id, smooth: 2, jump: 0.015, hide: true }` | `{ id, model, triangles, points, position, hidden }` |
+
+- The cloud is computed once per `reconstruct` and kept: after changing shapes, `deviation` compares
+  again without a new scan. After the projector or webcam pose changes (a calibration), run
+  `reconstruct` again (the scan itself stays valid while nothing physically moves).
+- Deviation per shape: `meanMm` = measured depth − model depth along the camera ray (+ = the real
+  surface is behind the model). `overhang` = points where the model covers background (model too big
+  or misplaced), `beyond` = unmodeled points within 3 cm of the shape (the object is bigger),
+  `inFront` = something unmodeled in front of it. `hint` says it in words.
+- Heat map colors: green within 3 mm, blue = real surface behind the model, yellow → red = in front,
+  orange = unmodeled and in front of the model's background, magenta = not modeled, gray = floor.
+- Fitting minimizes robust point-to-surface distances (Huber, 5 mm) of the shape's points (on it, or
+  unmodeled within `margin`), plus a penalty for covering background the camera sees past the object.
+  Default `params` per type: cuboid position, rotation.y, size (+ bevel if set); cylinder position,
+  radius, height (+ radiusTop); sphere position, radius; wedge position, rotation.y, size; lathe
+  position.x/z and the profile radii; extrusion position, rotation.y; mesh position, rotation.y,
+  scale. Any numeric path works (`profile.3.0`, `rotation.x`, `bevel`). Applied only if the error
+  drops; one undo step.
+- `profile: N` (lathe or cylinder) measures the profile directly: it finds the axis around which the
+  points are most symmetric and takes the median radius in N height slices. A cylinder becomes a lathe.
+- `reconstruct/mesh` connects the shape's points along the webcam pixel grid (no triangles across depth
+  jumps over `jump`), smooths them along the camera rays, saves `<id>.obj` in the media folder and adds
+  a `mesh` shape. It only has the surface the camera sees and the projector lights, which is all the
+  projector can reach from where it is. The original shape is hidden (`hide: false` keeps it).
+
+`PM_SIM_SCENE=<file.json>` (with `--sim-camera`) makes the simulated camera see other shapes than the
+model (`{ "shapes": [...] }`), to test measuring and fitting.
+
 ### Pose from points
 
 `POST /api/solve` solves the projector (or the webcam) from known 3D points and where they appear in
