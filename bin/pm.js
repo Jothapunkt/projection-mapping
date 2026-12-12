@@ -187,6 +187,14 @@ Projector image tools
                                      or "point": "box1:top-front-left", "u", "v" (or "x","y" pixels) }]
 
 Measuring shapes (needs a scan and a calibrated projector and webcam)
+  automap [--self] [--projector-height M | --camera-height M] [--camera-fov DEG] [--scan]
+                                     One-shot model from the scan: poses (existing calibration, or
+                                     self-calibrated from the scan with --self / when uncalibrated),
+                                     floor, walls, and a fitted box or cylinder per object
+  automap show | automap image [FILE]   The last proposal; webcam image with numbered objects
+  automap apply [obj1=Name ...] [--drop obj3,wall1] [--types obj2=cylinder] [--keep] [--no-walls] [--no-refine]
+                                     Apply poses + shapes as one undo step (replaces all shapes unless
+                                     --keep), then fit each new shape to the measurement
   reconstruct [--step 2] [--max-gap 0.01]
                                      Triangulate the scan into 3D points and compare them with the model:
                                      per shape mm error, overhang (model too big), beyond (object bigger)
@@ -229,7 +237,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
+const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -813,6 +821,53 @@ const commands = {
     const r = await api('POST', '/api/scan', body);
     if (opts.json) return out(r);
     out(`Scan done in ${r.seconds} s: ${r.frames} frames, ${Math.round(r.decodedFraction * 100)}% of webcam pixels (${r.webcam.width}x${r.webcam.height}) mapped to projector pixels (${r.projector.width}x${r.projector.height}).`);
+  },
+  automap: async ([sub, ...args]) => {
+    if (sub === 'image') return out(await saveImage('/api/automap/image', args[0] || path.join('captures', `automap-${stamp()}.png`), 'png', imgQuery()));
+    const fmt = (sh) => (sh.type === 'cylinder' ? `cylinder r ${sh.radius} h ${sh.height}` : `box ${sh.size.x} x ${sh.size.y} x ${sh.size.z} yaw ${sh.rotation.y}`);
+    const pos = (p) => `(${p.x}, ${p.y}, ${p.z})`;
+    if (sub === 'apply') {
+      const body = { names: {}, ids: {}, types: {} };
+      for (const a of args) {
+        const m = /^([^=]+)=(.*)$/.exec(a);
+        if (!m) throw new Error(`Expected obj1=Name, got "${a}"`);
+        body.names[m[1]] = m[2];
+        body.ids[m[1]] = m[2].toLowerCase().replace(/[^\w]+/g, '-').replace(/^-|-$/g, '') || m[1];
+      }
+      if (opts.drop) body.drop = String(opts.drop).split(',');
+      if (opts.types) for (const t of String(opts.types).split(',')) { const [k, v] = t.split('='); body.types[k] = v === 'box' ? 'cuboid' : v; }
+      if (opts.keep) body.keep = true;
+      if (opts['no-walls']) body.walls = false;
+      if (opts['no-refine']) body.refine = false;
+      const r = await api('POST', '/api/automap/apply', body);
+      if (opts.json) return out(r);
+      out(`Applied${r.posesApplied ? ' the projector and webcam poses and' : ''} ${r.added.length} shape(s)${r.removed ? `, replacing ${r.removed} old one(s)` : ''} (one undo step): ${r.added.map((a) => a.id).join(', ')}`);
+      for (const f of r.refined) out(`  ${f.id}: fit ${f.beforeMm} -> ${f.afterMm} mm${f.applied ? '' : ' (kept the proposal)'}`);
+      for (const w of r.warnings) out(`  ! ${w}`);
+      return;
+    }
+    let r;
+    if (sub === 'show') r = await api('GET', '/api/automap');
+    else {
+      if (sub) throw new Error(`Unknown: automap ${sub} (automap [--self], automap show, automap image, automap apply)`);
+      const body = {};
+      if (opts.self) body.self = true;
+      if (opts.scan) body.scan = true;
+      if (opts['projector-height']) body.projectorHeight = +opts['projector-height'];
+      if (opts['camera-height']) body.cameraHeight = +opts['camera-height'];
+      if (opts['camera-fov']) body.cameraFov = +opts['camera-fov'];
+      if (opts.step) body.step = +opts.step;
+      if (opts.camera) body.camera = opts.camera;
+      r = await api('POST', '/api/automap', body);
+    }
+    if (opts.json) return out(r);
+    const sc = r.selfCalibration;
+    out(`Poses from ${r.source === 'scan' ? `the scan (self-calibrated: rays agree to ${sc.errorPx} px, ${Math.round(sc.inlierFraction * 100)}% consistent, scale from ${sc.scaleFrom})` : 'the existing calibration'}${r.seconds !== undefined ? `, ${r.points} points in ${r.seconds} s` : ''}.`);
+    if (r.source === 'scan') out(`  projector at ${pos(r.poses.projector.position)} rot ${pos(r.poses.projector.rotation)} fov ${r.poses.projector.fov}; webcam at ${pos(r.poses.camera.position)}`);
+    for (const o of r.objects) out(`  ${o.id.padEnd(6)} #${o.label}  ${fmt(o.shape).padEnd(34)} at ${pos(o.shape.position)}  fit ${o.rmsMm} mm${o.alternative ? ` (${o.alternative.type} ${o.alternative.rmsMm} mm)` : ''}  webcam ${o.webcam.x},${o.webcam.y}${o.notes.length ? `\n         ! ${o.notes.join('; ')}` : ''}`);
+    for (const w of r.walls) out(`  ${w.id.padEnd(6)} ${w.label.padEnd(3)} wall ${w.shape.size.x} m wide, ${w.shape.size.y} m high at ${pos(w.shape.position)} yaw ${w.shape.rotation.y}`);
+    for (const w of r.warnings || []) out(`  ! ${w}`);
+    out('Next: pm automap image, then pm automap apply obj1=Name obj2=Name [--drop obj3] [--types obj2=cylinder].');
   },
   reconstruct: async () => {
     const body = {};

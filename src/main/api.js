@@ -264,6 +264,10 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('PATCH', '/api/surfaces/:id', async (req, p) => store.patchSurface(p.id, await readJson(req)));
   route('DELETE', '/api/surfaces/:id', (req, p) => store.removeSurfaces([p.id]));
 
+  route('POST', '/api/automap', async (req) => cal.automap(await readJson(req)));
+  route('GET', '/api/automap', () => cal.automapProposal());
+  route('GET', '/api/automap/image', (req, p, q) => png(cal.automapPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0 })));
+  route('POST', '/api/automap/apply', async (req) => cal.automapApply(await readJson(req)));
   route('POST', '/api/reconstruct', async (req) => cal.reconstruct(await readJson(req)));
   route('GET', '/api/reconstruct/deviation', (req, p, q) => cal.deviationReport({ shapes: q.get('shapes') ? q.get('shapes').split(',') : null, tolerance: q.has('tolerance') ? parseFloat(q.get('tolerance')) : 0.03 }));
   route('GET', '/api/reconstruct/image', (req, p, q) => png(cal.deviationPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0, crop: parseCrop(q), tolerance: q.has('tolerance') ? parseFloat(q.get('tolerance')) : 0.03 })));
