@@ -146,6 +146,22 @@ function normalizeSettings(s) {
 
 const DOT_DEFAULTS = { cols: 24, rows: 14, size: 0.25, margin: 0.03, color: '#ffffff', background: '#000000' };
 
+function normalizeLandmarks(list) {
+  return (Array.isArray(list) ? list : [])
+    .filter((l) => isObj(l) && typeof l.point === 'string' && Number.isFinite(+l.u) && Number.isFinite(+l.v))
+    .map((l) => ({ point: l.point, u: +l.u, v: +l.v }));
+}
+
+function normalizePose(c) {
+  if (!isObj(c) || !isObj(c.position)) return null;
+  return {
+    position: vec3(c.position, { x: 0, y: 0, z: 0 }),
+    rotation: vec3(c.rotation, { x: 0, y: 0, z: 0 }),
+    fov: Math.max(1, Math.min(170, num(c.fov, 60))),
+    lensShift: { x: num(c.lensShift?.x, 0), y: num(c.lensShift?.y, 0) },
+  };
+}
+
 function normalizeCalibration(c) {
   c = isObj(c) ? c : {};
   const d = isObj(c.dots) ? c.dots : {};
@@ -163,19 +179,26 @@ function normalizeCalibration(c) {
     // Wait after changing the projected image before grabbing a webcam frame (camera latency).
     settleMs: Math.round(clamp(c.settleMs, 0, 5000, 400)),
     // Model points marked in the webcam image, u/v = 0..1 across the frame.
-    landmarks: (Array.isArray(c.landmarks) ? c.landmarks : [])
-      .filter((l) => isObj(l) && typeof l.point === 'string' && Number.isFinite(+l.u) && Number.isFinite(+l.v))
-      .map((l) => ({ point: l.point, u: +l.u, v: +l.v })),
+    landmarks: normalizeLandmarks(c.landmarks),
     camera: null,
   };
   // Webcam pose and lens from the last calibration (start point for the next one).
-  if (isObj(c.camera) && isObj(c.camera.position)) {
-    out.camera = {
-      position: vec3(c.camera.position, { x: 0, y: 0, z: 0 }),
-      rotation: vec3(c.camera.rotation, { x: 0, y: 0, z: 0 }),
-      fov: clamp(c.camera.fov, 1, 170, 60),
-      lensShift: { x: num(c.camera.lensShift?.x, 0), y: num(c.camera.lensShift?.y, 0) },
-    };
+  out.camera = normalizePose(c.camera);
+  // Extra cameras besides the config window's webcam ("main"), e.g. a second webcam or a phone.
+  // source: { kind: 'device', deviceId } (a webcam / virtual webcam such as DroidCam or Iris)
+  //      or { kind: 'url', url } (MJPEG stream or JPEG snapshot URL, e.g. http://phone:8080/video).
+  out.cameras = [];
+  for (const cam of Array.isArray(c.cameras) ? c.cameras : []) {
+    if (!isObj(cam) || !cam.id || cam.id === 'main' || out.cameras.some((x) => x.id === cam.id)) continue;
+    const src = isObj(cam.source) ? cam.source : {};
+    const source = src.kind === 'url' && typeof src.url === 'string' ? { kind: 'url', url: src.url } : { kind: 'device', deviceId: typeof src.deviceId === 'string' ? src.deviceId : '', label: typeof src.label === 'string' ? src.label : '' };
+    out.cameras.push({
+      id: String(cam.id),
+      name: typeof cam.name === 'string' ? cam.name : '',
+      source,
+      landmarks: normalizeLandmarks(cam.landmarks),
+      camera: normalizePose(cam.camera),
+    });
   }
   return out;
 }
@@ -486,6 +509,45 @@ class SceneStore extends EventEmitter {
           return { ...rest, ...worldTransform(this.state, s) };
         });
     this._commit({ ...this.state, groups: this.state.groups.filter((g) => g.id !== id), shapes });
+    return { removed: id };
+  }
+
+  /** Landmarks and solved pose of a camera ('main' = the config window's webcam). */
+  cameraCalibration(id = 'main') {
+    const c = this.state.calibration;
+    if (!id || id === 'main') return { id: 'main', landmarks: c.landmarks, camera: c.camera };
+    const cam = c.cameras.find((x) => x.id === id);
+    if (!cam) throw httpError(404, `No camera "${id}" (cameras: main${c.cameras.map((x) => ', ' + x.id).join('')})`);
+    return clone(cam);
+  }
+
+  /** Change one camera's calibration data: { landmarks?, camera? }. */
+  patchCameraCalibration(id, patch) {
+    if (!id || id === 'main') return this.patchCalibration(patch);
+    this.cameraCalibration(id);
+    const cameras = this.state.calibration.cameras.map((x) => (x.id === id ? { ...x, ...patch } : x));
+    return this.patchCalibration({ cameras });
+  }
+
+  addCamera(cam = {}) {
+    const id = String(cam.id || '');
+    if (!id || id === 'main') throw httpError(400, 'A camera needs an id other than "main"');
+    if (this.state.calibration.cameras.some((x) => x.id === id)) throw httpError(409, `Camera "${id}" already exists`);
+    if (!isObj(cam.source) || !['device', 'url'].includes(cam.source.kind)) throw httpError(400, 'source must be { "kind": "device", "deviceId" } or { "kind": "url", "url" }');
+    this.patchCalibration({ cameras: [...this.state.calibration.cameras, { ...cam, id, landmarks: [], camera: null }] });
+    return this.cameraCalibration(id);
+  }
+
+  patchCamera(id, patch) {
+    this.cameraCalibration(id);
+    const cameras = this.state.calibration.cameras.map((x) => (x.id === id ? deepMerge(x, { ...patch, id }) : x));
+    this.patchCalibration({ cameras });
+    return this.cameraCalibration(id);
+  }
+
+  removeCamera(id) {
+    this.cameraCalibration(id);
+    this.patchCalibration({ cameras: this.state.calibration.cameras.filter((x) => x.id !== id) });
     return { removed: id };
   }
 

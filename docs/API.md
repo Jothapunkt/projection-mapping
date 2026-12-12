@@ -156,8 +156,32 @@ Result (abridged):
 gets a warning: that shape is probably modeled in the wrong place or size. Applying stores the
 projector and the webcam pose as one undo step.
 
+### Cameras
+
+The main webcam (id `main`, chosen in the config window) can be joined by more cameras: other webcam
+devices (also virtual ones like DroidCam or Iris) or a phone/IP camera URL (MJPEG stream or JPEG
+snapshot). Each camera has its own landmarks and solved pose. A calibration run captures every dot
+frame on all cameras and solves the projector and all camera poses together.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/cameras` | | `[{ id, name, source, landmarks, solved }]` |
+| POST | `/api/cameras` | `{ "id": "phone", "name": "Phone", "source": { "kind": "url", "url": "http://192.168.0.23:8080/video" } }` or `"source": { "kind": "device", "deviceId": "...", "label": "..." }` | camera |
+| PATCH | `/api/cameras/:id` | `{ name?, source? }` | camera |
+| DELETE | `/api/cameras/:id` | | `{ removed }` |
+| GET | `/api/cameras/:id/size` | | `{ width, height }` of its frames |
+
+Per-camera endpoints take `camera=<id>` (query) or `"camera": "<id>"` (body), default `main`:
+`/api/webcam`, `/api/calibration/points`, `/landmarks` (all methods), `/overlay`, `/debug`,
+`/suggest-color`, `/api/scan`, `/api/scan/lookup`, `/api/solve` (target `webcam`).
+`POST /api/calibration/run` takes `"cameras": ["main", "phone"]`; by default it uses every camera
+with 6+ landmarks (or a solved pose) and warns about the rest. The result then has
+`cameras: [{ id, position, rotation, fov, error, landmarks, dots }]` (`camera` stays the main one), and
+applying stores every camera pose in the same undo step as the projector.
+
 `settings.dots: true` shows the dot grid by hand. Started with `--sim-camera`, the app replaces the webcam
-with a simulated one (hidden true projector = current + `PM_SIM_OFFSET`); `GET /api/sim` returns the truth.
+with a simulated one (hidden true projector = current + `PM_SIM_OFFSET`); `GET /api/sim` returns the truth, including
+`cameras` (extra cameras are simulated from preset positions).
 
 ## Projector image tools
 

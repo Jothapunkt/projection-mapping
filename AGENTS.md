@@ -162,8 +162,43 @@ projector looks down −Z.
   agents downscaled.
 - In a dark room with dark surfaces, use difference images (`--diff`) and longer `--settle`.
 
+## Several cameras
+
+One webcam position is often too far away or too flat to pin the projector down. Add more cameras;
+each gets its own landmarks and solved pose, and `pm calibrate` captures the dots on all of them at
+once and solves everything together (one projector, every camera, all dots). In the simulator, two
+cameras halved the projector position error compared with either one alone.
+
+```sh
+pm webcam devices                                   # USB webcams and virtual ones (DroidCam, Iris, OBS)
+pm cameras add phone --device 1                     # a second device, by index or deviceId
+pm cameras add phone --stream http://192.168.0.23:8080/video   # or a phone/IP camera stream (MJPEG or JPEG snapshot URL)
+pm cameras                                          # list: id, source, landmarks, [pose solved]
+pm webcam phone.jpg --camera phone                  # check the image
+pm landmarks overlay --grid 100 --camera phone      # then mark 6+ corners for it, like for the main webcam
+pm landmarks set box1:top-front-left=412,233 ... --camera phone
+pm calibrate                                        # uses every camera with 6+ landmarks; --cameras main,phone to choose
+```
+
+- The main webcam is the one chosen in the config window, id `main`. Every per-camera command
+  (`webcam`, `landmarks ...`, `scan`, `lookup`, `solve webcam`, `dots suggest`) takes `--camera <id>`.
+- Phone as a camera: either a virtual webcam app (DroidCam, Iris/EpocCam, Camo; it then appears in
+  `pm webcam devices`) or an IP camera app that serves MJPEG (e.g. "IP Webcam" on Android:
+  `http://<phone-ip>:8080/video`, snapshot `.../shot.jpg`). The phone must be on the same network and
+  must not move after its landmarks are set. Lock its exposure and focus in the app.
+- A camera without 6 landmarks is skipped with a warning; one that can't be read is reported and the
+  others are used.
+- Placement: put the second camera somewhere clearly different from the first, e.g. close up and
+  high, looking down on top surfaces. Two cameras next to each other add little.
+- Judge each camera's `rms over N landmarks` line. A camera with a large landmark error drags the
+  solution: fix its worst landmark or leave it out with `--cameras`.
+- Don't trust a single camera's `measure` alone when the scene is mostly flat: it can fit the dots well
+  (low rms) with a wrong pose. Compare the projector pose against the run that used all cameras.
+- `--debug` writes one debug image per camera (`calibration-<time>-<id>.png`).
+
 ## Testing without hardware
 
 Start the app with `--sim-camera`: a simulated webcam sees the modeled scene lit by a hidden "true"
-projector (current pose + `PM_SIM_OFFSET`). `pm raw GET /api/sim` returns the truth, and
+projector (current pose + `PM_SIM_OFFSET`). Any extra camera you add is simulated too, from a
+second preset position. `pm raw GET /api/sim` returns the truth, and
 `pm calibrate` should recover it to a few millimeters. See CLAUDE.md, "Development".

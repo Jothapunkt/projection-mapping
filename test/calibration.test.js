@@ -140,3 +140,37 @@ test('Gray-code scan maps webcam pixels to the right projector pixels', () => {
   }
   assert.ok(checked >= 2);
 });
+
+test('two cameras solve the projector better together than either alone', () => {
+  const state = defaultState();
+  const truth = { ...state.projector, position: { x: 0.04, y: 0.55, z: 1.95 }, rotation: { x: -10.5, y: 1.5, z: 0.8 }, fov: 27, lensShift: { x: 0, y: 0.1 }, width: 1280, height: 720 };
+  const mk = (pos) => ({ position: pos, rotation: lookAt(pos, { x: 0, y: 0.15, z: 0 }), fov: 45, lensShift: { x: 0, y: 0 }, width: 800, height: 450 });
+  const cams = { main: mk({ x: 0.6, y: 0.9, z: 1.6 }), cam2: mk({ x: -0.9, y: 1.3, z: 1.2 }) };
+  const layout = D.dotLayout({ cols: 24, rows: 14 }, 1280, 720);
+  const offsets = [[4, -3], [-4, 3], [3, 4], [-3, -4], [4, 4], [-4, -2], [2, -4], [0, 3]];
+  const views = Object.entries(cams).map(([id, camera]) => {
+    const sim = createSimulation({ state, projector: truth, camera });
+    const frames = { bits: [] };
+    for (const f of D.frameSequence(layout)) {
+      const img = sim.render(D.frameSpec(layout, f));
+      if (f.show === 'bit') (frames.bits[f.bit] ||= {})[f.value ? 'on' : 'off'] = img;
+      else frames[f.name] = img;
+    }
+    const landmarks = projectLandmarks(state, camera)
+      .filter((l) => l.pixel && l.name.startsWith('box1') && !occluded(state, camera.position, l.world, { floor: false })
+        && l.pixel.x > 0 && l.pixel.x < 800 && l.pixel.y > 0 && l.pixel.y < 450)
+      .map((l, i) => ({ point: l.name, u: (l.pixel.x + offsets[i % 8][0]) / 800, v: (l.pixel.y + offsets[i % 8][1]) / 450 }));
+    return { id, frames, landmarks };
+  });
+  const res = calibrate({ state, layout, views });
+  assert.deepStrictEqual(res.cameras.map((c) => c.id), ['main', 'cam2']);
+  const solved = M.prepared({ ...res.projector, width: 1280, height: 720 });
+  const truthP = M.prepared(truth);
+  for (const l of projectLandmarks(state, truth)) {
+    const p = M.project(solved, l.world);
+    const q = M.project(truthP, l.world);
+    assert.ok(Math.hypot(p.x - q.x, p.y - q.y) < 6, `${l.name} off by ${Math.hypot(p.x - q.x, p.y - q.y)} px`);
+  }
+  assert.ok(M.len(M.sub(res.projector.position, truth.position)) < 0.04, JSON.stringify(res.projector.position));
+  for (const c of res.cameras) assert.ok(M.len(M.sub(c.position, cams[c.id].position)) < 0.06, `${c.id} ${JSON.stringify(c.position)}`);
+});

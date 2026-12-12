@@ -76,7 +76,8 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
       --fov-range MIN,MAX            Allowed vertical fov (default: from projector.throwRatio if set)
       --no-floor                     Don't use dots on the floor (y = 0)
       --snap PX | --no-snap          Snap landmarks to image corners within PX (default 1.2% of width)
-      --debug [file]                 Save the debug image (dots, landmarks, model wireframe)
+      --debug [file]                 Save the debug image (dots, landmarks, model wireframe; one per camera)
+      --cameras main,cam2            Use only these cameras (default: every camera with 6+ landmarks)
   measure [options]                  Same as calibrate --dry-run: how far off is the current mapping?
   dots on|off [--cols N ...]         Show the dot grid by hand (and change its settings)
   dots suggest [--apply]             Pick the dot color that conflicts least with the scene (greenscreen-style)
@@ -87,6 +88,13 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
   landmarks rm <point ...|all>
   landmarks overlay [file] [--grid 100] [--max-width N] [--crop x,y,w,h] [--snap]
                                      Webcam frame with landmarks, solved model wireframe, pixel grid
+      landmarks, webcam, scan, lookup, solve webcam and dots suggest take --camera <id> (default: main)
+
+Cameras (each has its own landmarks and solved pose; calibrate combines all of them)
+  cameras                            List cameras
+  cameras add <id> --device <index|deviceId>   Another webcam device (DroidCam, Iris, USB...), see "webcam devices"
+  cameras add <id> --stream <url>    Phone or IP camera: MJPEG stream or JPEG snapshot URL
+  cameras rm <id>
 
 Projector image tools
   overlay rect <u0> <u1> <v0> <v1> [#color] [--fill] [--width PX]
@@ -115,7 +123,7 @@ lensShift.x, lensShift.y, model, throwRatio.min, throwRatio.max. Settings: testP
 `;
 
 // ---------- args ----------
-const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov'];
+const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -196,6 +204,7 @@ function kvPatch(pairs) {
   return patch;
 }
 
+const camQ = () => (opts.camera ? `?camera=${encodeURIComponent(opts.camera)}` : '');
 const out = (v) => console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2));
 const onOff = (v) => {
   if (!['on', 'off', 'true', 'false', '1', '0'].includes(v)) throw new Error('Expected on or off');
@@ -212,6 +221,7 @@ function imgQuery(extra = {}) {
   if (opts.diff) q.set('diff', '1');
   if (opts.gain) q.set('gain', opts.gain);
   if (opts['settle-ms']) q.set('settle', opts['settle-ms']);
+  if (opts.camera) q.set('camera', opts.camera);
   return q.toString() ? `?${q}` : '';
 }
 
@@ -388,11 +398,11 @@ const commands = {
   },
   landmarks: async ([sub, ...args]) => {
     if (!sub) {
-      const list = await api('GET', '/api/calibration/landmarks');
+      const list = await api('GET', `/api/calibration/landmarks${camQ()}`);
       return out(list.length ? list.map((l) => `${l.point.padEnd(28)} u ${l.u.toFixed(4)} v ${l.v.toFixed(4)}`).join('\n') : 'No landmarks. Use "pm landmarks points" and "pm landmarks set".');
     }
     if (sub === 'points') {
-      const pts = await api('GET', '/api/calibration/points');
+      const pts = await api('GET', `/api/calibration/points${camQ()}`);
       return out(pts.map((p) => `${String(p.index).padStart(2)} ${p.name.padEnd(28)} world ${fmt(p.world)}${p.webcam !== undefined ? `  webcam ${p.webcam ? `${p.webcam.x},${p.webcam.y}` : 'behind camera'}` : ''}${p.set ? '  [set]' : ''}`).join('\n'));
     }
     if (sub === 'set') {
@@ -402,14 +412,17 @@ const commands = {
         return { point: m[1], x: +m[2], y: +m[3] };
       });
       const body = { landmarks };
+      if (opts.camera) body.camera = opts.camera;
       if (opts['image-width']) body.imageWidth = +opts['image-width'];
       if (opts['image-height']) body.imageHeight = +opts['image-height'];
       const list = await api('POST', '/api/calibration/landmarks', body);
       return out(`${list.length} landmarks set${list.length < 6 ? ' (need at least 6)' : ''}.`);
     }
     if (sub === 'rm') {
-      const q = args.includes('all') || !args.length ? '' : `?points=${encodeURIComponent(args.join(','))}`;
-      const list = await api('DELETE', `/api/calibration/landmarks${q}`);
+      const qs = new URLSearchParams();
+      if (!(args.includes('all') || !args.length)) qs.set('points', args.join(','));
+      if (opts.camera) qs.set('camera', opts.camera);
+      const list = await api('DELETE', `/api/calibration/landmarks${qs.toString() ? `?${qs}` : ''}`);
       return out(`${list.length} landmarks left.`);
     }
     if (sub === 'overlay') {
@@ -418,10 +431,31 @@ const commands = {
       if (opts['max-width']) q.set('maxWidth', opts['max-width']);
       if (opts.crop) q.set('crop', opts.crop);
       if (opts.snap) q.set('snap', opts.snap === true ? '1' : opts.snap);
+      if (opts.camera) q.set('camera', opts.camera);
       const file = args[0] || path.join('captures', `landmarks-${stamp()}.png`);
       return out(await saveImage('/api/calibration/overlay', file, 'png', q.toString() ? `?${q}` : ''));
     }
     throw new Error('Usage: landmarks [points | set <point>=<x>,<y> ... | rm <point...|all> | overlay [file]]');
+  },
+  cameras: async ([sub, id]) => {
+    if (!sub) {
+      const list = await api('GET', '/api/cameras');
+      return out(list.map((c) => `${c.id.padEnd(8)} ${c.source.kind === 'url' ? c.source.url : c.source.kind === 'device' ? `webcam ${c.source.label || c.source.deviceId}` : 'main webcam (config window)'}  landmarks ${c.landmarks}${c.solved ? '  [pose solved]' : ''}`).join('\n'));
+    }
+    if (sub === 'add') {
+      if (!id) throw new Error('Usage: cameras add <id> --device <index|deviceId> | --stream <http://...>');
+      let source;
+      if (opts.stream) source = { kind: 'url', url: opts.stream };
+      else if (opts.device !== undefined) {
+        const { devices } = await api('GET', '/api/webcam/devices');
+        const d = /^\d+$/.test(String(opts.device)) ? devices[+opts.device] : devices.find((x) => x.deviceId === opts.device || x.label === opts.device);
+        if (!d) throw new Error(`No webcam "${opts.device}". "pm webcam devices" lists them.`);
+        source = { kind: 'device', deviceId: d.deviceId, label: d.label };
+      } else throw new Error('Give --device <index|deviceId> or --stream <url>');
+      return out(await api('POST', '/api/cameras', { id, source }));
+    }
+    if (sub === 'rm') return out(await api('DELETE', `/api/cameras/${encodeURIComponent(id)}`));
+    throw new Error('Usage: cameras [add <id> --device N | --stream URL | rm <id>]');
   },
   group: async ([sub, id, ...rest]) => {
     if (!sub) {
@@ -484,6 +518,7 @@ const commands = {
     const body = {};
     if (opts.skip) body.skip = +opts.skip;
     if (opts.settle) body.settleMs = +opts.settle;
+    if (opts.camera) body.camera = opts.camera;
     const r = await api('POST', '/api/scan', body);
     if (opts.json) return out(r);
     out(`Scan done in ${r.seconds} s: ${r.frames} frames, ${Math.round(r.decodedFraction * 100)}% of webcam pixels (${r.webcam.width}x${r.webcam.height}) mapped to projector pixels (${r.projector.width}x${r.projector.height}).`);
@@ -510,6 +545,7 @@ const commands = {
     if (opts.fix) body.fix = String(opts.fix).split(',');
     if (opts['image-width']) body.imageWidth = +opts['image-width'];
     if (opts['dry-run']) body.apply = false;
+    if (opts.camera) body.camera = opts.camera;
     const r = await api('POST', '/api/solve', body);
     if (opts.json) return out(r);
     const v = r[target];
@@ -600,6 +636,7 @@ function calibOptions() {
   if (opts.fix) body.fix = String(opts.fix).split(',');
   if (opts['fov-range']) body.fovRange = String(opts['fov-range']).split(',').map(Number);
   if (opts['no-floor']) body.floor = false;
+  if (opts.cameras) body.cameras = String(opts.cameras).split(',');
   if (opts['no-snap']) body.snap = false;
   else if (opts.snap) body.snap = opts.snap === true ? true : +opts.snap;
   return body;
@@ -613,13 +650,18 @@ async function calibRun(body) {
     if (opts.debug) await saveDebug().catch(() => {});
     throw err;
   }
-  if (opts.debug) r.debugImage = await saveDebug();
+  if (opts.debug) r.debugImage = await saveDebug((r.cameras || []).map((c) => c.id));
   return r;
 }
 
-async function saveDebug() {
-  const file = typeof opts.debug === 'string' ? opts.debug : path.join('captures', `calibration-${stamp()}.png`);
-  return saveImage('/api/calibration/debug', file, 'png', '');
+async function saveDebug(cameras = ['main']) {
+  const files = [];
+  for (const c of cameras) {
+    const base = typeof opts.debug === 'string' ? opts.debug.replace(/\.png$/i, '') : path.join('captures', `calibration-${stamp()}`);
+    const file = cameras.length > 1 || c !== 'main' ? `${base}-${c}.png` : `${base}.png`;
+    files.push(await saveImage('/api/calibration/debug', file, 'png', `?camera=${encodeURIComponent(c)}`));
+  }
+  return files.join(', ');
 }
 
 function printCalibration(r) {
@@ -629,15 +671,17 @@ function printCalibration(r) {
   const sg = (o, d = 4) => `(${[o.x, o.y, o.z].filter((x) => x !== undefined).map((n) => (n >= 0 ? '+' : '') + +n.toFixed(d)).join(', ')})`;
   const p = r.projector;
   const c = r.change;
-  const worst = r.camera.landmarks.reduce((a, l) => (l.errorPx > (a?.errorPx ?? -1) ? l : a), null);
   const lines = [
     `Calibration ${r.quality.toUpperCase()} (${r.applied ? 'applied, pm undo reverts' : 'not applied'}) in ${r.seconds.total} s`,
     `  error      ${r.error.rms} px rms, median ${r.error.median}, max ${r.error.max} over ${r.error.inliers}/${r.error.matched} dots  (before: ${r.before.rms} px rms)`,
     `  projector  pos ${v(p.position)} rot ${v(p.rotation, 3)} fov ${p.fov}${r.fovRange ? ` (allowed ${r.fovRange.join('-')})` : ''} lensShift ${v(p.lensShift)}`,
     `  change     pos ${sg(c.position)} rot ${sg(c.rotation, 3)} fov ${c.fov >= 0 ? '+' : ''}${c.fov} lensShift ${sg(c.lensShift)}`,
     `  surfaces   ${Object.entries(r.perSurface).map(([k, s]) => `${k} ${s.inliers}/${s.dots} ${s.rmsPx ?? '-'}px (before ${s.beforeRmsPx ?? '-'})`).join(' | ')}`,
-    `  webcam     ${r.camera.error.rms} px rms over ${r.camera.landmarks.length} landmarks${worst ? ` (worst ${worst.point} ${worst.errorPx} px)` : ''}`,
-    `  dots       ${r.dots.projected} projected, ${r.dots.detected} found, ${r.dots.decoded} decoded, ${r.dots.onModel} on the model`,
+    ...(r.cameras || [{ id: 'main', ...r.camera, dots: r.dots }]).map((cam) => {
+      const w = cam.landmarks.reduce((a, l) => (l.errorPx > (a?.errorPx ?? -1) ? l : a), null);
+      return `  ${(cam.id === 'main' ? 'webcam' : cam.id).padEnd(10)} ${cam.error.rms} px rms over ${cam.landmarks.length} landmarks${w ? ` (worst ${w.point} ${w.errorPx} px)` : ''}, ${cam.dots.decoded} dots decoded, ${cam.dots.onModel} on the model`;
+    }),
+    `  dots       ${r.dots.projected} projected; all cameras: ${r.dots.detected} found, ${r.dots.decoded} decoded, ${r.dots.onModel} on the model`,
     ...r.warnings.map((w) => `  ! ${w}`),
   ];
   if (r.debugImage) lines.push(`  debug      ${r.debugImage}`);

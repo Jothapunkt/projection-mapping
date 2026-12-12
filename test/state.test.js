@@ -126,3 +126,17 @@ test('panel shapes have one face and corner landmarks; raycast hits them', () =>
   const hit = raycast(store.get(), { x: 0.1, y: 1, z: 2 }, { x: 0, y: 0, z: -1 }, { floor: false });
   assert.strictEqual(hit.surface, 'sign:front');
 });
+
+test('extra cameras keep their own landmarks and pose', () => {
+  const store = new SceneStore(null);
+  store.addCamera({ id: 'phone', source: { kind: 'url', url: 'http://192.168.0.5:8080/video' } });
+  assert.throws(() => store.addCamera({ id: 'phone', source: { kind: 'url', url: 'http://x' } }), /already exists/);
+  assert.throws(() => store.addCamera({ id: 'cam3', source: { kind: 'ftp' } }), /source/);
+  store.patchCameraCalibration('phone', { landmarks: [{ point: 'box1:top-front-left', u: 0.2, v: 0.3 }] });
+  store.patchCameraCalibration('main', { landmarks: [{ point: 'box1:top-front-right', u: 0.6, v: 0.3 }] });
+  assert.strictEqual(store.cameraCalibration('phone').landmarks[0].point, 'box1:top-front-left');
+  assert.strictEqual(store.cameraCalibration('main').landmarks[0].point, 'box1:top-front-right');
+  assert.throws(() => store.cameraCalibration('nope'), /No camera/);
+  store.removeCamera('phone');
+  assert.strictEqual(store.get().calibration.cameras.length, 0);
+});

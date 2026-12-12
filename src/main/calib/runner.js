@@ -31,27 +31,55 @@ function createCalibrator(store, io) {
   let running = false;
   let last = null; // { result, debugImage }
 
-  async function captureSequence(layout, { settleMs, average = 1, maxWidth = 1280 } = {}) {
-    const frames = { bits: [] };
+  /** Ids of the cameras to use: 'main' plus extra cameras (all, or opts.cameras). */
+  function cameraIds(only) {
+    const ids = ['main', ...store.get().calibration.cameras.map((c) => c.id)];
+    if (!only || !only.length) return ids;
+    const want = [].concat(only);
+    for (const w of want) if (!ids.includes(w)) throw httpError(404, `No camera "${w}"`);
+    return want;
+  }
+
+  async function grab(camera, maxWidth, average) {
+    let frame = await io.grabFrame({ maxWidth, camera });
+    if (average > 1) {
+      const acc = new Float32Array(frame.data.length);
+      for (let k = 0; k < average; k++) {
+        if (k) {
+          await sleep(40);
+          frame = await io.grabFrame({ maxWidth, camera });
+        }
+        for (let i = 0; i < acc.length; i++) acc[i] += frame.data[i];
+      }
+      frame = { width: frame.width, height: frame.height, data: Uint8ClampedArray.from(acc, (v) => v / average) };
+    }
+    return frame;
+  }
+
+  /** Project the coded frames once and grab every camera for each. Returns { cameraId: frames }. */
+  async function captureSequence(layout, cams, { settleMs, average = 1, maxWidth = 1280 } = {}) {
+    const out = Object.fromEntries(cams.map((c) => [c, { bits: [] }]));
+    const failed = {};
     for (const f of D.frameSequence(layout)) {
       await io.showPattern(D.frameSpec(layout, f));
       await sleep(settleMs);
-      let frame = await io.grabFrame({ maxWidth });
-      if (average > 1) {
-        const acc = new Float32Array(frame.data.length);
-        for (let k = 0; k < average; k++) {
-          if (k) {
-            await sleep(40);
-            frame = await io.grabFrame({ maxWidth });
-          }
-          for (let i = 0; i < acc.length; i++) acc[i] += frame.data[i];
+      for (const c of cams) {
+        if (failed[c]) continue;
+        let frame;
+        try {
+          frame = await grab(c, maxWidth, average);
+        } catch (err) {
+          if (cams.length === 1) throw err;
+          failed[c] = err.message;
+          continue;
         }
-        frame = { width: frame.width, height: frame.height, data: Uint8ClampedArray.from(acc, (v) => v / average) };
+        const frames = out[c];
+        if (f.show === 'bit') (frames.bits[f.bit] ||= {})[f.value ? 'on' : 'off'] = frame;
+        else frames[f.name] = frame;
       }
-      if (f.show === 'bit') (frames.bits[f.bit] ||= {})[f.value ? 'on' : 'off'] = frame;
-      else frames[f.name] = frame;
     }
-    return frames;
+    for (const c of Object.keys(failed)) delete out[c];
+    return { frames: out, failed };
   }
 
   /**
@@ -60,43 +88,63 @@ function createCalibrator(store, io) {
    */
   async function run(opts = {}) {
     if (running) throw httpError(409, 'A calibration is already running');
+    // By default use every camera that is set up (6+ landmarks or a solved pose). If none is, use main
+    // so the error says what to do.
+    const ready = (id) => { const c = store.cameraCalibration(id); return c.landmarks.length >= 6 || !!c.camera; };
+    const chosen = !!(opts.cameras && opts.cameras.length);
+    let cams = chosen ? cameraIds(opts.cameras) : cameraIds().filter(ready);
+    if (!cams.length) cams = ['main'];
+    const skipped = chosen ? [] : cameraIds().filter((id) => !cams.includes(id));
     running = true;
     const t0 = Date.now();
     const state = store.get();
     const cal = state.calibration;
-    let frames;
+    let captured;
     let layout;
     try {
       const size = await io.outputSize();
       layout = D.dotLayout({ ...cal.dots, ...(opts.dots || {}) }, size.width, size.height);
       if (io.lockExposure) await io.lockExposure(true).catch(() => {});
-      frames = await captureSequence(layout, { settleMs: opts.settleMs ?? cal.settleMs, average: opts.average, maxWidth: opts.maxWidth });
+      captured = await captureSequence(layout, cams, { settleMs: opts.settleMs ?? cal.settleMs, average: opts.average, maxWidth: opts.maxWidth });
     } finally {
       await io.showPattern(null).catch(() => {});
       if (io.lockExposure) await io.lockExposure(false).catch(() => {});
       running = false;
     }
     const captureMs = Date.now() - t0;
+    const views = Object.entries(captured.frames).map(([id, frames]) => {
+      const cc = store.cameraCalibration(id);
+      return { id, frames, landmarks: cc.landmarks, previous: cc.camera };
+    });
     let result;
     try {
-      result = calibrate({ state, frames, layout, landmarks: cal.landmarks, options: opts });
+      result = calibrate({ state, layout, views, options: opts });
     } catch (err) {
-      // Keep a debug image of what was detected, even when solving failed.
+      // Keep debug images of what was detected, even when solving failed.
       try {
-        const dots = findDots(frames, layout, opts);
-        last = { result: { ok: false, error: err.message }, debugImage: img.encodePNG(drawOverlay(frames.white, { state, blobs: dots.blobs, landmarks: toPixels(cal.landmarks, frames.white) })) };
+        const imgs = {};
+        for (const v of views) {
+          const dots = findDots(v.frames, layout, opts);
+          imgs[v.id] = img.encodePNG(drawOverlay(v.frames.white, { state, blobs: dots.blobs, landmarks: toPixels(v.landmarks, v.frames.white) }));
+        }
+        last = { result: { ok: false, error: err.message }, debugImages: imgs };
       } catch {}
       err.details = { ...(err.details || {}), seconds: (Date.now() - t0) / 1000 };
       throw err;
     }
     const { _debug, ...summary } = result;
+    for (const id of skipped) summary.warnings.push(`Camera "${id}" skipped: it needs 6 landmarks first ("pm landmarks set ... --camera ${id}").`);
+    for (const [id, msg] of Object.entries(captured.failed)) summary.warnings.push(`Camera "${id}" could not be read: ${msg}`);
     const apply = opts.apply !== false;
     if (apply) {
-      const cam = summary.camera;
-      store.patch({
-        projector: summary.projector,
-        calibration: { camera: { position: cam.position, rotation: cam.rotation, fov: cam.fov, lensShift: cam.lensShift } },
+      // One undo step: projector plus every camera pose.
+      const pose = (c) => ({ position: c.position, rotation: c.rotation, fov: c.fov, lensShift: c.lensShift });
+      const main = summary.cameras.find((c) => c.id === 'main');
+      const cameras = cal.cameras.map((c) => {
+        const solved = summary.cameras.find((x) => x.id === c.id);
+        return solved ? { ...c, camera: pose(solved) } : c;
       });
+      store.patch({ projector: summary.projector, calibration: { ...(main ? { camera: pose(main) } : {}), cameras } });
     }
     const out = {
       ok: true,
@@ -105,21 +153,27 @@ function createCalibrator(store, io) {
       ...summary,
       seconds: { capture: captureMs / 1000, total: (Date.now() - t0) / 1000 },
     };
-    const debug = drawOverlay(frames.white, {
-      state: { ...state, projector: summary.projector },
-      camera: _debug.cameraView,
-      landmarks: _debug.landmarks.map((l, i) => ({ ...l, clicked: snappedFrom(state, frames.white, l, cal.landmarks[i]) })),
-      blobs: _debug.blobs,
-      pairs: _debug.pairs,
-      inliers: _debug.inliers,
-    });
-    last = { result: out, debugImage: img.encodePNG(debug) };
+    const debugImages = {};
+    for (const dv of _debug.views) {
+      const v = views.find((x) => x.id === dv.id);
+      debugImages[dv.id] = img.encodePNG(
+        drawOverlay(v.frames.white, {
+          state: { ...state, projector: summary.projector },
+          camera: dv.cameraView,
+          landmarks: dv.landmarks.map((l) => ({ ...l, clicked: clickedFrom(v.frames.white, l, v.landmarks) })),
+          blobs: dv.blobs,
+          pairs: dv.pairs,
+          inliers: dv.inliers,
+        })
+      );
+    }
+    last = { result: out, debugImages };
     return out;
   }
 
-  function snappedFrom(state, frame, l, original) {
-    if (!original || original.point !== l.point) return undefined;
-    return { x: original.u * frame.width, y: original.v * frame.height };
+  function clickedFrom(frame, l, originals) {
+    const o = (originals || []).find((x) => x.point === l.point);
+    return o ? { x: o.u * frame.width, y: o.v * frame.height } : undefined;
   }
 
   function toPixels(landmarks, frame) {
@@ -127,11 +181,12 @@ function createCalibrator(store, io) {
   }
 
   /** Model points that can be used as landmarks, with predicted webcam pixels if the webcam pose is known. */
-  async function points() {
+  async function points({ camera = 'main' } = {}) {
     const state = store.get();
-    const cam = state.calibration.camera;
+    const cc = store.cameraCalibration(camera);
+    const cam = cc.camera;
     let size = null;
-    if (cam) size = await io.webcamSize().catch(() => null);
+    if (cam) size = await io.webcamSize(camera).catch(() => null);
     const list = cam && size ? projectLandmarks(state, { ...cam, ...size }) : landmarkPoints(state);
     const r = (x) => Math.round(x * 10) / 10;
     const r4 = (x) => Math.round(x * 1e4) / 1e4;
@@ -140,7 +195,7 @@ function createCalibrator(store, io) {
       name: l.name,
       world: { x: r4(l.world.x), y: r4(l.world.y), z: r4(l.world.z) },
       ...(l.pixel !== undefined ? { webcam: l.pixel ? { x: r(l.pixel.x), y: r(l.pixel.y) } : null } : {}),
-      set: state.calibration.landmarks.some((m) => m.point === l.name),
+      set: cc.landmarks.some((m) => m.point === l.name),
     }));
   }
 
@@ -155,8 +210,10 @@ function createCalibrator(store, io) {
     const needPx = list.some((l) => l.u === undefined);
     let W = Number(body.imageWidth) || 0;
     let H = Number(body.imageHeight) || 0;
+    const camera = body.camera || 'main';
+    const cc = store.cameraCalibration(camera);
     if (needPx && (!W || !H)) {
-      const s = await io.webcamSize();
+      const s = await io.webcamSize(camera);
       if (!W) W = s.width;
       if (!H) H = Math.round((W * s.height) / s.width);
     }
@@ -168,13 +225,16 @@ function createCalibrator(store, io) {
       if (!Number.isFinite(u) || !Number.isFinite(v)) throw httpError(400, `Landmark "${l.point}" needs x and y (or u and v)`);
       return { point: l.point, u, v };
     });
-    const current = body.replace ? [] : store.get().calibration.landmarks.filter((m) => !parsed.some((p) => p.point === m.point));
-    return store.patchCalibration({ landmarks: [...current, ...parsed] }).landmarks;
+    const current = body.replace ? [] : cc.landmarks.filter((m) => !parsed.some((p) => p.point === m.point));
+    store.patchCameraCalibration(camera, { landmarks: [...current, ...parsed] });
+    return store.cameraCalibration(camera).landmarks;
   }
 
-  function removeLandmarks(names) {
-    const keep = names && names.length ? store.get().calibration.landmarks.filter((l) => !names.includes(l.point)) : [];
-    return store.patchCalibration({ landmarks: keep }).landmarks;
+  function removeLandmarks(names, camera = 'main') {
+    const cc = store.cameraCalibration(camera);
+    const keep = names && names.length ? cc.landmarks.filter((l) => !names.includes(l.point)) : [];
+    store.patchCameraCalibration(camera, { landmarks: keep });
+    return store.cameraCalibration(camera).landmarks;
   }
 
   /**
@@ -183,10 +243,12 @@ function createCalibrator(store, io) {
    */
   async function overlay(opts = {}) {
     const state = store.get();
-    const frame = await io.grabFrame({ maxWidth: 0 });
-    let lms = toPixels(state.calibration.landmarks, frame);
+    const camera = opts.camera || 'main';
+    const cc = store.cameraCalibration(camera);
+    const frame = await io.grabFrame({ maxWidth: 0, camera });
+    let lms = toPixels(cc.landmarks, frame);
     if (opts.snap) lms = snapLandmarks(frame, lms, opts.snap === true ? 0.012 * frame.width : Number(opts.snap));
-    const cam = state.calibration.camera ? { ...state.calibration.camera, width: frame.width, height: frame.height } : null;
+    const cam = cc.camera ? { ...cc.camera, width: frame.width, height: frame.height } : null;
     let out = drawOverlay(frame, { state, camera: cam, landmarks: lms, grid: 0 });
     const ox = opts.crop ? Math.max(0, Math.floor(opts.crop.x)) : 0;
     const oy = opts.crop ? Math.max(0, Math.floor(opts.crop.y)) : 0;
@@ -219,7 +281,8 @@ function createCalibrator(store, io) {
    * Grabs the scene with the projector black (ambient: what could be mistaken for a dot) and white
    * (how well the surfaces reflect each color). Returns candidates sorted best first.
    */
-  async function suggestColor({ settleMs, apply = false } = {}) {
+  async function suggestColor(opts2 = {}) {
+    const { settleMs, apply = false } = opts2;
     if (running) throw httpError(409, 'A calibration is running');
     running = true;
     const wait = settleMs ?? store.get().calibration.settleMs;
@@ -228,10 +291,10 @@ function createCalibrator(store, io) {
     try {
       await io.showPattern({ width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] });
       await sleep(wait);
-      black = await io.grabFrame({ maxWidth: 640 });
+      black = await io.grabFrame({ maxWidth: 640, camera: opts2.camera || 'main' });
       await io.showPattern({ width: 1, height: 1, background: '#ffffff', color: '#ffffff', radius: 0, points: [] });
       await sleep(wait);
-      white = await io.grabFrame({ maxWidth: 640 });
+      white = await io.grabFrame({ maxWidth: 640, camera: opts2.camera || 'main' });
     } finally {
       await io.showPattern(null).catch(() => {});
       running = false;
@@ -292,7 +355,7 @@ function createCalibrator(store, io) {
       for (const f of plan.frames) {
         await io.showPattern(G.scanSpec(size.width, size.height, f));
         await sleep(settle);
-        captured[f.name] = await io.grabFrame({ maxWidth: opts.maxWidth ?? 1280 });
+        captured[f.name] = await io.grabFrame({ maxWidth: opts.maxWidth ?? 1280, camera: opts.camera || 'main' });
       }
     } finally {
       await io.showPattern(null).catch(() => {});
@@ -300,6 +363,7 @@ function createCalibrator(store, io) {
       running = false;
     }
     scan = G.decodeScan(captured, plan, size.width, size.height, { minContrast: opts.minContrast ?? 0.15 });
+    scan.camera = opts.camera || 'main';
     let valid = 0;
     for (let i = 0; i < scan.px.length; i++) if (!Number.isNaN(scan.px[i]) && !Number.isNaN(scan.py[i])) valid++;
     scan.white = captured.white;
@@ -310,6 +374,7 @@ function createCalibrator(store, io) {
       projector: { width: size.width, height: size.height },
       decodedPixels: valid,
       decodedFraction: Math.round((valid / scan.px.length) * 1000) / 1000,
+      camera: scan.camera,
       seconds: (Date.now() - t0) / 1000,
     };
   }
@@ -344,7 +409,8 @@ function createCalibrator(store, io) {
     const target = body.target === 'webcam' || body.target === 'camera' ? 'webcam' : 'projector';
     const state = store.get();
     const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
-    const size = target === 'projector' ? await io.outputSize() : await io.webcamSize();
+    const camId = body.camera || 'main';
+    const size = target === 'projector' ? await io.outputSize() : await io.webcamSize(camId);
     const W = Number(body.imageWidth) || size.width;
     const H = Number(body.imageHeight) || (body.imageWidth ? Math.round((W * size.height) / size.width) : size.height);
     const P3 = [];
@@ -359,7 +425,7 @@ function createCalibrator(store, io) {
       P2.push({ x: u * size.width, y: v * size.height });
     }
     if (P3.length < 4) throw httpError(400, `Need at least 4 points (have ${P3.length}), 6+ for fov and lens shift`);
-    const base = target === 'projector' ? state.projector : state.calibration.camera || { ...state.projector, fov: 60, lensShift: { x: 0, y: 0 } };
+    const base = target === 'projector' ? state.projector : store.cameraCalibration(camId).camera || { ...state.projector, fov: 60, lensShift: { x: 0, y: 0 } };
     const fix = new Set([].concat(body.fix || []).flatMap((f) => (f === 'lensShift' ? ['lensShift.x', 'lensShift.y'] : [f])));
     if (target === 'webcam' && !body.fix) fix.add('lensShift.x').add('lensShift.y');
     let fovRange = body.fovRange || (target === 'projector' ? fovRangeFromThrowRatio(state.projector.throwRatio, size.width / size.height) : null);
@@ -388,7 +454,7 @@ function createCalibrator(store, io) {
     const apply = body.apply !== false;
     if (apply) {
       if (target === 'projector') store.patchProjector(result);
-      else store.patchCalibration({ camera: result });
+      else store.patchCameraCalibration(camId, { camera: result });
     }
     return {
       ok: true,
@@ -425,10 +491,13 @@ function createCalibrator(store, io) {
       return running;
     },
     last: () => last && last.result,
-    debugImage: () => {
+    debugImage: (camera = 'main') => {
       if (!last) throw httpError(404, 'No calibration has run yet');
-      return last.debugImage;
+      const im = last.debugImages[camera] || (camera === 'main' && Object.values(last.debugImages)[0]);
+      if (!im) throw httpError(404, `No debug image for camera "${camera}" (have: ${Object.keys(last.debugImages).join(', ')})`);
+      return im;
     },
+    cameraIds,
   };
 }
 

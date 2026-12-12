@@ -84,6 +84,11 @@ The app can measure the projector itself with the webcam:
    projector pose, field of view and lens shift are set. The result shows the remaining error in
    projector pixels and warns about shapes that don't match.
 
+More cameras help a lot when one webcam sees the scene from a poor angle. Add a second webcam or your
+phone (virtual webcam app like DroidCam/Iris, or an MJPEG/snapshot URL from an IP camera app) under
+**Auto calibration → Cameras** or with `pm cameras add`, mark its landmarks the same way, and
+**Calibrate** uses all cameras together.
+
 Dot density, size and colors are configurable; **Show dots** projects the grid by hand. Lock the webcam's
 exposure if your camera software allows it. From the command line: `pm calibrate`, `pm measure`
 (measure without changing anything), `pm dots suggest` (pick a dot color), `pm overlay` (draw in the projector image), `pm scan` + `pm lookup` (webcam pixel → projector pixel), `pm solve` (pose from your own points), see `pm help`. Agents: see [AGENTS.md](AGENTS.md).
@@ -131,6 +136,5 @@ test/                   Unit tests (npm test)
 
 ## Roadmap ideas
 
-- Several cameras (e.g. a phone as a second close-up camera) combined in one calibration.
 - Corner-pin / mesh warp on top of the 3D mapping for fine correction.
 - More shapes (planes, spheres, imported meshes) and per-face effects.
