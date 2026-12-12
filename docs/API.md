@@ -19,6 +19,25 @@ so it is saved with workspaces. Agents read it before a run and follow AGENTS.md
 
 `budget` is only reported for modes that have one. The run timer lives in the app (not saved).
 
+## Automap
+
+One-shot 3D model from a Gray-code scan (mode `automap`). Poses come from the existing calibration,
+or are self-calibrated from the scan (`self`, or automatically when the webcam has no pose): the
+essential matrix between webcam and projector with the webcam's field of view known (lens calibration
+or `cameraFov`), the projector's fov and vertical lens shift refined, and the scale from
+`projectorHeight` (default: the projector's y in the scene) or `cameraHeight`. The world then has the
+floor at y = 0, z pointing back toward the projector and the origin under the objects.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| POST | `/api/automap` | `{ self, scan, projectorHeight, cameraHeight, cameraFov, step (2), camera }` | `{ source: 'scan' \| 'calibration', poses: { camera, projector }, selfCalibration?: { errorPx, inlierFraction, scaleFrom }, points, objects: [{ id, label, shape, points, rmsMm, alternative, notes, webcam: {x, y} }], walls: [{ id, label, shape, points }], warnings, seconds }` |
+| GET | `/api/automap` | | the last proposal |
+| GET | `/api/automap/image?maxWidth=` | | PNG: webcam image with objects colored and numbered, walls blue, floor gray |
+| POST | `/api/automap/apply` | `{ names: { obj1: 'Books' }, ids: { obj1: 'books' }, drop: ['obj3'], types: { obj2: 'cylinder' }, keep, walls (true), refine (true) }` | `{ posesApplied, removed, added: [{ from, id, type }], refined: [{ id, beforeMm, afterMm, applied }], warnings }` |
+
+Apply is one undo step (poses + shapes; old shapes are removed unless `keep`); refinement fits each
+new object afterwards like `/api/fit`.
+
 ## Projector-space surfaces
 
 2D regions of the projector image with their own content, drawn over the 3D shapes (and under the

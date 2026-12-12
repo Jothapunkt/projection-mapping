@@ -25,6 +25,7 @@ would be better: say so to the user instead. Don't change the mode yourself unle
 |---|---|---|
 | `max-effort` | The most accurate 3D model, needed for 3D effects; slow (an hour or more) | "Mode: max-effort" |
 | `fast-agent` | The 3D workflow with simple shapes, a fixed time and round budget, then hand over | "Mode: fast-agent" |
+| `automap` | One-shot 3D model computed from one scan (poses, floor, walls, a box or cylinder per object); you only name and approve; a few minutes | "Mode: automap" |
 | `projector-space` | 2D mapping straight from one scan: surfaces as projector-pixel outlines, no 3D model; about a minute | "Mode: projector-space" |
 | `manual` | The user aligns by hand on the projector (corner pin / mesh warp); you only help | "Mode: manual" |
 
@@ -300,6 +301,44 @@ seconds; an agent loop costs an hour. Don't eyeball and nudge in a loop: every s
 Not allowed in this mode: more rounds than the budget, hand nudges in a loop (at most one
 `pm do ... --measure` per shape), `pm fit --profile` and `pm scanmesh` (they belong to max-effort),
 and looking at more than one or two images per round.
+
+## Mode: automap
+
+The app builds the 3D model itself from one Gray-code scan; you don't model, calibrate or refine
+shapes by hand. It finds the webcam and projector poses from the scan alone (no landmarks, no dot
+calibration; or it uses the existing calibration when there is one), segments the point cloud into
+floor, walls and objects, and fits a box or a cylinder to each object. You name the objects, drop
+what shouldn't be mapped, and approve. Expect a few minutes and one image. Shapes are simple
+primitives: for detailed shapes (curved profiles, scanned meshes) the user should pick max-effort.
+
+1. `pm mode start`. `pm lens` (see "Mapping modes"). The self-calibration needs the webcam's field of
+   view: from the lens calibration, or give it (`--camera-fov 62`). A wrong webcam fov gives wrong poses.
+2. `pm automap --self --projector-height <m>` (scans if there is no scan yet, `--scan` to rescan).
+   The scale comes from the projector's height above the floor (lens center): ask the user to measure
+   it once, or use `--camera-height` for the webcam's. Without `--self` and with an existing
+   calibration it uses that calibration's poses instead.
+   It prints the poses (with `rays agree to X px`: below 0.5 px is good, above 1.5 px the poses are
+   off), then one line per object (`obj1`, `obj2`, ..., with type, size, position, fit rms and the
+   other primitive's rms) and per wall (`wall1`, ...), and notes such as "does not reach the floor".
+3. Look once: `pm automap image captures/automap.png` (objects colored and numbered like the list,
+   walls blue, floor gray). Decide in one go:
+   - names: what each numbered object is;
+   - drop what isn't a mapping target or is a mistake (people, cables, clutter): `--drop obj4,wall1`;
+   - a wrong primitive: `--types obj2=cylinder` (or `=box`), when the other rms is close;
+   - two objects merged into one (touching things) or one split: say so to the user; fix that one
+     afterwards with `pm set`/`pm add` (or switch it to max-effort tools for that object only).
+4. `pm automap apply obj1=Books obj2=Vase --drop obj3` (one undo step: the poses, and new shapes that
+   replace all old ones; `--keep` keeps the old shapes). Each new shape is then fitted to the
+   measurement (`fit a -> b mm`); `pm undo` reverts everything.
+5. Faces/content as usual (`pm face ...`). Check once: `pm pattern on`, `pm capture --max-width 1280`.
+   Leftover centimeters: suggest the touch-up warp ("Touch-up") instead of another round.
+6. `pm pattern off`, `pm save`, `pm mode stop`, and report: objects with names and sizes, what was
+   dropped, rays agreement, anything noted.
+
+Hidden backs are guessed: a box's depth comes from what the webcam sees of its top; cylinders are
+fitted from their visible side. Run `pm automap` again whenever the projector, the webcam or the
+objects move (after the first apply the poses are calibrated, so later runs reuse them; add `--self`
+when the projector or webcam moved).
 
 ## Mode: projector-space
 

@@ -626,6 +626,168 @@ function createCalibrator(store, io) {
     return { id, model: file, triangles: res.mesh.indices.length / 3, points: idx.length, position: res.origin, hidden: body.shape && body.hide !== false ? body.shape : null };
   }
 
+  // ---------- automap: one-shot model from a scan (poses, segmentation, primitives) ----------
+  const AM = require('./automap');
+  let automapLast = null; // { cloud, proposal, poses, source, camera }
+
+  /**
+   * opts: { scan (scan first even if there is one), self (self-calibrate even if calibrated),
+   *   projectorHeight | cameraHeight (m, scale for self-calibration), cameraFov, step }
+   */
+  async function automap(opts = {}) {
+    const t0 = Date.now();
+    if (!scan || opts.scan) await runScan(opts);
+    const state = store.get();
+    const camId = scan.camera;
+    const cc = store.cameraCalibration(camId);
+    const warnings = [];
+    let camera;
+    let projector;
+    let source;
+    let self = null;
+    if (cc.camera && !opts.self) {
+      camera = cc.camera;
+      projector = state.projector;
+      source = 'calibration';
+    } else {
+      const ideal = cc.lens ? LENS.idealCamera(cc.lens, scan.width, scan.height) : null;
+      const camFov = Number(opts.cameraFov) || (ideal && ideal.fov) || (cc.camera && cc.camera.fov) || 60;
+      if (!opts.cameraFov && !ideal && !(cc.camera && cc.camera.fov)) warnings.push('The webcam field of view is a guess (60 degrees): run the lens calibration (pm lens capture/solve) or give --camera-fov for accurate poses.');
+      const projectorHeight = opts.cameraHeight ? null : Number(opts.projectorHeight) || state.projector.position.y;
+      if (!opts.projectorHeight && !opts.cameraHeight) warnings.push(`Scale from the projector height in the scene (${state.projector.position.y} m above the floor). If that is not the real height, run again with --projector-height.`);
+      try {
+        self = AM.selfCalibrate(scan, { fov: camFov, lensShift: ideal ? { x: 0, y: 0 } : (cc.camera && cc.camera.lensShift) || { x: 0, y: 0 } }, state.projector, { projectorHeight, cameraHeight: opts.cameraHeight, refineProjector: opts.refineProjector !== false });
+      } catch (err) {
+        throw httpError(422, `Self-calibration failed: ${err.message}`);
+      }
+      warnings.push(...self.warnings);
+      camera = self.camera;
+      projector = { ...state.projector, ...self.projector };
+      source = 'scan';
+    }
+    const c = X.triangulate(scan, camera, projector, { step: Math.max(1, Math.round(opts.step ?? 2)), maxGap: opts.maxGap ?? 0.01, window: 0 });
+    c.cameraId = camId;
+    c.white = scan.white;
+    if (c.n < 200) throw httpError(422, `Only ${c.n} points could be triangulated. Check the scan (pm scan image)${source === 'calibration' ? ' and the calibration, or try --self' : ''}.`);
+    if (c.medianGapMm > 3) warnings.push(`Webcam and projector rays miss each other by ${c.medianGapMm} mm (median): the poses are off${source === 'calibration' ? '; try --self' : ''}.`);
+    const proposal = AM.propose(c, opts);
+    if (!proposal.objects.length) warnings.push('No objects found above the floor.');
+    const pose = (v) => ({ position: v.position, rotation: v.rotation, fov: v.fov, lensShift: v.lensShift });
+    automapLast = { cloud: c, proposal, source, camera: camId, poses: { camera: pose(camera), projector: pose(projector) }, selfCalibration: self ? { errorPx: self.errorPx, inlierFraction: self.inlierFraction, scaleFrom: self.scaleFrom } : null };
+    return {
+      source,
+      camera: camId,
+      poses: automapLast.poses,
+      ...(self ? { selfCalibration: automapLast.selfCalibration } : {}),
+      points: c.n,
+      medianGapMm: c.medianGapMm,
+      floorPoints: proposal.floorPoints,
+      unassigned: proposal.unassigned,
+      objects: proposal.objects,
+      walls: proposal.walls,
+      warnings,
+      seconds: (Date.now() - t0) / 1000,
+    };
+  }
+
+  function needAutomap() {
+    if (!automapLast) throw httpError(404, 'No automap proposal in this session. Run pm automap first.');
+    return automapLast;
+  }
+
+  const AUTO_COLORS = ['#ff4d4d', '#4dd2ff', '#ffd24d', '#7dff4d', '#ff4dd2', '#4d79ff', '#ff9f4d', '#4dffb8', '#b84dff', '#d2ff4d'];
+
+  /** Webcam image (lit by the scan's white frame) with objects colored and numbered, walls W1.., floor gray. */
+  function automapPicture({ maxWidth = 0 } = {}) {
+    const { cloud: c, proposal } = needAutomap();
+    const out = c.white ? img.copyImage(c.white) : { width: c.width, height: c.height, data: new Uint8ClampedArray(c.width * c.height * 4).fill(40) };
+    const hex = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+    const half = Math.ceil(c.step / 2);
+    for (let i = 0; i < c.n; i++) {
+      const l = proposal.label[i];
+      const rgb = l >= 0 ? hex(AUTO_COLORS[l % AUTO_COLORS.length]) : l === -1 ? [150, 150, 150] : l === -2 ? [90, 90, 200] : null;
+      if (!rgb) continue;
+      const x = c.pix[i] % c.width;
+      const y = Math.floor(c.pix[i] / c.width);
+      for (let dy = -half; dy < half; dy++) for (let dx = -half; dx < half; dx++) img.plot(out, x + dx, y + dy, rgb, l >= 0 ? 0.55 : 0.3);
+    }
+    const s = Math.max(2, Math.round(c.width / 320));
+    for (const o of proposal.objects) img.text(out, o.webcam.x - 4 * s, o.webcam.y - 4 * s, String(o.label), '#ffffff', s);
+    return img.encodePNG(img.resize(out, maxWidth));
+  }
+
+  /**
+   * Apply the proposal as one undo step: poses (when self-calibrated) and a shape per object and wall.
+   * body: { names: { obj1: 'Books', ... }, ids: { obj1: 'books' }, drop: ['obj3', 'wall1'],
+   *   types: { obj2: 'cylinder' | 'cuboid' }, keep (keep existing shapes), walls (default true),
+   *   refine (default true: fit each new shape to the measurement) }
+   */
+  function automapApply(body = {}) {
+    const last = needAutomap();
+    const { proposal } = last;
+    const state = store.get();
+    const drop = new Set([].concat(body.drop || []));
+    const names = body.names || {};
+    const ids = body.ids || {};
+    const types = body.types || {};
+    const keep = !!body.keep;
+    const ops = [];
+    const warnings = [];
+    if (last.source === 'scan') {
+      ops.push({ op: 'projector', ...last.poses.projector });
+      if (last.camera === 'main') ops.push({ op: 'calibration', camera: last.poses.camera });
+    }
+    if (!keep) for (const s of state.shapes) ops.push({ op: 'remove', id: s.id });
+    const taken = new Set(keep ? state.shapes.map((s) => s.id) : []);
+    const uniq = (id) => {
+      let k = id;
+      for (let n = 2; taken.has(k); n++) k = `${id}-${n}`;
+      taken.add(k);
+      return k;
+    };
+    const added = [];
+    const items = [...proposal.objects, ...(body.walls === false ? [] : proposal.walls)];
+    for (const o of items) {
+      if (drop.has(o.id) || drop.has(String(o.label))) continue;
+      let shape = o.shape;
+      const want = types[o.id];
+      if (want && want !== shape.type) {
+        if (!o.alternative || o.alternative.type !== want) throw httpError(400, `${o.id}: no ${want} fit (have ${shape.type}${o.alternative ? ` and ${o.alternative.type}` : ''})`);
+        shape = AM.fitObject(last.cloud ? pointsOf(last, o) : [], { force: want }).shape;
+      }
+      const id = uniq(String(ids[o.id] || o.id).replace(/[^\w.-]+/g, '_'));
+      const name = names[o.id] || names[id] || (o.id.startsWith('wall') ? `Wall ${o.id.slice(4)}` : `Object ${o.label}`);
+      ops.push({ op: 'add', id, name, ...shape });
+      added.push({ from: o.id, id, type: shape.type, wall: o.id.startsWith('wall') });
+    }
+    for (const k of Object.keys(names)) if (!items.some((o) => o.id === k)) warnings.push(`No proposal item "${k}" (names use the proposal ids: obj1, obj2, ..., wall1)`);
+    store.batch(ops);
+    if (last.source === 'scan' && last.camera !== 'main') store.patchCameraCalibration(last.camera, { camera: last.poses.camera });
+    // Refine each new object against the measurement (the automap cloud is in the new world frame).
+    const refined = [];
+    if (body.refine !== false) {
+      cloud = last.cloud;
+      for (const a of added) {
+        if (a.wall) continue;
+        try {
+          const r = fit({ shape: a.id });
+          refined.push({ id: a.id, beforeMm: r.before.rmsMm, afterMm: r.after.rmsMm, applied: r.applied });
+        } catch (err) {
+          warnings.push(`${a.id}: refinement failed (${err.message})`);
+        }
+      }
+    }
+    return { source: last.source, posesApplied: last.source === 'scan', removed: keep ? 0 : state.shapes.length, added, refined, warnings };
+  }
+
+  function pointsOf(last, o) {
+    const k = last.proposal.objects.indexOf(o);
+    const c = last.cloud;
+    const pts = [];
+    for (let i = 0; i < c.n; i++) if (last.proposal.label[i] === k) pts.push({ x: c.x[i], y: c.y[i], z: c.z[i] });
+    return pts;
+  }
+
   // ---------- pose from a list of known points ----------
   /**
    * body: { target: 'projector' | 'webcam', points: [{ world: {x,y,z} | point: '<landmark name>',
@@ -725,6 +887,13 @@ function createCalibrator(store, io) {
     fit,
     scanMesh,
     solvePoints,
+    automap,
+    automapPicture,
+    automapApply,
+    automapProposal: () => {
+      const { label, ...rest } = needAutomap().proposal;
+      return { source: automapLast.source, camera: automapLast.camera, poses: automapLast.poses, ...(automapLast.selfCalibration ? { selfCalibration: automapLast.selfCalibration } : {}), ...rest };
+    },
     get running() {
       return running;
     },

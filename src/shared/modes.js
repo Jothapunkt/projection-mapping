@@ -23,6 +23,11 @@
       budget: true,
     },
     {
+      id: 'automap',
+      label: 'Automap (one-shot 3D)',
+      summary: 'One Gray-code scan builds the 3D model in code: webcam and projector poses from the scan itself, then floor, walls and objects are segmented and each object gets a fitted box or cylinder. The agent only names the objects and approves; a few minutes. Simple shapes only.',
+    },
+    {
       id: 'projector-space',
       label: 'Projector space (2D, fast)',
       summary: 'One Gray-code scan, then the surfaces are found in the camera image and carried over to projector pixels: a pixel-exact outline per surface, content mapped onto it. No 3D model, no pose solving; about a minute. Not for effects that need depth (shadows, parallax).',
