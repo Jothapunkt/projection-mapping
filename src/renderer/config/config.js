@@ -135,7 +135,14 @@ function renderOutputPanel() {
     field('Test pattern', input('checkbox', () => state.settings.testPattern, (v) => pm.call('patchSettings', { testPattern: v }))),
     field('Edges', input('checkbox', () => state.settings.showEdges, (v) => pm.call('patchSettings', { showEdges: v }))),
     field('Blackout', input('checkbox', () => state.settings.blackout, (v) => pm.call('patchSettings', { blackout: v }))),
-    field('Background', input('color', () => state.settings.background, (v) => pm.call('patchSettings', { background: v })))
+    field('Background', input('color', () => state.settings.background, (v) => pm.call('patchSettings', { background: v }))),
+    h('h3', {}, 'Touch-up (warp)'),
+    h('div', { class: 'muted small' }, 'Drag the corners or a grid of the image directly on the projector. Works on top of every mapping mode.'),
+    field('Edit', input('checkbox', () => state.settings.warpEdit, (v) => pm.call('patchSettings', { warpEdit: v }), { title: 'Show the points on the projector; drag them with the mouse, or click one and use the arrow keys' })),
+    field('Grid', select([['1', 'Corner pin (4 points)'], ['2', '2×2 mesh'], ['3', '3×3 mesh'], ['4', '4×4 mesh'], ['6', '6×6 mesh'], ['8', '8×8 mesh']],
+      () => String(state.warp?.cols ?? 1), (v) => pm.call('setWarp', { cols: +v, rows: +v }))),
+    field('Active', input('checkbox', () => !!state.warp?.enabled, (v) => pm.call('setWarp', { enabled: v }))),
+    h('div', { class: 'row' }, h('button', { onclick: () => pm.call('setWarp', { ...globalThis.PMWarp.identity(state.warp?.cols || 1, state.warp?.rows || 1) }) }, 'Reset warp'))
   );
 }
 

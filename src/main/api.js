@@ -171,6 +171,43 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     return mapping();
   });
 
+  // Output warp / touch-up (see docs/API.md, "Touch-up")
+  const WARP = require('../shared/warp');
+  const warpInfo = async () => {
+    const w = store.get().warp;
+    const size = await services.outputSize().catch(() => null);
+    return { warp: w, active: WARP.active(w), editing: store.get().settings.warpEdit, output: size };
+  };
+  route('GET', '/api/warp', () => warpInfo());
+  route('PUT', '/api/warp', async (req) => (store.setWarp(await readJson(req)), warpInfo()));
+  route('PATCH', '/api/warp', async (req) => (store.setWarp(await readJson(req)), warpInfo()));
+  route('DELETE', '/api/warp', async () => (store.setWarp(null), warpInfo()));
+  route('POST', '/api/warp/reset', async (req) => {
+    const b = await readJson(req);
+    const cur = store.get().warp;
+    store.setWarp(WARP.identity(Number(b.cols) || cur?.cols || 1, Number(b.rows) || cur?.rows || 1));
+    return warpInfo();
+  });
+  // Move control points: { moves: [{ point: k | [i, j] | 'tl'|'tr'|'bl'|'br', du, dv | dx, dy (output pixels) | u, v }] }
+  route('POST', '/api/warp/move', async (req) => {
+    const b = await readJson(req);
+    const w = JSON.parse(JSON.stringify(store.get().warp || WARP.identity(1, 1)));
+    const size = await services.outputSize().catch(() => ({ width: 1920, height: 1080 }));
+    for (const m of [].concat(b.moves || b)) {
+      const corner = { tl: [0, 0], tr: [w.cols, 0], bl: [0, w.rows], br: [w.cols, w.rows] }[m.point];
+      const ij = corner || (Array.isArray(m.point) ? m.point : null);
+      const k = ij ? ij[1] * (w.cols + 1) + ij[0] : Number(m.point);
+      if (!(k >= 0 && k < w.points.length)) throw httpError(400, `No warp point ${JSON.stringify(m.point)} (grid ${w.cols}x${w.rows}: points 0..${w.points.length - 1}, [i, j], tl, tr, bl, br)`);
+      const p = w.points[k];
+      if (m.u !== undefined) p[0] = Number(m.u);
+      if (m.v !== undefined) p[1] = Number(m.v);
+      p[0] += (Number(m.du) || 0) + (Number(m.dx) || 0) / size.width;
+      p[1] += (Number(m.dv) || 0) + (Number(m.dy) || 0) / size.height;
+    }
+    store.setWarp({ ...w, enabled: true });
+    return warpInfo();
+  });
+
   // Output settings (test pattern, blackout, edges, background)
   route('GET', '/api/settings', () => store.get().settings);
   route('PATCH', '/api/settings', async (req) => store.patchSettings(await readJson(req)));

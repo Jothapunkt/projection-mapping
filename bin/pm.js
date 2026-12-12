@@ -57,6 +57,14 @@ Groups, solo, masks, templates
                                      Build a shelf (sides, top, bottom, boards, dividers, back) as a group
   add panel id=sign size.x=0.4 size.y=0.3   Flat panel (one face, "front" = +Z)
 
+Touch-up: output warp (corner pin / mesh), on top of any mapping mode
+  warp                               Show the warp (grid, points, active, editing)
+  warp edit on|off                   Drag points on the projector with the mouse (arrows, Tab, Esc)
+  warp grid <cols>x<rows>            1x1 = corner pin; 2x2 ... 16x16 = mesh warp (keeps the current shape)
+  warp move <point> [dx=PX dy=PX | du= dv= | u= v=] ...
+                                     Move points: tl, tr, bl, br, index, or i,j; e.g. warp move tl dx=-4 dy=2
+  warp on | warp off | warp reset    Enable / disable (keeps points) / back to no distortion
+
 Projector and output
   projector                          Print projector pose and lens
   look-at <x> <y> <z>                Point the projector at a world position (keeps roll)
@@ -816,6 +824,45 @@ const commands = {
     if (opts.json) out(r);
     else printDeviation(r);
     if (opts.image) out(await saveImage('/api/reconstruct/image', opts.image === true ? path.join('captures', `deviation-${stamp()}.png`) : opts.image, 'png', imgQuery()));
+  },
+  warp: async ([sub, ...args]) => {
+    const show = (r) => {
+      if (opts.json) return out(r);
+      if (!r.warp) return out(`No warp${r.editing ? ' (editing on the projector)' : ''}. "pm warp edit on" to drag the corners on the projector.`);
+      const w = r.warp;
+      const px = (p) => (r.output ? `${Math.round(p[0] * r.output.width)},${Math.round(p[1] * r.output.height)}` : `${p[0]},${p[1]}`);
+      const rows = [];
+      for (let j = 0; j <= w.rows; j++) rows.push('  ' + w.points.slice(j * (w.cols + 1), (j + 1) * (w.cols + 1)).map(px).join('  '));
+      out([`Warp ${w.cols}x${w.rows} ${w.enabled ? (r.active ? 'active' : 'enabled, no distortion') : 'disabled'}${r.editing ? ', editing on the projector' : ''}${r.output ? ` (output pixels of ${r.output.width}x${r.output.height})` : ''}:`, ...rows].join('\n'));
+    };
+    if (!sub) return show(await api('GET', '/api/warp'));
+    if (sub === 'edit') {
+      await api('PATCH', '/api/settings', { warpEdit: onOff(args[0] || 'on') });
+      return show(await api('GET', '/api/warp'));
+    }
+    if (sub === 'on' || sub === 'off') return show(await api('PATCH', '/api/warp', { enabled: sub === 'on' }));
+    if (sub === 'reset') return show(await api('POST', '/api/warp/reset', {}));
+    if (sub === 'rm') return show(await api('DELETE', '/api/warp'));
+    if (sub === 'grid') {
+      const m = /^(\d+)x(\d+)$/.exec(args[0] || '');
+      if (!m) throw new Error('Usage: warp grid <cols>x<rows>, e.g. warp grid 1x1 (corner pin) or 4x4');
+      return show(await api('PATCH', '/api/warp', { cols: +m[1], rows: +m[2] }));
+    }
+    if (sub === 'move') {
+      const moves = [];
+      let cur = null;
+      for (const a of args) {
+        if (a.includes('=')) {
+          if (!cur) throw new Error('Name the point first: warp move tl dx=-4');
+          Object.assign(cur, kvPatch([a]));
+        } else {
+          cur = { point: /^\d+,\d+$/.test(a) ? a.split(',').map(Number) : /^\d+$/.test(a) ? +a : a };
+          moves.push(cur);
+        }
+      }
+      return show(await api('POST', '/api/warp/move', { moves }));
+    }
+    throw new Error('Usage: warp [edit on|off | grid CxR | move ... | on | off | reset]');
   },
   lens: async ([sub]) => {
     const camera = opts.camera || 'main';

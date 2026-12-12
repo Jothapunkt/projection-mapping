@@ -6,8 +6,8 @@ started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`
 
 ## Mapping mode
 
-How the scene is mapped: `max-effort` (full 3D model, default) or `fast-agent` (the 3D workflow with a
-time and round budget). Stored in the scene as `mapping: { mode, budget: { minutes, rounds } }`,
+How the scene is mapped: `max-effort` (full 3D model, default), `fast-agent` (the 3D workflow with a
+time and round budget) or `manual` (corner pin / mesh warp by hand, see "Touch-up"). Stored in the scene as `mapping: { mode, budget: { minutes, rounds } }`,
 so it is saved with workspaces. Agents read it before a run and follow AGENTS.md, "Mode: <id>".
 
 | Method | Path | Body | Returns |
@@ -17,6 +17,23 @@ so it is saved with workspaces. Agents read it before a run and follow AGENTS.md
 | POST | `/api/mapping/run` | `{ "action": "start" }` or `{ "action": "stop" }` | start: the same, with `run: { startedAt, elapsedMinutes, remainingMinutes, overBudget }`; stop: `{ stopped, elapsedMinutes }` |
 
 `budget` is only reported for modes that have one. The run timer lives in the app (not saved).
+
+## Touch-up (output warp)
+
+A grid of control points that moves parts of the rendered image (corner pin for 1x1, mesh warp for
+larger grids), applied after everything else. Stored as `warp: { enabled, cols, rows, points }` with
+`(cols+1)*(rows+1)` points `[x, y]` row by row from the top left, in output coordinates 0..1 (point
+(i, j) is where the image's grid corner (i/cols, j/rows) ends up); `null` = none. Calibration dots and
+scans are drawn over the warp, so they measure the unwarped projector. `settings.warpEdit` shows the
+points on the projector for dragging (mouse, arrow keys).
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/warp` | | `{ warp, active, editing, output: { width, height } }` |
+| PUT / PATCH | `/api/warp` | partial warp; `cols`/`rows` without `points` resamples the current warp onto the new grid | the same |
+| DELETE | `/api/warp` | | removes it |
+| POST | `/api/warp/reset` | `{ cols?, rows? }` | an undistorted grid |
+| POST | `/api/warp/move` | `{ moves: [{ point: index \| [i, j] \| "tl" \| "tr" \| "bl" \| "br", dx, dy (output pixels) \| du, dv \| u, v }] }` | the same; one undo step |
 
 ## Scene
 

@@ -8,6 +8,7 @@ const { EventEmitter } = require('events');
 
 const GEOMETRY = require('../shared/geometry');
 const MODES = require('../shared/modes');
+const WARP = require('../shared/warp');
 
 const CUBOID_FACES = GEOMETRY.FACES.cuboid;
 const CYLINDER_FACES = GEOMETRY.FACES.cylinder;
@@ -277,6 +278,8 @@ function normalizeSettings(s) {
     blackout: !!s.blackout,
     // Show the calibration dot grid (state.calibration.dots) full screen instead of the scene.
     dots: !!s.dots,
+    // Show the warp's control points on the projector and let the mouse / arrow keys move them.
+    warpEdit: !!s.warpEdit,
     // Light only this shape or group (white), everything else black. null = off.
     solo: typeof s.solo === 'string' && s.solo ? s.solo : null,
     background: color(s.background, '#000000'),
@@ -405,6 +408,8 @@ function normalizeState(s) {
     settings: normalizeSettings(s.settings),
     calibration: normalizeCalibration(s.calibration),
     mapping: normalizeMapping(s.mapping),
+    // Output warp (touch-up): moves parts of the rendered image, see src/shared/warp.js. null = none.
+    warp: WARP.normalize(s.warp),
     groups,
     shapes,
     html: htmlSourceList(s.html),
@@ -565,6 +570,17 @@ class SceneStore extends EventEmitter {
     if (!isObj(patch)) throw httpError(400, 'Body must be a JSON object');
     if (patch.mode !== undefined && !MODES.byId(patch.mode)) throw httpError(400, `Unknown mapping mode "${patch.mode}". Modes: ${MODES.MODES.map((m) => m.id).join(', ')}`);
     return this._commit({ ...this.state, mapping: deepMerge(this.state.mapping, patch) }).mapping;
+  }
+
+  /** Replace or change the output warp. patch: { enabled, cols, rows, points } or null to remove it. */
+  setWarp(warp) {
+    if (warp === null) return this._commit({ ...this.state, warp: null }).warp;
+    if (!isObj(warp)) throw httpError(400, 'Body must be a warp object or null');
+    const cur = this.state.warp;
+    let next = { ...(cur || WARP.identity(1, 1)), ...warp };
+    // A new grid size without points: keep the current warp, resampled onto the new grid.
+    if ((warp.cols !== undefined || warp.rows !== undefined) && !warp.points) next = { ...WARP.resample(cur, Math.round(num(next.cols, 1)), Math.round(num(next.rows, 1))), enabled: next.enabled };
+    return this._commit({ ...this.state, warp: next }).warp;
   }
 
   patchSettings(patch) {

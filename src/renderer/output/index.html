@@ -6,7 +6,9 @@
   <style>
     html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
     canvas { display: block; width: 100vw; height: 100vh; }
-    #draw { position: fixed; inset: 0; display: none; }
+    #warpui { position: fixed; inset: 0; display: none; cursor: crosshair; }
+    body.warp-edit { cursor: default; }
+    #draw { position: fixed; inset: 0; display: none; pointer-events: none; }
     #calib { position: fixed; inset: 0; display: none; }
     #hint { position: fixed; left: 12px; bottom: 10px; color: #666; font: 12px sans-serif; transition: opacity 1s; }
     #toast {
@@ -16,12 +18,14 @@
     }
   </style>
   <script src="../../shared/geometry.js"></script>
+  <script src="../../shared/warp.js"></script>
   <script type="importmap">
     { "imports": { "three": "../../../node_modules/three/build/three.module.js" } }
   </script>
 </head>
 <body>
   <canvas id="c"></canvas>
+  <canvas id="warpui"></canvas>
   <canvas id="draw"></canvas>
   <canvas id="calib"></canvas>
   <div id="hint">Output window · F1–F3 move to monitor 1–3 · F11 toggles fullscreen</div>

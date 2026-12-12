@@ -675,6 +675,7 @@ const services = {
   },
   calibrator,
   lens: lensCalibrator,
+  outputSize: () => requestRenderer(outputWin, 'calib:size', {}),
   // Lock (or release) the main webcam's exposure, white balance and focus until changed again.
   lockWebcam: (lock) => requestRenderer(configWin, 'webcam:lock', { lock: !!lock, sticky: true }),
   overlay: overlayService,
@@ -710,7 +711,7 @@ const services = {
 };
 
 // Methods the config window may call over IPC.
-const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchMapping', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
+const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchMapping', 'setWarp', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
 
 ipcMain.handle('pm:info', () => ({
   apiBase: `http://${OPTS.host === '0.0.0.0' ? '127.0.0.1' : OPTS.host}:${OPTS.port}`,

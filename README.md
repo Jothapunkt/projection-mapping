@@ -37,6 +37,11 @@ saved with the workspace, and agents read it (`pm mode`) before a run and follow
 |---|---|
 | Max effort | Full 3D model of every object, calibrated and measured to millimeters. Most accurate, slow. |
 | Fast agent | The same tools with simple shapes and a fixed time / round budget (set next to the dropdown); then the agent hands over what is left. |
+| Manual | Drag the corners (corner pin) or a grid of the image directly on the projector. |
+
+**Touch-up** (Output panel, "Touch-up (warp)", or `pm warp edit on`) works on top of every mode: the
+image's control points appear on the projector; drag them with the mouse, or click one and use the
+arrow keys (Shift = 10 px, Alt = 0.2 px, Tab = next point, R = reset, Esc = done).
 
 Every mode benefits from a one-time **webcam lens calibration** with a printed checkerboard
 (`pm lens capture`, `pm lens solve`; see AGENTS.md, "Lens calibration"): afterwards the app works on
