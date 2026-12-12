@@ -351,11 +351,16 @@ function patternTexture(shapeId, face, faceIndex, aspect) {
 // ---------------------------------------------------------------------------------------------
 // Face material: unlit, exact colors, with stretch / cover / contain image fitting.
 // ---------------------------------------------------------------------------------------------
+// Projector-space surfaces (uProjective) take their texture coordinates from a homography of the
+// output position instead of the mesh's uvs; the division happens per fragment so it stays exact.
 const VERT = /* glsl */ `
   uniform mat3 uUvTransform;
-  varying vec2 vUv;
+  uniform bool uProjective;
+  uniform mat3 uHomography;
+  varying vec3 vUvH;
   void main() {
-    vUv = (uUvTransform * vec3(uv, 1.0)).xy;
+    vec3 base = uProjective ? uHomography * vec3(position.xy, 1.0) : vec3(uv, 1.0);
+    vUvH = uUvTransform * base;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }`;
 const FRAG = /* glsl */ `
@@ -366,12 +371,16 @@ const FRAG = /* glsl */ `
   uniform float uBrightness;
   uniform vec4 uRegion; // part of the image on this face: x, y (from the bottom left), width, height
   uniform bool uHtml;   // HTML frame: BGRA, top row first, premultiplied alpha over the face color
-  varying vec2 vUv;
+  uniform bool uProjective;
+  varying vec3 vUvH;
   void main() {
+    vec2 vUv = vUvH.xy / vUvH.z;
     vec3 c = uColor;
     if (uHasMap) {
       bool outside = vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0;
-      vec2 st = uRegion.xy + clamp(vUv, 0.0, 1.0) * uRegion.zw;
+      // Surfaces: parts of the outline beyond the content corners repeat the content, dimmed.
+      vec2 inUv = uProjective && outside ? fract(vUv) : clamp(vUv, 0.0, 1.0);
+      vec2 st = uRegion.xy + inUv * uRegion.zw;
       if (uHtml) {
         vec4 t = texture2D(uMap, vec2(st.x, 1.0 - st.y)).bgra;
         c = t.rgb + uColor * (1.0 - t.a);
@@ -379,6 +388,7 @@ const FRAG = /* glsl */ `
         c = texture2D(uMap, st).rgb;
       }
       if (uContain && outside) c = vec3(0.0);
+      else if (uProjective && outside) c *= 0.5;
     }
     gl_FragColor = vec4(c * uBrightness, 1.0);
   }`;
@@ -405,6 +415,8 @@ function makeFaceMaterial(shape, face, faceIndex, settings, media, mesh = null) 
     uUvTransform: { value: new THREE.Matrix3() },
     uRegion: { value: new THREE.Vector4(0, 0, 1, 1) },
     uHtml: { value: false },
+    uProjective: { value: false },
+    uHomography: { value: new THREE.Matrix3() },
   };
   const solo = settings.solo;
   if (shape.mask) {
@@ -515,6 +527,70 @@ export function disposeGroup(group) {
     if (o.geometry) o.geometry.dispose();
     if (o.material) [].concat(o.material).forEach((m) => m.dispose());
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Projector-space surfaces: 2D regions of the output image (0..1, y down), drawn with an
+// orthographic camera over the 3D scene. Content is mapped by the homography from the surface's
+// corners (TL, TR, BR, BL) to the image, or stretched over the outline's bounding box.
+// ---------------------------------------------------------------------------------------------
+/** Homography that maps the unit square (0,0),(1,0),(1,1),(0,1) to the quad q (TL, TR, BR, BL). */
+function squareToQuad(q) {
+  const [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = q;
+  const dx1 = x1 - x2;
+  const dx2 = x3 - x2;
+  const dy1 = y1 - y2;
+  const dy2 = y3 - y2;
+  const sx = x0 - x1 + x2 - x3;
+  const sy = y0 - y1 + y2 - y3;
+  let g = 0;
+  let h = 0;
+  if (Math.abs(sx) > 1e-12 || Math.abs(sy) > 1e-12) {
+    const den = dx1 * dy2 - dx2 * dy1;
+    g = (sx * dy2 - dx2 * sy) / den;
+    h = (dx1 * sy - sx * dy1) / den;
+  }
+  return new THREE.Matrix3().set(x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1);
+}
+
+/** Group of surface meshes for an orthographic camera over 0..1 (x right, y down). */
+export function buildSurfaces(state, media, { outlines = false, aspect = 16 / 9 } = {}) {
+  const group = new THREE.Group();
+  (state.surfaces || []).forEach((su, index) => {
+    if (!su.visible || su.outline.length < 3) return;
+    const shape2 = new THREE.Shape(su.outline.map(([x, y]) => new THREE.Vector2(x, y)));
+    const geom = new THREE.ShapeGeometry(shape2);
+    let corners = su.corners;
+    if (!corners) {
+      const xs = su.outline.map((p) => p[0]);
+      const ys = su.outline.map((p) => p[1]);
+      const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+      corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    }
+    // Content aspect from the corners (output pixels), for cover / contain.
+    const W = aspect;
+    const len = (a, b) => Math.hypot((b[0] - a[0]) * W, b[1] - a[1]);
+    const aw = (len(corners[0], corners[1]) + len(corners[3], corners[2])) / 2;
+    const ah = (len(corners[0], corners[3]) + len(corners[1], corners[2])) / 2;
+    const fake = { id: su.id, type: 'panel', size: { x: aw || 1, y: ah || 1 }, faces: { front: su.face }, mask: su.mask, group: undefined };
+    const mat = makeFaceMaterial(fake, 'front', index, state.settings, media);
+    mat.side = THREE.DoubleSide;
+    // position (output, y down) -> square (u right, t down) -> texture uv (v up).
+    const toSquare = squareToQuad(corners).invert();
+    const flip = new THREE.Matrix3().set(1, 0, 0, 0, -1, 1, 0, 0, 1);
+    mat.uniforms.uProjective.value = true;
+    mat.uniforms.uHomography.value = flip.multiply(toSquare);
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.name = `surface:${su.id}`;
+    mesh.renderOrder = index;
+    if (outlines || ((state.settings.showEdges || state.settings.testPattern) && !state.settings.solo)) {
+      const pts = su.outline.map(([x, y]) => new THREE.Vector3(x, y, 0));
+      const line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0xffffff }));
+      mesh.add(line);
+    }
+    group.add(mesh);
+  });
+  return group;
 }
 
 /** Apply the projector pose and lens to a PerspectiveCamera. */

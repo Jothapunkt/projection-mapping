@@ -23,6 +23,11 @@
       budget: true,
     },
     {
+      id: 'projector-space',
+      label: 'Projector space (2D, fast)',
+      summary: 'One Gray-code scan, then the surfaces are found in the camera image and carried over to projector pixels: a pixel-exact outline per surface, content mapped onto it. No 3D model, no pose solving; about a minute. Not for effects that need depth (shadows, parallax).',
+    },
+    {
       id: 'manual',
       label: 'Manual (drag on the projector)',
       summary: 'No automatic mapping: drag the corners (corner pin) or a mesh grid of the image directly on the projector until it sits on the objects. Seconds per fix, no camera needed. The warp also works as a final touch-up on top of every other mode.',

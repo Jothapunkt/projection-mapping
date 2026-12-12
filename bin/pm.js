@@ -57,6 +57,20 @@ Groups, solo, masks, templates
                                      Build a shelf (sides, top, bottom, boards, dividers, back) as a group
   add panel id=sign size.x=0.4 size.y=0.3   Flat panel (one face, "front" = +Z)
 
+Projector-space surfaces (mode projector-space: 2D regions of the projector image, no 3D model)
+  surfaces                           List surfaces: id, name, content, camera centroid/bbox, area, planarity
+  surfaces detect [--color 40] [--min-area 0.004] [--crease 0.22] [--keep] [--image FILE]
+                                     Find the surfaces in the last scan (pm scan first) and replace the
+                                     list (--keep adds); --image saves the camera image with numbered surfaces
+  surfaces image [FILE]              That image again (numbers = position in the list, 1-based)
+  surfaces at <x>,<y> [--image-width W]   Which surface is at a camera pixel
+  surfaces add <id> <x,y> <x,y> <x,y> [...] [--image-width W]
+                                     New surface from a polygon in the camera image (4 points = content corners)
+  surfaces rename <id> <new> | surfaces rm <id ...|all> | surfaces merge <id> <id> [...]
+  surfaces face <id|all> <color #rrggbb | media FILE | html SOURCE | off> [fit=cover rotation=90 ...]
+  surfaces edit <id> | surfaces edit off   Drag the outline (round) and content corners (square) on the projector
+  surfaces mask <id> on|off | surfaces hide|show <id>
+
 Touch-up: output warp (corner pin / mesh), on top of any mapping mode
   warp                               Show the warp (grid, points, active, editing)
   warp edit on|off                   Drag points on the projector with the mouse (arrows, Tab, Esc)
@@ -819,6 +833,83 @@ const commands = {
     else printDeviation(r);
     if (opts.image) out(await saveImage('/api/reconstruct/image', opts.image === true ? path.join('captures', `deviation-${stamp()}.png`) : opts.image, 'png', imgQuery()));
   },
+  surfaces: async ([sub, ...args]) => {
+    const enc = (id) => encodeURIComponent(id);
+    const content = (f) => (f.kind === 'color' ? f.color : f.kind === 'media' ? `media ${f.media}` : f.kind === 'html' ? `html ${f.html}` : 'off');
+    const list = (rows) => {
+      if (opts.json) return out(rows);
+      if (!rows.length) return out('No surfaces. pm scan, then pm surfaces detect.');
+      out(rows.map((su, k) => {
+        const src = su.source || {};
+        return `${String(k + 1).padStart(2)} ${su.id.padEnd(14)} ${(su.name || '').padEnd(10)} ${content(su.face).padEnd(16)} ${su.visible ? '' : '(hidden) '}${su.mask ? '(mask) ' : ''}${src.centroid ? `camera ${src.centroid.join(',')} bbox ${src.bbox.join(',')} ${src.areaPct}%${src.planarRmsPx !== null && src.planarRmsPx !== undefined ? ` planar ${src.planarRmsPx}px` : ''}` : ''}${su.corners ? '' : ' (no corners)'}`;
+      }).join('\n'));
+    };
+    const saveB64 = (b64, f) => {
+      fs.mkdirSync(path.dirname(path.resolve(f)), { recursive: true });
+      fs.writeFileSync(f, Buffer.from(b64, 'base64'));
+      return path.resolve(f);
+    };
+    const pt = (a) => {
+      const m = /^(-?[\d.]+),(-?[\d.]+)$/.exec(a || '');
+      if (!m) throw new Error(`Expected <x>,<y>, got "${a}"`);
+      return [+m[1], +m[2]];
+    };
+    if (!sub) return list(await api('GET', '/api/surfaces'));
+    if (sub === 'detect') {
+      const body = { replace: !opts.keep, image: !!opts.image };
+      if (opts.color) body.color = +opts.color;
+      if (opts['min-area']) body.minArea = +opts['min-area'];
+      if (opts.crease) body.crease = +opts.crease;
+      if (opts['depth-jump']) body.depthJump = +opts['depth-jump'];
+      if (opts.step) body.step = +opts.step;
+      const r = await api('POST', '/api/surfaces/detect', body);
+      if (opts.json) return out(r);
+      out(`Found ${r.surfaces.length} surfaces in ${r.seconds} s.`);
+      list(await api('GET', '/api/surfaces'));
+      if (r.image) out(`  image ${saveB64(r.image, opts.image === true ? path.join('captures', `surfaces-${stamp()}.png`) : opts.image)}`);
+      return;
+    }
+    if (sub === 'image') {
+      const f = args[0] || path.join('captures', `surfaces-${stamp()}.png`);
+      return out(await saveImage('/api/surfaces/image', f, 'png', imgQuery()));
+    }
+    if (sub === 'at') {
+      const [x, y] = pt(args[0]);
+      return out(await api('POST', '/api/surfaces/at', { x, y, ...(opts['image-width'] ? { imageWidth: +opts['image-width'] } : {}) }));
+    }
+    if (sub === 'add') {
+      const [id, ...pts] = args;
+      const r = await api('POST', '/api/surfaces', { id, polygon: pts.map(pt), ...(opts['image-width'] ? { imageWidth: +opts['image-width'] } : {}) });
+      return out(`Added ${r.id}: ${r.points} outline points${r.corners ? ', content corners from the 4 points' : ''}.`);
+    }
+    if (sub === 'rename') return out(`Renamed to ${(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { id: args[1] })).id}.`);
+    if (sub === 'rm') return out(await api('DELETE', args[0] === 'all' ? '/api/surfaces' : `/api/surfaces?ids=${args.map(enc).join(',')}`));
+    if (sub === 'merge') {
+      const r = await api('POST', '/api/surfaces/merge', { ids: args });
+      return out(`Merged ${r.merged.join(', ')} into ${r.into}.`);
+    }
+    if (sub === 'face') {
+      const [id, kind, value, ...kv] = args;
+      const face = { kind };
+      if (kind === 'color') face.color = value;
+      else if (kind === 'media') face.media = value;
+      else if (kind === 'html') face.html = value;
+      else if (kind !== 'off') throw new Error('Kind must be color, media, html or off');
+      else if (value) kv.unshift(value);
+      Object.assign(face, regionKv(kvPatch(kv)));
+      const ids = id === 'all' ? (await api('GET', '/api/surfaces')).map((x) => x.id) : id.split(',');
+      for (const x of ids) await api('PATCH', `/api/surfaces/${enc(x)}`, { face });
+      return out(`Content set on ${ids.join(', ')}.`);
+    }
+    if (sub === 'edit') {
+      const id = args[0];
+      await api('PATCH', '/api/settings', { surfaceEdit: !id || id === 'off' ? null : id, ...(id && id !== 'off' ? { warpEdit: false } : {}) });
+      return out(!id || id === 'off' ? 'Surface editing off.' : `Editing ${id} on the projector: drag the round points (outline) and squares (content corners); Esc when done.`);
+    }
+    if (sub === 'mask') return out(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { mask: onOff(args[1] || 'on') }));
+    if (sub === 'hide' || sub === 'show') return out(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { visible: sub === 'show' }));
+    throw new Error('Usage: surfaces [detect | image | at | add | rename | rm | merge | face | edit | mask | hide | show]');
+  },
   warp: async ([sub, ...args]) => {
     const show = (r) => {
       if (opts.json) return out(r);
@@ -831,7 +922,8 @@ const commands = {
     };
     if (!sub) return show(await api('GET', '/api/warp'));
     if (sub === 'edit') {
-      await api('PATCH', '/api/settings', { warpEdit: onOff(args[0] || 'on') });
+      const on = onOff(args[0] || 'on');
+      await api('PATCH', '/api/settings', { warpEdit: on, ...(on ? { surfaceEdit: null } : {}) });
       return show(await api('GET', '/api/warp'));
     }
     if (sub === 'on' || sub === 'off') return show(await api('PATCH', '/api/warp', { enabled: sub === 'on' }));

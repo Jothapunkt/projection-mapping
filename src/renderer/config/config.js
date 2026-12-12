@@ -138,7 +138,7 @@ function renderOutputPanel() {
     field('Background', input('color', () => state.settings.background, (v) => pm.call('patchSettings', { background: v }))),
     h('h3', {}, 'Touch-up (warp)'),
     h('div', { class: 'muted small' }, 'Drag the corners or a grid of the image directly on the projector. Works on top of every mapping mode.'),
-    field('Edit', input('checkbox', () => state.settings.warpEdit, (v) => pm.call('patchSettings', { warpEdit: v }), { title: 'Show the points on the projector; drag them with the mouse, or click one and use the arrow keys' })),
+    field('Edit', input('checkbox', () => state.settings.warpEdit, (v) => pm.call('patchSettings', { warpEdit: v, ...(v ? { surfaceEdit: null } : {}) }), { title: 'Show the points on the projector; drag them with the mouse, or click one and use the arrow keys' })),
     field('Grid', select([['1', 'Corner pin (4 points)'], ['2', '2×2 mesh'], ['3', '3×3 mesh'], ['4', '4×4 mesh'], ['6', '6×6 mesh'], ['8', '8×8 mesh']],
       () => String(state.warp?.cols ?? 1), (v) => pm.call('setWarp', { cols: +v, rows: +v }))),
     field('Active', input('checkbox', () => !!state.warp?.enabled, (v) => pm.call('setWarp', { enabled: v }))),
@@ -293,6 +293,32 @@ function renderInspector() {
   ].flat(Infinity).filter((x) => x != null));
 }
 
+// Projector-space surfaces: 2D regions of the projector image (mode "projector-space").
+function renderSurfaces() {
+  const list = state.surfaces || [];
+  const media = mediaList.filter((m) => !isModel(m) && !isHtml(m));
+  const set = (id, patch) => pm.call('patchSurface', id, patch);
+  $('surfaceList').replaceChildren(
+    ...(list.length ? list.map((su) => {
+      const f = () => (state.surfaces || []).find((x) => x.id === su.id)?.face || su.face;
+      const kind = su.face.kind;
+      return h('div', { class: 'face' },
+        h('div', { class: 'face-title' },
+          h('span', {}, su.id, su.name ? h('span', { class: 'muted small' }, ` ${su.name}`) : ''),
+          h('span', { class: 'row' },
+            h('button', { class: state.settings.surfaceEdit === su.id ? 'active' : '', title: 'Drag its outline and content corners on the projector', onclick: () => pm.call('patchSettings', { surfaceEdit: state.settings.surfaceEdit === su.id ? null : su.id, warpEdit: false }) }, 'Edit'),
+            h('button', { class: 'danger', title: 'Remove', onclick: () => pm.call('removeSurfaces', [su.id]) }, '×'))),
+        h('div', { class: 'row' },
+          select([['color', 'Color'], ['media', 'Media'], ['html', 'HTML'], ['off', 'Off']], () => f().kind, (v) => set(su.id, { face: { kind: v } })),
+          kind === 'color' ? input('color', () => f().color, (v) => set(su.id, { face: { color: v } })) : '',
+          kind === 'media' ? select([['', '—'], ...media.map((m) => [m.name, m.name])], () => f().media || '', (v) => set(su.id, { face: { media: v } })) : '',
+          kind === 'html' ? select([['', '—'], ...(state.html || []).map((x) => [x.id, x.id])], () => f().html || '', (v) => set(su.id, { face: { html: v } })) : '',
+          kind === 'media' || kind === 'html' ? select([['stretch', 'Stretch'], ['cover', 'Cover'], ['contain', 'Contain']], () => f().fit, (v) => set(su.id, { face: { fit: v } })) : '',
+          h('label', { class: 'small' }, input('checkbox', () => (state.surfaces || []).find((x) => x.id === su.id)?.visible, (v) => set(su.id, { visible: v })), ' visible')));
+    }) : [h('p', { class: 'muted small' }, 'None. In projector-space mode: pm scan, then pm surfaces detect.')])
+  );
+}
+
 function renderMedia() {
   $('mediaList').replaceChildren(
     ...mediaList.map((m) => {
@@ -347,7 +373,7 @@ function render() {
     state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible, x.group, x.mask]),
     (state.groups || []).map((g) => g.id), state.settings.solo, state.html,
     calibCamera, state.calibration.cameras.map((c) => [c.id, c.landmarks.map((l) => l.point)]), cameraDeviceOptions.length,
-    state.mapping.mode, !!state.calibration.lens, state.calibration.cameras.map((c) => !!c.lens),
+    state.mapping.mode, (state.surfaces || []).map((x) => [x.id, x.face.kind]), state.settings.surfaceEdit, !!state.calibration.lens, state.calibration.cameras.map((c) => !!c.lens),
   ]);
   renderShapeList();
   if (key !== structureKey) {
@@ -360,6 +386,7 @@ function render() {
     renderInspector();
     renderMedia();
     renderHtmlSources();
+    renderSurfaces();
   } else {
     refreshBindings();
   }

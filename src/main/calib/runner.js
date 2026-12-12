@@ -407,6 +407,114 @@ function createCalibrator(store, io) {
     return img.encodePNG(img.resize(G.scanImage(scan), maxWidth));
   }
 
+  // ---------- projector-space surfaces from the scan (no 3D model) ----------
+  const SF = require('./surfaces');
+  // Last detection: { grid, regions: Map(region key -> region) }. A surface knows its region by
+  // source.region, so renaming it keeps the link.
+  let surfaceSeg = null;
+  let regionCount = 0;
+  const regionOf = (su) => (surfaceSeg && su && su.source && surfaceSeg.regions.get(su.source.region)) || null;
+
+  function toSurface(r, extra = {}) {
+    const key = `r${++regionCount}`;
+    if (surfaceSeg) surfaceSeg.regions.set(key, r);
+    const W = scan.projWidth;
+    const H = scan.projHeight;
+    const uv = (p) => [Math.round((p[0] / W) * 1e5) / 1e5, Math.round((p[1] / H) * 1e5) / 1e5];
+    return {
+      ...extra,
+      outline: r.outline.map(uv),
+      ...(r.corners ? { corners: r.corners.map(uv) } : {}),
+      source: { region: key, camera: scan.camera, centroid: r.camera.centroid, bbox: r.camera.bbox, areaPct: r.camera.areaPct, planarRmsPx: r.planarRmsPx },
+    };
+  }
+
+  /**
+   * Find the surfaces in the last scan and store them. opts: { replace (default true), color,
+   * minArea, crease, depthJump, step, maxSurfaces, image }
+   */
+  function detectSurfaces(opts = {}) {
+    if (!scan) throw httpError(404, 'No scan yet. Run POST /api/scan (pm scan) first.');
+    const t0 = Date.now();
+    const seg = SF.segment(scan, opts);
+    if (!seg.regions.length) throw httpError(422, 'No surfaces found: is the scan mostly decoded (pm scan image)? Try --min-area 0.001.');
+    const before = new Set(opts.replace === false ? store.get().surfaces.map((x) => x.id) : []);
+    surfaceSeg = { grid: seg.grid, regions: new Map() };
+    const surfaces = store.addSurfaces(seg.regions.map((r) => toSurface(r)), { replace: opts.replace !== false });
+    const added = surfaces.filter((x) => !before.has(x.id));
+    const out = { surfaces: added.map(summary), seconds: (Date.now() - t0) / 1000 };
+    if (opts.image) out.image = surfacePicture({}).toString('base64');
+    return out;
+  }
+
+  function summary(su) {
+    return { id: su.id, name: su.name, points: su.outline.length, corners: !!su.corners, ...(su.source || {}) };
+  }
+
+  function needSeg() {
+    if (!scan || !surfaceSeg) throw httpError(404, 'No surface detection in this session. Run pm scan and pm surfaces detect first.');
+    return surfaceSeg;
+  }
+
+  /** Camera image with the current surfaces from the last detection colored and numbered (1 = first surface). */
+  function surfacePicture({ maxWidth = 0 } = {}) {
+    const seg = needSeg();
+    const list = store.get().surfaces.map(regionOf).filter(Boolean);
+    const im = SF.regionImage(scan, seg.grid, list, scan.white);
+    return img.encodePNG(img.resize(im, maxWidth));
+  }
+
+  /** New surface from a polygon in the camera image. body: { id, polygon: [[x, y], ...], imageWidth } */
+  function surfaceFromPolygon(body = {}) {
+    if (!scan) throw httpError(404, 'No scan yet. Run POST /api/scan (pm scan) first.');
+    const f = body.imageWidth ? scan.width / Number(body.imageWidth) : 1;
+    const poly = (body.polygon || []).map((p) => [p[0] * f, p[1] * f]);
+    if (poly.length < 3) throw httpError(400, 'polygon needs at least 3 points [[x, y], ...] in camera pixels');
+    if (!surfaceSeg) surfaceSeg = { grid: SF.segment(scan, { maxSurfaces: 0 }).grid, regions: new Map() };
+    const r = SF.regionFromPolygon(scan, surfaceSeg.grid, poly);
+    if (!r) throw httpError(422, 'Too few scanned pixels inside the polygon');
+    if (body.id && store.get().surfaces.some((x) => x.id === body.id)) throw httpError(409, `Surface "${body.id}" already exists`);
+    const [su] = store.addSurfaces([toSurface(r, { id: body.id, name: body.name || '' })]).slice(-1);
+    return summary(su);
+  }
+
+  /** Detected surface under a camera pixel. body: { x, y, imageWidth } */
+  function surfaceAt(body = {}) {
+    const seg = needSeg();
+    const f = body.imageWidth ? scan.width / Number(body.imageWidth) : 1;
+    const gx = Math.floor((body.x * f) / seg.grid.step);
+    const gy = Math.floor((body.y * f) / seg.grid.step);
+    const cell = gy * seg.grid.gw + gx;
+    for (const su of store.get().surfaces) {
+      const r = regionOf(su);
+      if (r && r.cells.includes(cell)) return summary(su);
+    }
+    throw httpError(404, `No detected surface at ${body.x},${body.y}`);
+  }
+
+  /** Merge surfaces into the first one. body: { ids: [...] } */
+  function mergeSurfaces(body = {}) {
+    const ids = [].concat(body.ids || []);
+    if (ids.length < 2) throw httpError(400, 'Give at least two surface ids');
+    needSeg();
+    for (const id of ids) {
+      if (!regionOf(store.getSurface(id))) throw httpError(422, `Surface "${id}" was not detected in this session; only detected surfaces can be merged`);
+    }
+    const cells = new Set(ids.flatMap((id) => regionOf(store.getSurface(id)).cells));
+    const r = SF.describeRegion(scan, surfaceSeg.grid, (i) => cells.has(i));
+    if (!r) throw httpError(422, 'Merge failed');
+    const first = store.getSurface(ids[0]);
+    const merged = toSurface(r);
+    // One undo step: the first surface takes the merged outline, the others go.
+    const list = store.get().surfaces.filter((x) => !ids.slice(1).includes(x.id)).map((x) => {
+      if (x.id !== ids[0]) return x;
+      const { corners, ...rest } = x;
+      return { ...rest, outline: merged.outline, ...(merged.corners ? { corners: merged.corners } : {}), source: merged.source };
+    });
+    const su = store.addSurfaces(list, { replace: true }).find((x) => x.id === ids[0]);
+    return { merged: ids, into: first.id, ...summary(su) };
+  }
+
   // ---------- 3D measurement: triangulated scan, deviation per shape, fitting, scanned meshes ----------
   let cloud = null;
 
@@ -604,6 +712,11 @@ function createCalibrator(store, io) {
     suggestColor,
     runScan,
     scanLookup,
+    detectSurfaces,
+    surfacePicture,
+    surfaceFromPolygon,
+    surfaceAt,
+    mergeSurfaces,
     scanPicture,
     reconstruct,
     deviationReport,
