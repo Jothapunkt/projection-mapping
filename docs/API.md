@@ -18,7 +18,11 @@ started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`
 | POST | `/api/shapes/:id/faces` | `{ "faces": "all" \| ["front","top"], "content": {face} }` | shape |
 | GET / PATCH | `/api/projector` | partial projector | projector |
 | POST | `/api/projector/look-at` | `{ x, y, z }` | projector (rotation updated, roll kept) |
-| GET / PATCH | `/api/settings` | `{ testPattern, showEdges, blackout, dots, background }` | settings |
+| GET / PATCH | `/api/settings` | `{ testPattern, showEdges, blackout, dots, solo, background }` | settings (`solo`: shape or group id lit white, all else black; `null` = off) |
+| GET / POST | `/api/groups` | POST `{ id, name, position, rotation, shapes: [ids] }` | groups / new group (listed shapes join and keep their world place) |
+| GET / PATCH / DELETE | `/api/groups/:id` | PATCH: partial group; DELETE `?deleteShapes=1` | group (moving it moves its shapes) |
+| POST | `/api/groups/:id/shapes` | `{ shapes: [ids] }` (`:id` = `none` to ungroup) | shapes join, keeping their world place |
+| POST | `/api/templates/shelf` | `{ id, width, height, depth, cols, rows, thickness, back, position, rotation }` | `{ group, created }`: a shelf of cuboid boards as a group, one undo step |
 | POST | `/api/batch` | `[ops]` or `{ "ops": [...], "calibrate": {options} }` | `{ applied, results, calibration?, state }` |
 
 PATCH merges objects, so `{"position":{"x":0.1}}` changes only x. `null` removes a key (it then
@@ -53,6 +57,11 @@ falls back to its default).
 }
 ```
 
+Shape `type` can also be `panel`: a flat rectangle (`size.x`, `size.y`) with one face, `front` (+Z).
+Any shape can have `"group": "<group id>"` (its position/rotation are then relative to the group) and
+`"mask": true` (always black, but hides what is behind it, like an occluder). The scene has a
+`groups` array: `[{ id, name, position, rotation }]`.
+
 Units: meters and degrees; Y up; rotation order YXZ. Projector `fov` is vertical; `lensShift` is a
 fraction of the image size. Face `kind`: `color`, `media` (falls back to `color` while loading or if
 missing) or `off` (black). `fit`: `stretch`, `cover` (crop) or `contain` (letterbox).
@@ -76,6 +85,9 @@ nothing is applied and the error names the operation.
   { "op": "calibration", "dots": { "cols": 32 } }
 ], "calibrate": { "apply": false } }
 ```
+
+Group operations in batches: `{ "op": "group", "id", "shapes": [...], "position"? }`, `{ "op": "joinGroup", "id", "shapes" }`,
+`{ "op": "leaveGroup", "shapes" }`, `{ "op": "removeGroup", "id", "deleteShapes"? }`. `patch` and `nudge` also work on group ids.
 
 With `"calibrate"` the app measures right after applying (same options and result as
 `POST /api/calibration/run`, default `apply: false`), so one call does "change, wait, capture, measure".

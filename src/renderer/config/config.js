@@ -162,6 +162,17 @@ function faceEditor(shape, face) {
   );
 }
 
+function groupFields(gid) {
+  const g = () => (state.groups || []).find((x) => x.id === gid) || { position: {}, rotation: {} };
+  return h('div', { class: 'face' },
+    h('div', { class: 'face-title' }, `Group ${g().name || gid} (moves all its shapes)`),
+    vecField('Position (m)', () => g().position, (v) => pm.call('patchGroup', gid, { position: v }), 0.005),
+    vecField('Rotation (°)', () => g().rotation, (v) => pm.call('patchGroup', gid, { rotation: v }), 0.5),
+    h('div', { class: 'row' },
+      h('button', { onclick: () => pm.call('patchSettings', { solo: state.settings.solo === gid ? null : gid }) }, state.settings.solo === gid ? 'Unsolo group' : 'Solo group'),
+      h('button', { onclick: () => pm.call('removeGroup', gid) }, 'Ungroup')));
+}
+
 function renderInspector() {
   const el = $('inspector');
   const s = selected();
@@ -173,7 +184,15 @@ function renderInspector() {
     field('Visible', input('checkbox', () => get().visible, (v) => set({ visible: v }))),
     vecField('Position (m)', () => get().position, (v) => set({ position: v }), 0.005),
     vecField('Rotation (°)', () => get().rotation, (v) => set({ rotation: v }), 0.5),
-    s.type === 'cuboid'
+    field('Mask', input('checkbox', () => get().mask, (v) => set({ mask: v || null }), { title: 'Always black, hides what is behind it' })),
+    field('Solo', input('checkbox', () => state.settings.solo === s.id, (v) => pm.call('patchSettings', { solo: v ? s.id : null }), { title: 'Light only this shape (white), everything else black' })),
+    field('Group', select([['', '— none —'], ...(state.groups || []).map((g) => [g.id, g.name || g.id])], () => get().group || '', (v) => pm.call('setShapesGroup', [s.id], v || null))),
+    get().group ? groupFields(get().group) : null,
+    s.type === 'panel'
+      ? field('Size (m)',
+          input('number', () => round(get().size.x), (v) => set({ size: { x: v } }), { step: 0.005, title: 'Width' }),
+          input('number', () => round(get().size.y), (v) => set({ size: { y: v } }), { step: 0.005, title: 'Height' }))
+      : s.type === 'cuboid'
       ? vecField('Size (m)', () => get().size, (v) => set({ size: v }), 0.005)
       : [
           field('Radius (m)', input('number', () => round(get().radius), (v) => set({ radius: v }), { step: 0.005 })),
@@ -184,6 +203,13 @@ function renderInspector() {
       h('button', { class: 'danger', onclick: () => pm.call('removeShape', s.id).then(() => select_(null)) }, 'Delete')),
     h('h3', {}, 'Faces'),
     (s.type === 'cuboid' ? ['front', 'back', 'left', 'right', 'top', 'bottom'] : facesFor(s.type)).map((face) => faceEditor(s, face)),
+    h('div', { class: 'row' }, h('button', {
+      onclick: async () => {
+        let n = 1;
+        while ((state.groups || []).some((g) => g.id === `group${n}`)) n++;
+        await pm.call('addGroup', { id: `group${n}`, shapes: [s.id] });
+      },
+    }, 'New group with this shape')),
   ].flat(Infinity));
 }
 
@@ -208,7 +234,8 @@ function render() {
   const key = JSON.stringify([
     selectedId, s?.type, s && Object.values(s.faces).map((f) => f.kind),
     mediaList.map((m) => m.name), displayList.map((d) => [d.id, d.output]),
-    state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible]),
+    state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible, x.group, x.mask]),
+    (state.groups || []).map((g) => g.id), state.settings.solo,
   ]);
   renderShapeList();
   if (key !== structureKey) {
@@ -247,6 +274,7 @@ async function duplicateSelected() {
 
 $('addCuboid').onclick = () => addShape('cuboid');
 $('addCylinder').onclick = () => addShape('cylinder');
+$('addPanel').onclick = () => addShape('panel');
 $('addMedia').onclick = () => pm.importMedia();
 $('undo').onclick = () => pm.call('undo');
 $('redo').onclick = () => pm.call('redo');
@@ -363,7 +391,7 @@ canvas.addEventListener('pointerup', (e) => {
   if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || view !== 'orbit') return;
   const r = canvas.getBoundingClientRect();
   raycaster.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), orbitCam);
-  const hit = raycaster.intersectObjects(shapes.children, false)[0];
+  const hit = raycaster.intersectObjects(shapes.children, true).find((x) => x.object.userData.shapeId);
   if (hit) select_(hit.object.userData.shapeId);
 });
 

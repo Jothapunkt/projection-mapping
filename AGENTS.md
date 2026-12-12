@@ -53,7 +53,16 @@ add cuboid id=book2  position.x=-0.31 position.y=0.51 position.z=0.02  size.x=0.
 add cylinder id=vase position.x=0.30 position.y=0.51 radius=0.05 height=0.20
 ```
 
-`pm batch shelf.txt`. JSON works too (`[{ "op": "add", ... }]`, see docs/API.md, "Batch"). `pm undo`
+`pm batch shelf.txt`. Faster for furniture: `pm shelf shelf1 width=0.8 height=1.2 depth=0.3 rows=4 cols=1
+position.x=...` builds the boards as one group. Then add the books inside it.
+
+- **Groups.** Things that move together (a board made of 8 panels, a shelf and its books) go in a
+  group: `pm group create board panel1 panel2 ...` (shapes keep their place). `pm nudge board
+  position.x=0.01 rotation.y=1` moves all of them. Lines in batch files: `group create|join|leave|rm ...`.
+- **Panels** (`add panel ... size.x= size.y=`) are flat, one-sided surfaces: posters, a TV, the front of
+  a cabinet you don't need in 3D.
+- **Masks.** `pm mask <id> on` makes a shape always black while it still hides what's behind it. Use it
+  for objects in front that must not be lit (a lamp, a plant, a person's chair). JSON works too (`[{ "op": "add", ... }]`, see docs/API.md, "Batch"). `pm undo`
 reverts the whole batch. Shape `position` is the center. Y is up, the floor (table top) is y = 0, and
 +Z points toward the viewer.
 
@@ -106,6 +115,9 @@ surface's error). When the shapes are right, run `pm calibrate` again to refit t
 `pm measure` checks the current mapping at any time without changing anything.
 
 ### 6. Check visually (only when needed)
+
+- `pm solo <shape|group>` lights only that shape white and everything else black. It's the quickest
+  way to check one object at a time in a webcam frame. `pm solo off` ends it.
 
 - `pm calibrate --debug` (or `pm measure --debug`) saves the webcam frame with the dots (green used,
   orange rejected, blue not on the model, red not decoded), the landmarks (yellow, with a line from the

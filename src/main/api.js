@@ -6,7 +6,7 @@
 const http = require('http');
 const fs = require('fs');
 const { URL } = require('url');
-const { httpError } = require('./state');
+const { httpError, shelfOps } = require('./state');
 
 const MAX_BODY = 512 * 1024 * 1024;
 
@@ -160,6 +160,21 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('DELETE', '/api/overlay', () => services.overlay.clear());
 
   route('GET', '/api/sim', () => services.simTruth() || { sim: false });
+
+  // Groups: shapes that move together
+  route('GET', '/api/groups', () => store.get().groups);
+  route('POST', '/api/groups', async (req) => store.addGroup(await readJson(req)));
+  route('GET', '/api/groups/:id', (req, p) => store.getGroup(p.id));
+  route('PATCH', '/api/groups/:id', async (req, p) => store.patchGroup(p.id, await readJson(req)));
+  route('DELETE', '/api/groups/:id', (req, p, q) => store.removeGroup(p.id, { deleteShapes: q.get('deleteShapes') === '1' }));
+  // Body: { shapes: [ids] } joins (keeping world positions); POST /api/groups/none/shapes ungroups.
+  route('POST', '/api/groups/:id/shapes', async (req, p) => store.setShapesGroup([].concat((await readJson(req)).shapes || []), p.id === 'none' ? null : p.id));
+
+  // Templates: build common objects as a group of shapes in one undo step
+  route('POST', '/api/templates/shelf', async (req) => {
+    const r = store.batch(shelfOps(await readJson(req)));
+    return { created: r.results, group: r.results[0] };
+  });
 
   // Shapes
   route('GET', '/api/shapes', () => store.get().shapes);

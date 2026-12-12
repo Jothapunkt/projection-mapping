@@ -2,7 +2,7 @@
 
 ![Config window (left) and projector output with the test pattern (right)](docs/screenshot.png)
 
-Projection mapping onto simple 3D objects (cuboids and cylinders), with a projector output window,
+Projection mapping onto simple 3D objects (cuboids, cylinders and flat panels, optionally in groups), with a projector output window,
 a configuration window, a webcam for a feedback loop, and an HTTP API + CLI so the mapping can be
 adjusted live by a script or by Claude.
 
@@ -63,6 +63,8 @@ Example: `npm start -- --display 2 --port 8000`
 - Shape `position` is the center of the shape. Rotation is applied yaw (Y), then pitch (X), then roll (Z).
 - Cuboid faces: `front` (+Z), `back` (−Z), `left` (−X), `right` (+X), `top` (+Y), `bottom` (−Y).
   Cylinder faces: `side`, `top`, `bottom`. The image seam on a cylinder side is at the back.
+  Panels have one face, `front` (+Z).
+- Shapes in a group are positioned relative to the group, so moving the group moves all of them.
 - Projector: `fov` is the **vertical** field of view. `lensShift` moves the image by a fraction of
   its size (`lensShift.y = 0.5` = image moved up by half its height), like the lens shift / offset
   in a projector's spec sheet. Most projectors project upwards from the lens axis, so a positive
