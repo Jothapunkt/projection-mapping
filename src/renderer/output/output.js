@@ -45,7 +45,7 @@ window.pm.onState((s) => {
   rebuild();
 });
 window.pm.onMedia((list) => {
-  media.sync(list.map((m) => m.name));
+  media.sync(list);
   rebuild();
 });
 // Calibration dot frames are drawn on a 2D canvas over the scene, in device pixels.

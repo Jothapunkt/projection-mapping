@@ -1,6 +1,7 @@
 'use strict';
 // Electron main process: owns the scene state, the two windows and the HTTP API.
 
+const fs = require('fs');
 const path = require('path');
 const { app, BrowserWindow, ipcMain, screen, session, dialog, nativeImage, Menu } = require('electron');
 const { SceneStore } = require('./state');
@@ -439,7 +440,10 @@ function simulation(id = 'main') {
   const d = { x: c.x - pos.x, y: c.y - pos.y, z: c.z - pos.z };
   const L = Math.hypot(d.x, d.y, d.z);
   const camera = { position: pos, rotation: { x: (Math.asin(d.y / L) * 180) / Math.PI, y: (Math.atan2(-d.x, -d.z) * 180) / Math.PI, z: 0 }, fov: 45, lensShift: { x: 0, y: 0 }, width: 960, height: 540 };
-  const sim = { ...createSimulation({ state: st, projector: simTruthProjector, camera }), truth: { projector: simTruthProjector, camera } };
+  // PM_SIM_SCENE: a JSON file with the "real" shapes the simulated camera sees (default: the model),
+  // to test measuring and fitting shapes that are modeled wrong.
+  const real = process.env.PM_SIM_SCENE ? { ...st, shapes: require('./state').normalizeState({ shapes: JSON.parse(fs.readFileSync(process.env.PM_SIM_SCENE, 'utf8')).shapes }).shapes } : st;
+  const sim = { ...createSimulation({ state: real, projector: simTruthProjector, camera }), truth: { projector: simTruthProjector, camera } };
   sims.set(id, sim);
   return sim;
 }
@@ -530,6 +534,8 @@ const calibrator = createCalibrator(store, {
   grabFrame: grabRaw,
   webcamSize: (camera) => cameraSize(camera),
   lockExposure: (lock) => (OPTS.simCamera ? Promise.resolve() : requestRenderer(configWin, 'webcam:lock', { lock })),
+  // Meshes measured from a scan are saved as models in the media folder.
+  saveModel: (name, buffer) => media.save(name, buffer, { overwrite: true }),
 });
 
 // Drawing overlay in projector image coordinates (pm overlay): { mode: 'over'|'replace', background, items }

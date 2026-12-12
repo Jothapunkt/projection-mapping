@@ -107,6 +107,14 @@ models use their own UVs or, without them, a projection from the front.
 The calibration, the simulated camera and the projector output all use the same triangle meshes
 (`src/shared/geometry.js`), so the measured geometry is exactly what is projected.
 
+### Measuring real objects
+
+After a calibration, `pm scan` and `pm reconstruct` triangulate what the webcam sees into 3D points
+and report, per shape, how far the model is from the real object in millimeters. `pm fit <id>` adjusts
+a shape to the points (`--profile 12` measures a vase's or bottle's profile), and `pm scanmesh <id>`
+replaces a shape with a mesh of its measured surface. See AGENTS.md, step 5, and docs/API.md,
+"Measuring shapes".
+
 - Shapes in a group are positioned relative to the group, so moving the group moves all of them.
 - Projector: `fov` is the **vertical** field of view. `lensShift` moves the image by a fraction of
   its size (`lensShift.y = 0.5` = image moved up by half its height), like the lens shift / offset
@@ -171,7 +179,8 @@ src/main/media.js       Media library (images, GIFs, videos, 3D models)
 src/shared/geometry.js  Shape meshes and OBJ/STL/PLY/GLB parsers, shared by main and renderer
 src/main/workspace.js   Workspace files: save / open / recent list
 src/main/api.js         HTTP API
-src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera
+src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera,
+                        Gray-code scan, 3D reconstruction and shape fitting (reconstruct.js)
 src/preload.js          Bridge between windows and the main process
 src/renderer/shared/scene.js   Builds the three.js scene, GIF decoding, projector camera
 src/renderer/output/    Projector output window

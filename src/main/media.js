@@ -49,7 +49,7 @@ class MediaLibrary {
       .sort()
       .map((name) => {
         const st = fs.statSync(path.join(this.dir, name));
-        return { name, type: mimeFor(name), bytes: st.size };
+        return { name, type: mimeFor(name), bytes: st.size, mtime: Math.round(st.mtimeMs) };
       });
   }
 

@@ -10,7 +10,8 @@ API `http://127.0.0.1:7777`). `pm help` lists everything.
 
 ## Principles
 
-- **Let the app measure. Don't eyeball and brute-force.** `pm calibrate` and `pm measure` return
+- **Let the app measure. Don't eyeball and brute-force.** This holds for shapes too: `pm reconstruct`
+  measures them in millimeters (step 5). `pm calibrate` and `pm measure` return
   numbers: projector pose, error in projector pixels, error per surface, warnings. Only look at
   images when the numbers don't make sense.
 - **Map every surface you can see.** Unless the user says otherwise, model each separate surface in
@@ -142,19 +143,56 @@ Judge the printed result:
 
 `pm undo` reverts an applied calibration (projector and webcam pose together).
 
-### 5. Refine shapes
+### 5. Measure the real objects and refine the shapes
 
-The calibration fits the projector to the model, so a wrong shape shows up as a surface whose dots
-don't agree. Fix shapes in batches and measure in the same call:
+Don't guess forms from photos when the app can measure them. Once the projector and webcam are
+calibrated (step 4, error `ok` or better), the Gray-code scan gives a 3D point cloud of what the
+camera sees, and every shape gets a number in millimeters:
+
+```sh
+pm scan                      # ~20-40 s, once per camera position (repeat only if something moved)
+pm reconstruct               # 3D points + deviation per shape (rms / mean / p90 mm, overhang, beyond, hint)
+pm deviation --image captures/dev.png --max-width 1280   # only if the numbers are unclear
+```
+
+Check `rays meet within ... mm` first: above ~3 mm the poses are off, and so is every number after it
+(recalibrate, or fix the landmarks). Then go through the shapes, worst first:
+
+| Deviation says | Do |
+|---|---|
+| `meanMm` far from 0, small spread | position along the view (or size) is off: `pm fit <id>` |
+| rms much larger than \|mean\| | rotation or form is off: `pm fit <id>`; if it stays high, the shape type is wrong |
+| `overhang` high | the model covers background: too big or misplaced: `pm fit <id>` |
+| `beyond` high | the object is bigger than the model or has parts the model lacks (a handle, a lid): enlarge, or add a shape for the part |
+| `inFront` high / many `unmodeled` points | something in front or around is not modeled: add it (a mask if it must stay dark) |
+| few points | the shape isn't lit or seen: check its position (pm solo), or measure it from another camera |
+
+- `pm fit <id>` fits the type's default parameters (position, size, radius, rotation.y, profile
+  radii ...) and applies the result only if the error drops (`pm undo` reverts). Choose parameters with
+  `params=position.x,position.z,radius`; fix what you know from a real measurement by leaving it out.
+  Sizes along directions the camera can't see (the back of a box) are not measured: keep them from
+  the user's numbers.
+- Vases, bottles, bowls, lamps: `pm fit <id> --profile 12` measures the whole profile (axis + radius
+  per height slice). A cylinder is turned into a lathe. Use more slices for tall or detailed objects.
+- If no shape type fits after fitting (rms stays > ~4 mm), replace the shape with the measured
+  surface: `pm scanmesh <id>` saves a mesh of exactly what the camera sees and hides the old shape
+  (`--keep` keeps it). Prefer a fitted primitive when one fits: it has clean faces for content and
+  covers the parts the camera can't see. Use `--crop x,y,w,h id=new` for an object not modeled at all.
+- **Done** when every shape has rms ≤ 3 mm, |mean| ≤ 2 mm and little overhang / beyond. Then run
+  `pm calibrate` again: better shapes give a better projector pose. Then `pm reconstruct` (no new scan)
+  and fit again if a shape got worse. Two or three rounds usually converge.
+- `pm deviation` after every change (no new scan needed) and compare; `pm points file.ply --shape <id>`
+  exports the points if you want to inspect them elsewhere.
+
+Without a scan, the calibration's dots also show wrong shapes: a surface whose dots don't agree. Fix
+shapes in batches and measure in the same call:
 
 ```sh
 pm do "nudge book3 position.x=0.01" "set book4 size.y=0.21" --measure
 ```
 
 `--measure` does not change the projector, so you see whether the shape change helped (compare that
-surface's error). When the shapes are right, run `pm calibrate` again to refit the projector.
-
-Curved and detailed shapes are refined the same way, by their parameters: `set vase profile=[...]`
+surface's error). Curved and detailed shapes are refined by their parameters: `set vase profile=[...]`
 with one radius changed, `nudge pot radiusTop=0.005`, `nudge speaker bevel=0.003`. A surface is done
 when its `rmsPx` is close to the best surfaces and nearly all its dots are inliers. Then check its
 outline: `pm measure --debug` draws the model's silhouette from the webcam's pose (magenta) over the
@@ -256,3 +294,7 @@ Start the app with `--sim-camera`: a simulated webcam sees the modeled scene lit
 projector (current pose + `PM_SIM_OFFSET`). Any extra camera you add is simulated too, from a
 second preset position. `pm raw GET /api/sim` returns the truth, and
 `pm calibrate` should recover it to a few millimeters. See CLAUDE.md, "Development".
+`PM_SIM_SCENE=real.json` (`{ "shapes": [...] }`) makes the simulated camera see other shapes than the
+model, to practice measuring: `pm scan`, `pm reconstruct`, `pm fit` should bring the model to the
+shapes in the file. The simulated cameras are placed around the middle of the shapes, so they move when
+shapes are added; set the calibration's camera pose again from `pm raw GET /api/sim` after that.

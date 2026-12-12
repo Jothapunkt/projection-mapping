@@ -175,6 +175,13 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   // Gray-code scan: which projector pixel lights each webcam pixel
   route('POST', '/api/scan', async (req) => cal.runScan(await readJson(req)));
   route('POST', '/api/scan/lookup', async (req) => cal.scanLookup(await readJson(req)));
+  // 3D measurement from the scan (see docs/API.md, "Measuring shapes")
+  route('POST', '/api/reconstruct', async (req) => cal.reconstruct(await readJson(req)));
+  route('GET', '/api/reconstruct/deviation', (req, p, q) => cal.deviationReport({ shapes: q.get('shapes') ? q.get('shapes').split(',') : null, tolerance: q.has('tolerance') ? parseFloat(q.get('tolerance')) : 0.03 }));
+  route('GET', '/api/reconstruct/image', (req, p, q) => png(cal.deviationPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0, crop: parseCrop(q), tolerance: q.has('tolerance') ? parseFloat(q.get('tolerance')) : 0.03 })));
+  route('GET', '/api/reconstruct/points', (req, p, q) => cal.pointCloud({ shape: q.get('shape') || null }));
+  route('POST', '/api/fit', async (req) => cal.fit(await readJson(req)));
+  route('POST', '/api/reconstruct/mesh', async (req) => cal.scanMesh(await readJson(req)));
   route('GET', '/api/scan/image', (req, p, q) => png(cal.scanPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0 })));
   // Pose from known 3D points and where they appear in the projector or webcam image
   route('POST', '/api/solve', async (req) => cal.solvePoints(await readJson(req)));

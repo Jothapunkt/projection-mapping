@@ -850,7 +850,7 @@ pm.onState(async (s) => {
 });
 pm.onMedia((list) => {
   mediaList = list;
-  media.sync(list.map((m) => m.name));
+  media.sync(list);
   render();
 });
 pm.onToast((text) => {

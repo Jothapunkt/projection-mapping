@@ -127,6 +127,23 @@ Projector image tools
                                      Pose from known 3D points and their image positions. File: [{ "world": {x,y,z}
                                      or "point": "box1:top-front-left", "u", "v" (or "x","y" pixels) }]
 
+Measuring shapes (needs a scan and a calibrated projector and webcam)
+  reconstruct [--step 2] [--max-gap 0.01]
+                                     Triangulate the scan into 3D points and compare them with the model:
+                                     per shape mm error, overhang (model too big), beyond (object bigger)
+  deviation [id ...] [--image FILE] [--tolerance 0.03]
+                                     The same comparison again after changing shapes (no new scan needed);
+                                     --image saves a heat map: green = within 3 mm, blue = real surface behind
+                                     the model, yellow/red = in front, magenta = not modeled, gray = floor
+  fit <id> [params=a,b,...] [--profile N] [--dry-run]
+                                     Fit a shape to the measured points (least squares). Default params per type,
+                                     e.g. params=position.x,position.z,radius. --profile N (lathe): measure the
+                                     profile in N height slices. Applied only if the error goes down
+  scanmesh <shape> [id=NEW] [--keep] | scanmesh --crop x,y,w,h id=NEW [--image-width W]
+                                     Mesh of the measured surface as a new mesh shape (OBJ in the media folder);
+                                     hides <shape> unless --keep. --smooth N, --jump M (depth edge, m)
+  points <file.ply> [--shape id]     Save the measured points (all, or one shape's) as a PLY file
+
 Other
   raw <METHOD> <path> [json]         Call any API endpoint, e.g. raw GET /api
   help
@@ -136,12 +153,23 @@ faces.front.color, faces.side.media, faces.top.kind, ... Projector: position.*, 
 lensShift.x, lensShift.y, model, throwRatio.min, throwRatio.max. Settings: testPattern, showEdges, blackout, dots, background.
 `;
 
+function printDeviation(r) {
+  const rows = Object.entries(r.shapes);
+  if (!rows.length) return;
+  out(`${'shape'.padEnd(14)} ${'points'.padStart(6)} ${'rms mm'.padStart(7)} ${'mean mm'.padStart(8)} ${'p90 mm'.padStart(7)} ${'overhang'.padStart(8)} ${'beyond'.padStart(6)}  hint`);
+  for (const [id, s] of rows) {
+    const f = (v, w) => String(v ?? '-').padStart(w);
+    out(`${id.padEnd(14)} ${f(s.points, 6)} ${f(s.rmsMm, 7)} ${f(s.meanMm, 8)} ${f(s.p90Mm, 7)} ${f(s.overhang, 8)} ${f(s.beyond, 6)}  ${s.hint}`);
+  }
+  for (const w of r.warnings || []) out(`Warning: ${w}`);
+}
+
 function formatRecent(list) {
   return list.map((r, i) => `  ${String(i + 1).padStart(2)}  ${r.name.padEnd(24)} ${r.path}${r.exists ? '' : '  (missing)'}`).join('\n');
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
+const VALUE_OPTS = ['step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -589,6 +617,60 @@ const commands = {
     const r = await api('POST', '/api/scan', body);
     if (opts.json) return out(r);
     out(`Scan done in ${r.seconds} s: ${r.frames} frames, ${Math.round(r.decodedFraction * 100)}% of webcam pixels (${r.webcam.width}x${r.webcam.height}) mapped to projector pixels (${r.projector.width}x${r.projector.height}).`);
+  },
+  reconstruct: async () => {
+    const body = {};
+    if (opts.step) body.step = +opts.step;
+    if (opts['max-gap']) body.maxGap = +opts['max-gap'];
+    if (opts.tolerance) body.tolerance = +opts.tolerance;
+    const r = await api('POST', '/api/reconstruct', body);
+    if (opts.json) return out(r);
+    out(`Measured ${r.points} points from camera ${r.camera} (${r.rejected} rejected, rays meet within ${r.medianGapMm} mm), ${r.onFloor} on the floor, ${r.unmodeled} not on any shape.`);
+    printDeviation(r);
+  },
+  deviation: async (ids) => {
+    const q = new URLSearchParams();
+    if (ids.length) q.set('shapes', ids.join(','));
+    if (opts.tolerance) q.set('tolerance', opts.tolerance);
+    const r = await api('GET', `/api/reconstruct/deviation?${q}`);
+    if (opts.json) out(r);
+    else printDeviation(r);
+    if (opts.image) out(await saveImage('/api/reconstruct/image', opts.image === true ? path.join('captures', `deviation-${stamp()}.png`) : opts.image, 'png', imgQuery()));
+  },
+  fit: async ([id, ...kv]) => {
+    const p = kvPatch(kv);
+    const body = { shape: id, apply: !opts['dry-run'] };
+    if (p.params) body.params = String(p.params).split(',');
+    if (opts.profile) body.profile = +opts.profile;
+    if (opts.tolerance) body.tolerance = +opts.tolerance;
+    if (opts.margin) body.margin = +opts.margin;
+    const r = await api('POST', '/api/fit', body);
+    if (opts.json) return out(r);
+    out(`${id}: ${r.before.rmsMm} mm rms -> ${r.after.rmsMm} mm rms over ${r.after.usedPoints} points (median ${r.after.medianMm} mm, 90% within ${r.after.p90Mm} mm)${r.after.coversBackground !== undefined ? `, covers background at ${r.before.coversBackground} -> ${r.after.coversBackground} rays` : ''}. ${r.applied ? 'Applied (pm undo reverts).' : opts['dry-run'] ? 'Not applied (--dry-run).' : 'Not applied (no improvement).'}`);
+    for (const [k, v] of Object.entries(r.values)) out(`  ${k} = ${JSON.stringify(v)}`);
+  },
+  scanmesh: async ([shape, ...kv]) => {
+    const p = kvPatch(shape && shape.includes('=') ? [shape, ...kv] : kv);
+    const body = { ...p };
+    if (shape && !shape.includes('=')) body.shape = shape;
+    if (opts.crop) {
+      const [x, y, width, height] = String(opts.crop).split(',').map(Number);
+      body.crop = { x, y, width, height };
+    }
+    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    if (opts.keep) body.hide = false;
+    if (opts.smooth) body.smooth = +opts.smooth;
+    if (opts.jump) body.jump = +opts.jump;
+    const r = await api('POST', '/api/reconstruct/mesh', body);
+    out(`Added ${r.id}: ${r.triangles} triangles from ${r.points} measured points, model ${r.model}, position ${fmt(r.position)}${r.hidden ? `; ${r.hidden} is hidden now` : ''}.`);
+  },
+  points: async ([file]) => {
+    const q = opts.shape ? `?shape=${encodeURIComponent(opts.shape)}` : '';
+    const buf = await api('GET', `/api/reconstruct/points${q}`, undefined, { raw: true });
+    const f = file || path.join('captures', `points-${stamp()}.ply`);
+    fs.mkdirSync(path.dirname(path.resolve(f)), { recursive: true });
+    fs.writeFileSync(f, buf);
+    out(path.resolve(f));
   },
   lookup: async (args) => {
     const points = args.map((a) => {
