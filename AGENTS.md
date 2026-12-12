@@ -116,6 +116,19 @@ surface's error). When the shapes are right, run `pm calibrate` again to refit t
 - `pm pattern on` + `pm capture --max-width 800` shows the labelled test pattern on the real objects.
   `pm webcam --crop x,y,w,h` keeps images small. `pm pattern off` afterwards.
 
+### Projector image tools
+
+- `pm overlay rect|line|grid|point|text ...` draws in projector u/v (0..1) over the scene without
+  changing it; `pm overlay clear` removes it. Use it to test "what lands where" instead of moving the
+  projector or adding stand-in shapes. Add `--replace` to draw on black.
+- `pm scan` (~20–40 s) maps every webcam pixel to the projector pixel that lights it.
+  `pm lookup 412,233 530,240` then gives exact projector positions for spots in the webcam image.
+  `pm scan image` shows the map. Rescan after the projector or webcam moves.
+- `pm solve projector --points file.json` solves the pose from your own 3D ↔ projector pairs
+  (e.g. measured corners plus `pm lookup` results, or u/v found with the overlay). `pm solve webcam`
+  does the same for the webcam. Keep the fov limited (throw ratio, `--fov`, `--fov-range`), or a flat
+  set of points lets it drift.
+
 ### Manual fallback
 
 Only for tiny final touches: `pm nudge projector rotation.y=0.2`, `pm nudge <id> position.x=0.005`.

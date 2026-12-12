@@ -114,3 +114,29 @@ test('throw ratio limits the solved fov', () => {
   const r = M.refineView(start, P3, P2, { fovRange: range });
   assert.ok(r.view.fov >= range[0] - 0.05 && r.view.fov <= range[1] + 0.05, `fov ${r.view.fov}`);
 });
+
+test('Gray-code scan maps webcam pixels to the right projector pixels', () => {
+  const G = require('../src/main/calib/graycode');
+  const state = defaultState();
+  const proj = { ...state.projector, position: { x: 0, y: 0.5, z: 2 }, rotation: { x: -8, y: 0, z: 0 }, fov: 30, width: 400, height: 300 };
+  const camPos = { x: 0.5, y: 0.8, z: 1.7 };
+  const camera = { position: camPos, rotation: lookAt(camPos, { x: 0, y: 0.15, z: 0 }), fov: 45, lensShift: { x: 0, y: 0 }, width: 320, height: 180 };
+  const sim = createSimulation({ state, projector: proj, camera, supersample: 1 });
+  const plan = G.scanFrames(400, 300);
+  const captured = {};
+  for (const f of plan.frames) captured[f.name] = sim.render(G.scanSpec(400, 300, f));
+  const scan = G.decodeScan(captured, plan, 400, 300);
+  // Check against the truth at points on the box front face.
+  let checked = 0;
+  for (const l of projectLandmarks(state, camera).filter((x) => x.name.startsWith('box1:top-front'))) {
+    // a point a little below the top edge, toward the face center
+    const w = { ...l.world, y: l.world.y - 0.05, x: l.world.x * 0.8 + -0.3 * 0.2 };
+    const c = M.project(camera, w);
+    const truth = M.project(proj, w);
+    const hit = G.lookup(scan, c.x, c.y, 1);
+    assert.ok(hit, 'decoded');
+    assert.ok(Math.hypot(hit.x - truth.x, hit.y - truth.y) < 2.5, `off by ${Math.hypot(hit.x - truth.x, hit.y - truth.y)}`);
+    checked++;
+  }
+  assert.ok(checked >= 2);
+});

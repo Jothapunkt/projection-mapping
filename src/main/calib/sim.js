@@ -5,6 +5,7 @@
 const M = require('./math');
 const { raycast, occluded } = require('./model');
 const { hexRgb } = require('./dots');
+const { stripeOn } = require('./graycode');
 
 /**
  * Prepare a simulation. truth = { state (shapes), projector (true projector view incl. width/height),
@@ -80,7 +81,11 @@ function createSimulation({ state, projector, camera, wallZ = -0.6, ambient = 12
       let b = 0;
       for (let i = 0; i < ss * ss; i++, k++) {
         let c = [0, 0, 0];
-        if (spec && !Number.isNaN(qx[k])) c = lit(qx[k], qy[k]) ? fg : bg;
+        if (spec && !Number.isNaN(qx[k])) {
+          const sx = spec.width > 1 ? qx[k] * (spec.width / projector.width) : qx[k];
+          const sy = spec.height > 1 ? qy[k] * (spec.height / projector.height) : qy[k];
+          c = spec.stripes ? (stripeOn(spec.stripes, sx, sy) ? fg : bg) : lit(sx, sy) ? fg : bg;
+        }
         r += c[0] * gain[k];
         g += c[1] * gain[k];
         b += c[2] * gain[k];

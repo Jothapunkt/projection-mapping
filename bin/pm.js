@@ -75,6 +75,23 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
   landmarks overlay [file] [--grid 100] [--max-width N] [--crop x,y,w,h] [--snap]
                                      Webcam frame with landmarks, solved model wireframe, pixel grid
 
+Projector image tools
+  overlay rect <u0> <u1> <v0> <v1> [#color] [--fill] [--width PX]
+  overlay line <u0> <v0> <u1> <v1> [#color] [--width PX]
+  overlay grid <cols> <rows> [#color] [--width PX]       Grid over the whole projector image
+  overlay point <u> <v> [#color] [--radius PX]
+  overlay text <u> <v> <text> [#color] [--size PX]
+  overlay clear | overlay                                Remove everything / print the overlay
+      u, v = 0..1 across and down the projector image. Drawn over the scene without changing it;
+      --replace draws on black instead of the scene, --new drops earlier items first.
+  scan [--skip N] [--settle MS]      Gray-code scan (~20-40 s): which projector pixel lights each webcam pixel
+  scan image [file]                  Save the scan as an image (red = projector x, green = projector y)
+  lookup <x>,<y> ... [--image-width W] [--radius PX]
+                                     Projector pixel and u/v for webcam pixels (needs a scan)
+  solve <projector|webcam> --points <file.json> [--fov DEG] [--fov-range MIN,MAX] [--fix ...] [--dry-run]
+                                     Pose from known 3D points and their image positions. File: [{ "world": {x,y,z}
+                                     or "point": "box1:top-front-left", "u", "v" (or "x","y" pixels) }]
+
 Other
   raw <METHOD> <path> [json]         Call any API endpoint, e.g. raw GET /api
   help
@@ -85,7 +102,7 @@ lensShift.x, lensShift.y, model, throwRatio.min, throwRatio.max. Settings: testP
 `;
 
 // ---------- args ----------
-const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain'];
+const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -381,6 +398,74 @@ const commands = {
       return out(await saveImage('/api/calibration/overlay', file, 'png', q.toString() ? `?${q}` : ''));
     }
     throw new Error('Usage: landmarks [points | set <point>=<x>,<y> ... | rm <point...|all> | overlay [file]]');
+  },
+  overlay: async ([type, ...a]) => {
+    if (!type) return out(await api('GET', '/api/overlay'));
+    if (type === 'clear') return out((await api('DELETE', '/api/overlay')) && 'Overlay cleared.');
+    const color = a.find((x) => /^#[0-9a-f]{6}$/i.test(x));
+    const nums = a.filter((x) => x !== color);
+    const n = (i) => {
+      const v = parseFloat(nums[i]);
+      if (!Number.isFinite(v)) throw new Error(`overlay ${type}: argument ${i + 1} must be a number`);
+      return v;
+    };
+    let item;
+    if (type === 'rect') item = { type, u0: n(0), u1: n(1), v0: n(2), v1: n(3), fill: !!opts.fill };
+    else if (type === 'line') item = { type, u0: n(0), v0: n(1), u1: n(2), v1: n(3) };
+    else if (type === 'grid') item = { type, cols: n(0), rows: n(1) };
+    else if (type === 'point') item = { type, u: n(0), v: n(1), radius: opts.radius ? +opts.radius : undefined };
+    else if (type === 'text') item = { type, u: n(0), v: n(1), text: nums.slice(2).join(' '), size: opts.size ? +opts.size : undefined };
+    else throw new Error('Usage: overlay <rect|line|grid|point|text|clear> ...');
+    if (color) item.color = color;
+    if (opts.width) item.width = +opts.width;
+    const body = { items: [item], replace: !!opts.new };
+    if (opts.replace) body.mode = 'replace';
+    const r = await api('POST', '/api/overlay', body);
+    out(`Overlay: ${r.items.length} item(s), ${r.mode === 'replace' ? 'instead of' : 'over'} the scene.`);
+  },
+  scan: async ([sub, file]) => {
+    if (sub === 'image') {
+      const f = file || path.join('captures', `scan-${stamp()}.png`);
+      return out(await saveImage('/api/scan/image', f, 'png', imgQuery()));
+    }
+    const body = {};
+    if (opts.skip) body.skip = +opts.skip;
+    if (opts.settle) body.settleMs = +opts.settle;
+    const r = await api('POST', '/api/scan', body);
+    if (opts.json) return out(r);
+    out(`Scan done in ${r.seconds} s: ${r.frames} frames, ${Math.round(r.decodedFraction * 100)}% of webcam pixels (${r.webcam.width}x${r.webcam.height}) mapped to projector pixels (${r.projector.width}x${r.projector.height}).`);
+  },
+  lookup: async (args) => {
+    const points = args.map((a) => {
+      const m = /^(-?[\d.]+),(-?[\d.]+)$/.exec(a);
+      if (!m) throw new Error(`Expected <x>,<y>, got "${a}"`);
+      return { x: +m[1], y: +m[2] };
+    });
+    const body = { points };
+    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    if (opts.radius) body.radius = +opts.radius;
+    const r = await api('POST', '/api/scan/lookup', body);
+    if (opts.json) return out(r);
+    out(r.map((p) => `${p.x},${p.y} -> ${p.projector ? `projector ${p.projector.x},${p.projector.y}  u ${p.projector.u} v ${p.projector.v}  (±${p.projector.precisionPx / 2} px)` : 'not lit by the projector / not decoded'}`).join('\n'));
+  },
+  solve: async ([target]) => {
+    if (!['projector', 'webcam'].includes(target) || !opts.points) throw new Error('Usage: solve <projector|webcam> --points <file.json> [--fov DEG] [--dry-run]');
+    const j = JSON.parse(fs.readFileSync(opts.points, 'utf8'));
+    const body = { target, ...(Array.isArray(j) ? { points: j } : j) };
+    if (opts.fov) body.fov = +opts.fov;
+    if (opts['fov-range']) body.fovRange = String(opts['fov-range']).split(',').map(Number);
+    if (opts.fix) body.fix = String(opts.fix).split(',');
+    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    if (opts['dry-run']) body.apply = false;
+    const r = await api('POST', '/api/solve', body);
+    if (opts.json) return out(r);
+    const v = r[target];
+    const f = (o, d = 4) => `(${[o.x, o.y, o.z].filter((x) => x !== undefined).map((x) => +x.toFixed(d)).join(', ')})`;
+    out([
+      `Solved ${target} (${r.applied ? 'applied, pm undo reverts' : 'not applied'}): error ${r.error.rms} px rms, max ${r.error.max}, ${r.error.inliers}/${r.error.points} points agree`,
+      `  pos ${f(v.position)} rot ${f(v.rotation, 3)} fov ${v.fov}${r.fovRange ? ` (allowed ${r.fovRange.map((x) => x.toFixed(2)).join('-')})` : ''} lensShift ${f(v.lensShift)}`,
+      `  per point: ${r.points.map((p) => `${p.index}:${p.errorPx}${p.inlier ? '' : '!'}`).join(' ')}`,
+    ].join('\n'));
   },
   raw: async ([method, p, body]) => out(await api(method.toUpperCase(), p, body ? JSON.parse(body) : undefined)),
 };

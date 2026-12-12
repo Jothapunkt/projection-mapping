@@ -147,6 +147,55 @@ projector and the webcam pose as one undo step.
 `settings.dots: true` shows the dot grid by hand. Started with `--sim-camera`, the app replaces the webcam
 with a simulated one (hidden true projector = current + `PM_SIM_OFFSET`); `GET /api/sim` returns the truth.
 
+## Projector image tools
+
+### Drawing overlay
+
+Rectangles, lines, grids, points and text in projector image coordinates (u, v = 0..1 across and
+down the output), drawn over the scene without changing it, or instead of it (`mode: "replace"`).
+
+| Method | Path | Body | |
+|---|---|---|---|
+| GET | `/api/overlay` | | `{ mode, background, items }` |
+| POST | `/api/overlay` | `{ items: [...], mode?, background?, replace? }` or one item | adds items (`replace: true` drops earlier ones) |
+| PUT | `/api/overlay` | same | replaces all items |
+| DELETE | `/api/overlay` | | clears it |
+
+Items: `{ type: "rect", u0, u1, v0, v1, color, fill, width }`, `{ type: "line", u0, v0, u1, v1, color, width }`,
+`{ type: "grid", cols, rows, u0?, u1?, v0?, v1?, color, width }`, `{ type: "point", u, v, radius, color }`,
+`{ type: "text", u, v, text, size, color }`. `width`/`radius`/`size` are in output pixels. Screenshots include the overlay.
+
+### Gray-code scan
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/api/scan` | `{ skip, settleMs, maxWidth }` | `{ frames, decodedFraction, seconds, ... }` |
+| POST | `/api/scan/lookup` | `{ points: [{ x, y }], imageWidth, radius }` | each point with `projector: { x, y, u, v, samples, precisionPx }` or `null` |
+| GET | `/api/scan/image` | `maxWidth` | PNG: red = projector x, green = projector y, black = not decoded |
+
+Projects black, white and Gray-code stripes (column and row codes, each with its inverse, ~40 frames)
+and decodes, for every webcam pixel, which projector pixel lights it. Stripes finer than the webcam can
+resolve fall back to the coarser position (`precisionPx` says how coarse). The scan stays in memory
+until the next scan or restart.
+
+### Pose from points
+
+`POST /api/solve` solves the projector (or the webcam) from known 3D points and where they appear in
+its image:
+
+```json
+{ "target": "projector", "points": [
+    { "point": "box1:top-front-left", "u": 0.31, "v": 0.42 },
+    { "world": { "x": 0.5, "y": 0.77, "z": -0.1 }, "x": 512, "y": 140 } ],
+  "fov": 21, "apply": true }
+```
+
+Projector `x`/`y` are output pixels, webcam ones pixels of an image `imageWidth` wide (default full
+frame). The fov is fixed with `fov`, limited with `fovRange`, or by default limited by
+`projector.throwRatio`. Fewer than 6 points: only the pose is solved. Returns the pose, the error per
+point and which points agree. `target: "webcam"` stores the result as the webcam pose
+(`calibration.camera`).
+
 ## Media
 
 | Method | Path | |

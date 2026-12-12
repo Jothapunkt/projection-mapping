@@ -15,6 +15,9 @@ const { calibrate, findDots, snapLandmarks } = require('./solve');
 const { landmarkPoints, projectLandmarks } = require('./model');
 const { drawOverlay } = require('./overlay');
 const img = require('./image');
+const G = require('./graycode');
+const M = require('./math');
+const { fovRangeFromThrowRatio, roundView } = require('./solve');
 const { httpError } = require('../state');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -269,6 +272,136 @@ function createCalibrator(store, io) {
     return { suggested: results[0].color, applied: !!apply, candidates: results };
   }
 
+  // ---------- Gray-code scan: webcam pixel -> projector pixel ----------
+  let scan = null;
+
+  /** opts: { skip (finest bits to leave out), settleMs, maxWidth } */
+  async function runScan(opts = {}) {
+    if (running) throw httpError(409, 'A calibration or scan is already running');
+    running = true;
+    const t0 = Date.now();
+    let captured;
+    let size;
+    let plan;
+    try {
+      size = await io.outputSize();
+      plan = G.scanFrames(size.width, size.height, { skip: opts.skip ?? 0 });
+      if (io.lockExposure) await io.lockExposure(true).catch(() => {});
+      captured = {};
+      const settle = opts.settleMs ?? store.get().calibration.settleMs;
+      for (const f of plan.frames) {
+        await io.showPattern(G.scanSpec(size.width, size.height, f));
+        await sleep(settle);
+        captured[f.name] = await io.grabFrame({ maxWidth: opts.maxWidth ?? 1280 });
+      }
+    } finally {
+      await io.showPattern(null).catch(() => {});
+      if (io.lockExposure) await io.lockExposure(false).catch(() => {});
+      running = false;
+    }
+    scan = G.decodeScan(captured, plan, size.width, size.height, { minContrast: opts.minContrast ?? 0.15 });
+    let valid = 0;
+    for (let i = 0; i < scan.px.length; i++) if (!Number.isNaN(scan.px[i]) && !Number.isNaN(scan.py[i])) valid++;
+    scan.white = captured.white;
+    return {
+      ok: true,
+      frames: plan.frames.length,
+      webcam: { width: scan.width, height: scan.height },
+      projector: { width: size.width, height: size.height },
+      decodedPixels: valid,
+      decodedFraction: Math.round((valid / scan.px.length) * 1000) / 1000,
+      seconds: (Date.now() - t0) / 1000,
+    };
+  }
+
+  /**
+   * Projector position for webcam pixels. body: { points: [{ x, y, name? }], imageWidth, radius }
+   * (x, y in an image imageWidth wide; default: the scan's webcam frame).
+   */
+  function scanLookup(body = {}) {
+    if (!scan) throw httpError(404, 'No scan yet. Run POST /api/scan (pm scan) first.');
+    const f = body.imageWidth ? scan.width / Number(body.imageWidth) : 1;
+    const r1 = (x) => Math.round(x * 10) / 10;
+    const r4 = (x) => Math.round(x * 1e4) / 1e4;
+    return (body.points || []).map((p) => {
+      const hit = G.lookup(scan, p.x * f, p.y * f, body.radius ?? 2);
+      return { ...p, projector: hit ? { x: r1(hit.x), y: r1(hit.y), u: r4(hit.u), v: r4(hit.v), samples: hit.samples, precisionPx: hit.precisionPx } : null };
+    });
+  }
+
+  function scanPicture({ maxWidth = 0 } = {}) {
+    if (!scan) throw httpError(404, 'No scan yet. Run POST /api/scan (pm scan) first.');
+    return img.encodePNG(img.resize(G.scanImage(scan), maxWidth));
+  }
+
+  // ---------- pose from a list of known points ----------
+  /**
+   * body: { target: 'projector' | 'webcam', points: [{ world: {x,y,z} | point: '<landmark name>',
+   *   u, v | x, y }], imageWidth, imageHeight, fov, fovRange: [min,max], fix: [...], apply }
+   * Projector x/y are output pixels; webcam x/y pixels of an image imageWidth wide (default full frame).
+   */
+  async function solvePoints(body = {}) {
+    const target = body.target === 'webcam' || body.target === 'camera' ? 'webcam' : 'projector';
+    const state = store.get();
+    const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
+    const size = target === 'projector' ? await io.outputSize() : await io.webcamSize();
+    const W = Number(body.imageWidth) || size.width;
+    const H = Number(body.imageHeight) || (body.imageWidth ? Math.round((W * size.height) / size.width) : size.height);
+    const P3 = [];
+    const P2 = [];
+    for (const p of body.points || []) {
+      const w = p.world || named.get(p.point);
+      if (!w) throw httpError(400, `Point needs "world": {x,y,z} or a known "point" name (got ${JSON.stringify(p).slice(0, 80)})`);
+      const u = p.u !== undefined ? Number(p.u) : Number(p.x) / W;
+      const v = p.v !== undefined ? Number(p.v) : Number(p.y) / H;
+      if (!Number.isFinite(u) || !Number.isFinite(v)) throw httpError(400, 'Each point needs u,v or x,y');
+      P3.push({ x: +w.x, y: +w.y, z: +w.z });
+      P2.push({ x: u * size.width, y: v * size.height });
+    }
+    if (P3.length < 4) throw httpError(400, `Need at least 4 points (have ${P3.length}), 6+ for fov and lens shift`);
+    const base = target === 'projector' ? state.projector : state.calibration.camera || { ...state.projector, fov: 60, lensShift: { x: 0, y: 0 } };
+    const fix = new Set([].concat(body.fix || []).flatMap((f) => (f === 'lensShift' ? ['lensShift.x', 'lensShift.y'] : [f])));
+    if (target === 'webcam' && !body.fix) fix.add('lensShift.x').add('lensShift.y');
+    let fovRange = body.fovRange || (target === 'projector' ? fovRangeFromThrowRatio(state.projector.throwRatio, size.width / size.height) : null);
+    const start = { ...base, width: size.width, height: size.height };
+    if (body.fov !== undefined) {
+      start.fov = Number(body.fov);
+      fix.add('fov');
+      fovRange = null;
+    }
+    if (P3.length < 6) fix.add('fov').add('lensShift.x').add('lensShift.y');
+    const free = M.PARAMS.filter((p) => !fix.has(p));
+    let solved = M.solveViewRobust(P3, P2, { width: size.width, height: size.height, guesses: [start], free, fovRange });
+    if (!solved) {
+      // Too few points agree for the robust fit: plain least squares over all of them.
+      const v = M.refineView(M.refineView(start, P3, P2, { free: free.filter((p) => /^(position|rotation)/.test(p)), fovRange }).view, P3, P2, { free, fovRange }).view;
+      solved = { view: v, inliers: P3.map(() => true) };
+    }
+    const view = solved.view;
+    for (const p of fix) {
+      const [a, b] = p.split('.');
+      if (b) view[a][b] = start[a][b];
+      else view[a] = start[a];
+    }
+    const errors = M.reprojectionErrors(view, P3, P2);
+    const result = roundView(view);
+    const apply = body.apply !== false;
+    if (apply) {
+      if (target === 'projector') store.patchProjector(result);
+      else store.patchCalibration({ camera: result });
+    }
+    return {
+      ok: true,
+      target,
+      applied: apply,
+      [target]: result,
+      error: { ...M.stats(errors, solved.inliers), unit: `${target} px`, inliers: solved.inliers.filter(Boolean).length, points: P3.length },
+      points: errors.map((e, i) => ({ index: i, errorPx: Math.round(e * 1000) / 1000, inlier: solved.inliers[i] })),
+      solved: free,
+      ...(fovRange ? { fovRange } : {}),
+    };
+  }
+
   /** Dot grid spec for showing the pattern by hand (settings.dots). */
   async function dotsSpec() {
     const size = await io.outputSize();
@@ -284,6 +417,10 @@ function createCalibrator(store, io) {
     overlay,
     dotsSpec,
     suggestColor,
+    runScan,
+    scanLookup,
+    scanPicture,
+    solvePoints,
     get running() {
       return running;
     },

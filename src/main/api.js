@@ -146,6 +146,19 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('GET', '/api/calibration/overlay', async (req, p, q) =>
     png(await cal.overlay({ grid: q.has('grid') ? parseInt(q.get('grid'), 10) || 100 : 0, maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0, crop: parseCrop(q), snap: q.has('snap') ? (parseFloat(q.get('snap')) || true) : false }))
   );
+  // Gray-code scan: which projector pixel lights each webcam pixel
+  route('POST', '/api/scan', async (req) => cal.runScan(await readJson(req)));
+  route('POST', '/api/scan/lookup', async (req) => cal.scanLookup(await readJson(req)));
+  route('GET', '/api/scan/image', (req, p, q) => png(cal.scanPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0 })));
+  // Pose from known 3D points and where they appear in the projector or webcam image
+  route('POST', '/api/solve', async (req) => cal.solvePoints(await readJson(req)));
+
+  // Drawing overlay in projector image coordinates (u, v = 0..1)
+  route('GET', '/api/overlay', () => services.overlay.get());
+  route('POST', '/api/overlay', async (req) => services.overlay.add(await readJson(req)));
+  route('PUT', '/api/overlay', async (req) => services.overlay.add({ ...(await readJson(req)), replace: true }));
+  route('DELETE', '/api/overlay', () => services.overlay.clear());
+
   route('GET', '/api/sim', () => services.simTruth() || { sim: false });
 
   // Shapes
