@@ -1,0 +1,77 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Projection Mapping — Config</title>
+  <link rel="stylesheet" href="./config.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "../../../node_modules/three/build/three.module.js",
+        "three/addons/": "../../../node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <aside id="left">
+    <header>
+      <h1>Projection Mapping</h1>
+      <div class="row">
+        <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
+        <button id="redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+      </div>
+      <div class="muted small" id="apiInfo"></div>
+    </header>
+    <section>
+      <h2>Shapes</h2>
+      <ul id="shapeList" class="list"></ul>
+      <div class="row">
+        <button id="addCuboid">+ Cuboid</button>
+        <button id="addCylinder">+ Cylinder</button>
+      </div>
+    </section>
+    <section>
+      <h2>Output</h2>
+      <div id="outputPanel"></div>
+    </section>
+    <section>
+      <h2>Projector</h2>
+      <div id="projectorPanel"></div>
+    </section>
+  </aside>
+
+  <main id="center">
+    <div class="tabs">
+      <button data-view="orbit" class="active">3D view</button>
+      <button data-view="projector">Through projector</button>
+      <button data-view="webcam">Webcam</button>
+      <span class="muted small" id="viewHint">Drag to orbit, right-drag to pan, scroll to zoom, click a shape to select it</span>
+    </div>
+    <div id="viewport">
+      <canvas id="preview"></canvas>
+      <video id="webcamLarge" autoplay muted playsinline></video>
+    </div>
+  </main>
+
+  <aside id="right">
+    <section>
+      <h2>Selected shape</h2>
+      <div id="inspector"><p class="muted">Select or add a shape.</p></div>
+    </section>
+    <section>
+      <h2>Media</h2>
+      <div id="mediaList" class="media-grid"></div>
+      <div class="row"><button id="addMedia">+ Add images / GIFs / videos</button></div>
+    </section>
+    <section>
+      <h2>Webcam</h2>
+      <div class="row"><select id="webcamSelect"></select></div>
+      <video id="webcam" autoplay muted playsinline></video>
+      <div class="muted small" id="webcamInfo"></div>
+    </section>
+  </aside>
+
+  <script type="module" src="./config.js"></script>
+</body>
+</html>

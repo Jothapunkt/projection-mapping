@@ -1,0 +1,184 @@
+'use strict';
+// HTTP API used by the CLI (bin/pm.js) and by anything else that wants to drive the app live,
+// for example Claude reading the webcam image and nudging mapping parameters.
+// See docs/API.md for the full reference.
+
+const http = require('http');
+const fs = require('fs');
+const { URL } = require('url');
+const { httpError } = require('./state');
+
+const MAX_BODY = 512 * 1024 * 1024;
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(httpError(413, 'Body too large'));
+        req.destroy();
+      } else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const buf = await readBody(req);
+  if (!buf.length) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw httpError(400, 'Body is not valid JSON');
+  }
+}
+
+function send(res, status, body, type = 'application/json') {
+  const headers = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Cache-Control': 'no-store',
+  };
+  if (Buffer.isBuffer(body)) {
+    res.writeHead(status, { ...headers, 'Content-Type': type, 'Content-Length': body.length });
+    res.end(body);
+  } else {
+    const text = JSON.stringify(body, null, 2);
+    res.writeHead(status, { ...headers, 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(text);
+  }
+}
+
+/**
+ * services = {
+ *   store, media,
+ *   screenshot({ format, quality, maxWidth }) -> Promise<{ buffer, type }>
+ *   webcamFrame({ format, quality, maxWidth }) -> Promise<{ buffer, type }>
+ *   webcamDevices() -> Promise<[]>, setWebcam({ deviceId, width, height }) -> Promise<{}>
+ *   displays() -> [], setOutput({ displayId, fullscreen }) -> {}
+ *   lookAt({ x, y, z }) -> projector
+ * }
+ */
+function createApiServer(services, { host = '127.0.0.1', port = 7777, token = null } = {}) {
+  const { store, media } = services;
+
+  const routes = [];
+  const route = (method, pattern, handler) => {
+    const keys = [];
+    const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => (keys.push(k), '([^/]+)')) + '/?$');
+    routes.push({ method, re, keys, handler });
+  };
+
+  const imageOpts = (q) => ({
+    format: q.get('format') === 'jpeg' || q.get('format') === 'jpg' ? 'jpeg' : 'png',
+    quality: q.has('quality') ? parseInt(q.get('quality'), 10) : 85,
+    maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0,
+  });
+
+  route('GET', '/api', () => ({
+    name: 'projection-mapping',
+    docs: 'See docs/API.md',
+    endpoints: routes.map((r) => `${r.method} ${r.re.source.replace(/\\\//g, '/').replace(/\(\[\^\/\]\+\)/g, ':param').replace(/^\^|\/\?\$$/g, '')}`),
+  }));
+  route('GET', '/api/health', () => ({ ok: true }));
+
+  // Whole scene
+  route('GET', '/api/state', () => store.get());
+  route('PUT', '/api/state', async (req) => store.replace(await readJson(req)));
+  route('PATCH', '/api/state', async (req) => store.patch(await readJson(req)));
+  route('POST', '/api/undo', () => store.undo());
+  route('POST', '/api/redo', () => store.redo());
+
+  // Projector pose / lens
+  route('GET', '/api/projector', () => store.get().projector);
+  route('PATCH', '/api/projector', async (req) => store.patchProjector(await readJson(req)));
+  route('POST', '/api/projector/look-at', async (req) => services.lookAt(await readJson(req)));
+
+  // Output settings (test pattern, blackout, edges, background)
+  route('GET', '/api/settings', () => store.get().settings);
+  route('PATCH', '/api/settings', async (req) => store.patchSettings(await readJson(req)));
+
+  // Shapes
+  route('GET', '/api/shapes', () => store.get().shapes);
+  route('POST', '/api/shapes', async (req) => store.addShape(await readJson(req)));
+  route('GET', '/api/shapes/:id', (req, p) => store.getShape(p.id));
+  route('PATCH', '/api/shapes/:id', async (req, p) => store.patchShape(p.id, await readJson(req)));
+  route('DELETE', '/api/shapes/:id', (req, p) => store.removeShape(p.id));
+  // Body: { faces: "all" | ["front","top"], content: { kind, color, media, fit, rotation, brightness } }
+  route('POST', '/api/shapes/:id/faces', async (req, p) => {
+    const body = await readJson(req);
+    return store.setFaces(p.id, body.faces || 'all', body.content || {});
+  });
+
+  // Media library
+  route('GET', '/api/media', () => media.list());
+  route('POST', '/api/media', async (req, p, q) => {
+    const type = req.headers['content-type'] || '';
+    if (type.startsWith('application/json')) {
+      const body = await readJson(req);
+      if (body.path) return media.importFile(body.path, { overwrite: !!body.overwrite });
+      if (body.data && body.name) return media.save(body.name, Buffer.from(body.data, 'base64'), { overwrite: !!body.overwrite });
+      throw httpError(400, 'Send { "path": "/abs/file.gif" } or { "name": "x.png", "data": "<base64>" }, or raw bytes with ?name=');
+    }
+    if (!q.get('name')) throw httpError(400, 'Raw uploads need ?name=<file name>');
+    return media.save(q.get('name'), await readBody(req), { overwrite: q.get('overwrite') === '1' });
+  });
+  route('DELETE', '/api/media/:name', (req, p) => media.remove(decodeURIComponent(p.name)));
+
+  // Displays / output window
+  route('GET', '/api/displays', () => services.displays());
+  route('POST', '/api/output', async (req) => services.setOutput(await readJson(req)));
+
+  // Images for the feedback loop
+  route('GET', '/api/screenshot', async (req, p, q) => services.screenshot(imageOpts(q)));
+  route('GET', '/api/webcam', async (req, p, q) => services.webcamFrame(imageOpts(q)));
+  route('GET', '/api/webcam/devices', () => services.webcamDevices());
+  route('POST', '/api/webcam', async (req) => services.setWebcam(await readJson(req)));
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (req.method === 'OPTIONS') return send(res, 204, Buffer.alloc(0), 'text/plain');
+      const url = new URL(req.url, 'http://localhost');
+
+      // Media files are served without a token so the renderer windows can load them as textures.
+      if (req.method === 'GET' && url.pathname.startsWith('/media/')) {
+        const { file, type } = media.resolve(decodeURIComponent(url.pathname.slice(7)));
+        return send(res, 200, fs.readFileSync(file), type);
+      }
+
+      if (token) {
+        const auth = req.headers.authorization || '';
+        if (auth !== `Bearer ${token}` && url.searchParams.get('token') !== token) {
+          throw httpError(401, 'Missing or wrong token');
+        }
+      }
+
+      for (const r of routes) {
+        if (r.method !== req.method) continue;
+        const m = url.pathname.match(r.re);
+        if (!m) continue;
+        const params = {};
+        r.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+        const result = await r.handler(req, params, url.searchParams);
+        if (result && Buffer.isBuffer(result.buffer)) return send(res, 200, result.buffer, result.type);
+        return send(res, 200, result === undefined ? { ok: true } : result);
+      }
+      throw httpError(404, `No route for ${req.method} ${url.pathname}. GET /api lists all endpoints.`);
+    } catch (err) {
+      const status = err.status || 500;
+      if (status === 500) console.error(err);
+      send(res, status, { error: err.message });
+    }
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => resolve(server));
+  });
+}
+
+module.exports = { createApiServer };
