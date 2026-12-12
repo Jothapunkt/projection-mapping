@@ -57,6 +57,26 @@ Pass after `npm start --` (or set the matching `PM_*` environment variable):
 
 Example: `npm start -- --display 2 --port 8000`
 
+## Workspaces
+
+The app autosaves its live state, so a restart picks up where you left off. To keep several setups,
+use **File** in the config window (or the buttons at the top left):
+
+| Command | Shortcut |
+|---|---|
+| New workspace (no shapes, projector and calibration kept) | Ctrl+N |
+| Open workspace… | Ctrl+O |
+| Open recent (last 10, also in the dropdown) | Ctrl+Shift+1 … 9 |
+| Save | Ctrl+S |
+| Save as… | Ctrl+Shift+S |
+
+A workspace (`.pmws`) contains the shapes, projector settings, calibration (landmarks, webcam pose,
+projector model) and output settings, plus references to the media files, stored relative to the
+workspace file. The window title shows the workspace name and `•` for unsaved changes; opening another
+workspace asks first. From the CLI: `pm save show.pmws`, `pm open show.pmws`, `pm recent`,
+`pm open 1` (most recent). `pm save --copy-media` puts the media next to the file, for moving a show to
+another PC. Details in [docs/API.md](docs/API.md#workspaces).
+
 ## Units and coordinates
 
 - Meters and degrees. Y is up, the floor is y = 0, +Z points from the objects toward the viewer.
@@ -114,6 +134,7 @@ node bin/pm.js face cyl1 side media fire.gif fit=cover
 node bin/pm.js face box1 all color #ff0000
 node bin/pm.js pattern on
 node bin/pm.js capture         # saves a webcam frame and an output screenshot into ./captures
+node bin/pm.js save shows/shelf.pmws   # save the workspace; pm open / pm recent to load it again
 ```
 
 `npm link` makes it available as `pm` everywhere.
@@ -124,6 +145,7 @@ node bin/pm.js capture         # saves a webcam frame and an output screenshot i
 src/main/main.js        Electron main process: windows, displays, IPC, services
 src/main/state.js       Scene model, validation, undo/redo, autosave
 src/main/media.js       Media library (images, GIFs, videos)
+src/main/workspace.js   Workspace files: save / open / recent list
 src/main/api.js         HTTP API
 src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera
 src/preload.js          Bridge between windows and the main process

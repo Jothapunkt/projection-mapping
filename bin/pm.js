@@ -20,8 +20,15 @@ Scene
   face <id> <face|all|a,b> <color #rrggbb | media FILE [fit=cover] | off> [k=v ...]
                                      Set face content, e.g. face cyl1 side media cat.gif fit=cover
   undo | redo                        Step through change history
-  save <file.json>                   Write the scene to a file
-  load <file.json>                   Replace the scene with a file
+
+Workspaces (shapes, projector, calibration, settings and media references in one .pmws file)
+  workspace                          Show the open workspace, unsaved changes and the recent list
+  save [file] [--copy-media]         Save the workspace (no file = save the open one again).
+                                     --copy-media copies the used media next to the file (<name>-media/)
+  open <file|N>                      Open a workspace file, or number N from \`recent\` (alias: load)
+  recent [clear]                     List recently used workspaces (or clear the list)
+  new [--clear-projector]            Start an untitled workspace without shapes (keeps the projector
+                                     and its calibration unless --clear-projector)
 
 Groups, solo, masks, templates
   group                              List groups
@@ -121,6 +128,10 @@ Paths use the shape's own fields: position.x, rotation.y, size.z, radius, height
 faces.front.color, faces.side.media, faces.top.kind, ... Projector: position.*, rotation.*, fov,
 lensShift.x, lensShift.y, model, throwRatio.min, throwRatio.max. Settings: testPattern, showEdges, blackout, dots, background.
 `;
+
+function formatRecent(list) {
+  return list.map((r, i) => `  ${String(i + 1).padStart(2)}  ${r.name.padEnd(24)} ${r.path}${r.exists ? '' : '  (missing)'}`).join('\n');
+}
 
 // ---------- args ----------
 const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream'];
@@ -296,14 +307,42 @@ const commands = {
   },
   undo: async () => out((await api('POST', '/api/undo')).ok ? 'Undone.' : 'Nothing to undo.'),
   redo: async () => out((await api('POST', '/api/redo')).ok ? 'Redone.' : 'Nothing to redo.'),
-  save: async ([file]) => {
-    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(await api('GET', '/api/state'), null, 2));
-    out(`Saved ${path.resolve(file)}`);
+  workspace: async () => {
+    const w = await api('GET', '/api/workspace');
+    if (opts.json) return out(w);
+    out(`${w.name}${w.dirty ? ' (unsaved changes)' : ''}${w.path ? `  ${w.path}` : ''}`);
+    if (w.recent.length) out(formatRecent(w.recent));
   },
-  load: async ([file]) => {
-    await api('PUT', '/api/state', JSON.parse(fs.readFileSync(file, 'utf8')));
-    out(`Loaded ${path.resolve(file)}`);
+  save: async ([file]) => {
+    // The app writes the file. Resolve here so relative paths mean the CLI's folder.
+    const r = await api('POST', '/api/workspace/save', { path: file ? path.resolve(file) : undefined, copyMedia: !!opts['copy-media'] });
+    if (opts.json) return out(r);
+    out(`Saved ${r.saved}${r.media.length ? ` (${r.media.length} media file${r.media.length > 1 ? 's' : ''} referenced)` : ''}`);
+    for (const w of r.warnings) out(`  warning: ${w}`);
+  },
+  open: async ([file]) => {
+    if (!file) throw new Error('Usage: pm open <file|N>');
+    const body = /^\d+$/.test(file) && !fs.existsSync(file) ? { recent: +file } : { path: path.resolve(file) };
+    const r = await api('POST', '/api/workspace/open', body);
+    if (opts.json) return out(r);
+    out(`Opened ${r.opened}`);
+    if (r.imported.length) out(`  added to the media library: ${r.imported.join(', ')}`);
+    for (const [a, b] of Object.entries(r.renamed)) out(`  media ${a} -> ${b} (name was taken by another file)`);
+    for (const w of r.warnings) out(`  warning: ${w}`);
+  },
+  load: (a) => commands.open(a),
+  recent: async ([sub]) => {
+    if (sub === 'clear') {
+      await api('DELETE', '/api/workspace/recent');
+      return out('Cleared the recent list.');
+    }
+    const list = await api('GET', '/api/workspace/recent');
+    if (opts.json) return out(list);
+    out(list.length ? formatRecent(list) : 'No recent workspaces.');
+  },
+  new: async () => {
+    const r = await api('POST', '/api/workspace/new', { keepProjector: !opts['clear-projector'] });
+    out(`New workspace "${r.name}"${opts['clear-projector'] ? '' : ' (projector and calibration kept)'}`);
   },
   projector: async () => out(await api('GET', '/api/projector')),
   'look-at': async ([x, y, z]) => out(await api('POST', '/api/projector/look-at', { x: +x, y: +y, z: +z })),

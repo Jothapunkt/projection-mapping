@@ -196,6 +196,13 @@ pm calibrate                                        # uses every camera with 6+ 
   (low rms) with a wrong pose. Compare the projector pose against the run that used all cameras.
 - `--debug` writes one debug image per camera (`calibration-<time>-<id>.png`).
 
+## Saving the result
+
+Changes are autosaved, but save a finished or known-good mapping as a workspace so it can be restored:
+`pm workspace` shows the open one (and unsaved changes), `pm save` saves it again, `pm save <file.pmws>`
+saves a new one, `pm open <file|N>` / `pm recent` bring one back (`pm undo` reverts an open). Before a
+risky experiment on a mapping the user is happy with, `pm save` first.
+
 ## Testing without hardware
 
 Start the app with `--sim-camera`: a simulated webcam sees the modeled scene lit by a hidden "true"

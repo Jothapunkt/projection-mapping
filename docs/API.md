@@ -232,6 +232,43 @@ frame). The fov is fixed with `fov`, limited with `fovRange`, or by default limi
 point and which points agree. `target: "webcam"` stores the result as the webcam pose
 (`calibration.camera`).
 
+## Workspaces
+
+A workspace file (`.pmws`, JSON) holds the whole setup: shapes, projector (pose, lens, model, throw
+ratio), calibration (dot settings, landmarks, webcam pose) and output settings. The live toggles
+`testPattern`, `blackout` and `dots` are not saved and are left as they are when a workspace opens.
+Media is referenced, not embedded: each used file is listed with a path relative to the workspace
+file (absolute when that's impossible, e.g. another drive). The app keeps autosaving its live state
+to `project.json` as before; the workspace is the named copy you save and open on purpose.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/workspace` | | `{ path, name, dirty, recent }` (`path` null = untitled) |
+| POST | `/api/workspace/save` | `{ "path"?: "C:/shows/shelf.pmws", "copyMedia"?: true }` | status + `{ saved, media, warnings }` |
+| POST | `/api/workspace/open` | `{ "path": "..." }` or `{ "recent": 1 }` | status + `{ opened, imported, renamed, warnings }` |
+| POST | `/api/workspace/new` | `{ "keepProjector"?: true }` | status (no shapes; projector and calibration kept by default) |
+| GET / DELETE | `/api/workspace/recent` | | `[{ path, name, exists }]`, most recent first (max 10) / clears it |
+
+- `save` without `path` saves the open workspace again (400 if it is untitled). A path without an
+  extension gets `.pmws`; missing folders are created. `copyMedia` copies the used media into
+  `<name>-media/` next to the file first, so the folder can be moved or shared as a whole.
+- `open` replaces the scene as one undo step. Referenced media missing from the library is imported;
+  if its name is taken by a different file it is imported under a new name (`renamed`) and the faces
+  are updated. Media that can't be found is listed in `warnings`. Plain scene JSON (files written by
+  older `pm save`) opens too.
+- Paths are on the machine running the app; relative paths are resolved against the app's working
+  folder (the CLI sends absolute paths).
+
+File format:
+
+```json
+{
+  "format": "projection-mapping-workspace", "version": 1, "savedAt": "2026-12-12T18:30:00.000Z",
+  "scene": { "projector": {...}, "settings": {...}, "calibration": {...}, "shapes": [...] },
+  "media": [{ "name": "fire.gif", "path": "shelf-media/fire.gif", "absolute": "C:/shows/shelf-media/fire.gif", "bytes": 81234 }]
+}
+```
+
 ## Media
 
 | Method | Path | |
