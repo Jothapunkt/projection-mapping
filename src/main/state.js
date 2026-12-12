@@ -8,13 +8,14 @@ const { EventEmitter } = require('events');
 
 const CUBOID_FACES = ['front', 'back', 'left', 'right', 'top', 'bottom'];
 const CYLINDER_FACES = ['side', 'top', 'bottom'];
-const SHAPE_TYPES = ['cuboid', 'cylinder'];
+const PANEL_FACES = ['front'];
+const SHAPE_TYPES = ['cuboid', 'cylinder', 'panel'];
 const FACE_KINDS = ['color', 'media', 'off'];
 const FITS = ['stretch', 'cover', 'contain'];
 const PALETTE = ['#ff3b30', '#34c759', '#007aff', '#ffcc00', '#af52de', '#ff9500', '#5ac8fa', '#ff2d55'];
 
 function facesFor(type) {
-  return type === 'cylinder' ? CYLINDER_FACES : CUBOID_FACES;
+  return type === 'cylinder' ? CYLINDER_FACES : type === 'panel' ? PANEL_FACES : CUBOID_FACES;
 }
 
 function isObj(v) {
@@ -75,8 +76,16 @@ function normalizeShape(shape, index = 0) {
     position: vec3(shape.position, { x: 0, y: 0, z: 0 }),
     rotation: vec3(shape.rotation, { x: 0, y: 0, z: 0 }),
   };
+  // Optional group: the shape's position/rotation are then relative to the group's transform.
+  if (typeof shape.group === 'string' && shape.group) out.group = shape.group;
+  // Mask / occluder: always black, but still hides what is behind it (and counts as a surface).
+  if (shape.mask) out.mask = true;
   if (type === 'cuboid') {
     out.size = vec3(shape.size, { x: 0.3, y: 0.3, z: 0.3 });
+  } else if (type === 'panel') {
+    // Flat rectangle in the shape's XY plane, facing +Z (front). size.z is ignored.
+    const sz = vec3(shape.size, { x: 0.3, y: 0.3, z: 0 });
+    out.size = { x: Math.max(0.001, sz.x), y: Math.max(0.001, sz.y), z: 0 };
   } else {
     out.radius = Math.max(0.001, num(shape.radius, 0.15));
     out.height = Math.max(0.001, num(shape.height, 0.4));
@@ -129,6 +138,8 @@ function normalizeSettings(s) {
     blackout: !!s.blackout,
     // Show the calibration dot grid (state.calibration.dots) full screen instead of the scene.
     dots: !!s.dots,
+    // Light only this shape or group (white), everything else black. null = off.
+    solo: typeof s.solo === 'string' && s.solo ? s.solo : null,
     background: color(s.background, '#000000'),
   };
 }
@@ -169,9 +180,22 @@ function normalizeCalibration(c) {
   return out;
 }
 
+function normalizeGroup(g, i) {
+  g = isObj(g) ? g : {};
+  return {
+    id: String(g.id || `group${i + 1}`),
+    name: typeof g.name === 'string' ? g.name : '',
+    position: vec3(g.position, { x: 0, y: 0, z: 0 }),
+    rotation: vec3(g.rotation, { x: 0, y: 0, z: 0 }),
+  };
+}
+
 function normalizeState(s) {
   s = isObj(s) ? s : {};
   const shapes = Array.isArray(s.shapes) ? s.shapes.map(normalizeShape) : [];
+  const groups = [];
+  for (const g of Array.isArray(s.groups) ? s.groups.map(normalizeGroup) : []) if (!groups.some((x) => x.id === g.id)) groups.push(g);
+  for (const sh of shapes) if (sh.group && !groups.some((g) => g.id === sh.group)) delete sh.group;
   // Ensure unique ids.
   const seen = new Set();
   for (const sh of shapes) {
@@ -186,6 +210,7 @@ function normalizeState(s) {
     projector: normalizeProjector(s.projector),
     settings: normalizeSettings(s.settings),
     calibration: normalizeCalibration(s.calibration),
+    groups,
     shapes,
   };
 }
@@ -198,6 +223,79 @@ function defaultState() {
       { id: 'cyl1', name: 'Cylinder', type: 'cylinder', position: { x: 0.3, y: 0.2, z: 0 }, radius: 0.12, height: 0.4 },
     ],
   });
+}
+
+// ---------- group transforms (rotation order YXZ, like everything else) ----------
+const D2R = Math.PI / 180;
+function rotM(r) {
+  const [a, b, g] = [r.x * D2R, r.y * D2R, r.z * D2R];
+  const [ca, sa, cb, sb, cg, sg] = [Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b), Math.cos(g), Math.sin(g)];
+  const mul = (A, B) => A.map((row, i) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
+  return mul(mul([[cb, 0, sb], [0, 1, 0], [-sb, 0, cb]], [[1, 0, 0], [0, ca, -sa], [0, sa, ca]]), [[cg, -sg, 0], [sg, cg, 0], [0, 0, 1]]);
+}
+const mulM = (A, B) => A.map((row) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
+const tM = (A) => [0, 1, 2].map((i) => [0, 1, 2].map((j) => A[j][i]));
+const mulV = (A, v) => ({ x: A[0][0] * v.x + A[0][1] * v.y + A[0][2] * v.z, y: A[1][0] * v.x + A[1][1] * v.y + A[1][2] * v.z, z: A[2][0] * v.x + A[2][1] * v.y + A[2][2] * v.z });
+function eulerYXZ(m) {
+  const x = Math.asin(-Math.max(-1, Math.min(1, m[1][2])));
+  const y = Math.abs(m[1][2]) < 0.9999999 ? Math.atan2(m[0][2], m[2][2]) : Math.atan2(-m[2][0], m[0][0]);
+  const z = Math.abs(m[1][2]) < 0.9999999 ? Math.atan2(m[1][0], m[1][1]) : 0;
+  const r = (v) => Math.round((v / D2R) * 1e6) / 1e6;
+  return { x: r(x), y: r(y), z: r(z) };
+}
+const r6 = (v) => Math.round(v * 1e6) / 1e6;
+const avg = (arr, k) => arr.reduce((s, p) => s + p[k], 0) / arr.length;
+
+/** A shape's position and rotation in the world (its group's transform applied). */
+function worldTransform(state, shape) {
+  const g = shape.group && state.groups && state.groups.find((x) => x.id === shape.group);
+  if (!g) return { position: { ...shape.position }, rotation: { ...shape.rotation } };
+  const R = rotM(g.rotation);
+  const p = mulV(R, shape.position);
+  return {
+    position: { x: r6(p.x + g.position.x), y: r6(p.y + g.position.y), z: r6(p.z + g.position.z) },
+    rotation: eulerYXZ(mulM(R, rotM(shape.rotation))),
+  };
+}
+
+/** The shape's transform relative to a group, so it stays where it is in the world. */
+function toGroupLocal(state, shape, group) {
+  const w = worldTransform(state, shape);
+  const Rt = tM(rotM(group.rotation));
+  const p = mulV(Rt, { x: w.position.x - group.position.x, y: w.position.y - group.position.y, z: w.position.z - group.position.z });
+  return { position: { x: r6(p.x), y: r6(p.y), z: r6(p.z) }, rotation: eulerYXZ(mulM(Rt, rotM(w.rotation))) };
+}
+
+/** Shapes with group transforms applied (world positions/rotations), for geometry code. */
+function worldShapes(state) {
+  return state.shapes.map((s) => (s.group ? { ...s, ...worldTransform(state, s) } : s));
+}
+
+/**
+ * Batch operations that build a shelf as a group of cuboid boards.
+ * p: { id, position, rotation, width, height, depth, cols, rows, thickness, back }
+ */
+function shelfOps(p = {}) {
+  const id = String(p.id || 'shelf');
+  const W = num(p.width, 0.8);
+  const H = num(p.height, 0.8);
+  const Dp = num(p.depth, 0.3);
+  const t = num(p.thickness, 0.018);
+  const cols = Math.max(1, Math.round(num(p.cols, 1)));
+  const rows = Math.max(1, Math.round(num(p.rows, 1)));
+  const ops = [{ op: 'group', id, name: p.name || 'Shelf', position: vec3(p.position, { x: 0, y: 0, z: 0 }), rotation: vec3(p.rotation, { x: 0, y: 0, z: 0 }) }];
+  // Group origin: bottom center of the front edge plane's middle (x centered, y = 0 at the bottom, z centered).
+  const board = (bid, x, y, z, sx, sy, sz) => ops.push({ op: 'add', type: 'cuboid', id: `${id}-${bid}`, name: bid, group: id, position: { x, y, z }, size: { x: sx, y: sy, z: sz } });
+  board('left', -W / 2 + t / 2, H / 2, 0, t, H, Dp);
+  board('right', W / 2 - t / 2, H / 2, 0, t, H, Dp);
+  board('bottom', 0, t / 2, 0, W - 2 * t, t, Dp);
+  board('top', 0, H - t / 2, 0, W - 2 * t, t, Dp);
+  const innerW = W - 2 * t;
+  const innerH = H - 2 * t;
+  for (let i = 1; i < cols; i++) board(`divider${i}`, -innerW / 2 + (innerW * i) / cols, H / 2, 0, t, innerH, Dp);
+  for (let j = 1; j < rows; j++) board(`board${j}`, 0, t + (innerH * j) / rows, 0, innerW, t, Dp);
+  if (p.back !== false) board('back', 0, H / 2, -Dp / 2 - t / 2, W, H, t);
+  return ops;
 }
 
 class SceneStore extends EventEmitter {
@@ -281,7 +379,7 @@ class SceneStore extends EventEmitter {
     shape = isObj(shape) ? { ...shape } : {};
     const type = SHAPE_TYPES.includes(shape.type) ? shape.type : 'cuboid';
     if (!shape.id) {
-      const prefix = type === 'cylinder' ? 'cyl' : 'box';
+      const prefix = type === 'cylinder' ? 'cyl' : type === 'panel' ? 'panel' : 'box';
       let n = 1;
       while (this.state.shapes.some((s) => s.id === `${prefix}${n}`)) n++;
       shape.id = `${prefix}${n}`;
@@ -327,6 +425,70 @@ class SceneStore extends EventEmitter {
     return { removed: id };
   }
 
+  getGroup(id) {
+    const g = this.state.groups.find((x) => x.id === id);
+    if (!g) throw httpError(404, `No group with id "${id}"`);
+    return clone(g);
+  }
+
+  /**
+   * Create a group. body: { id, name, position, rotation, shapes: [ids] }. The listed shapes join it
+   * and keep their place in the world (their transforms become relative to the group). Without a
+   * position the group's origin is the middle of its shapes.
+   */
+  addGroup(body = {}) {
+    const ids = [].concat(body.shapes || []);
+    const id = String(body.id || '');
+    if (!id) throw httpError(400, 'A group needs an id');
+    if (this.state.groups.some((g) => g.id === id)) throw httpError(409, `A group with id "${id}" already exists`);
+    if (this.state.shapes.some((s) => s.id === id)) throw httpError(409, `"${id}" is already a shape id`);
+    const members = ids.map((x) => this.getShape(x));
+    let position = body.position;
+    if (!position) {
+      const w = members.map((m) => worldTransform(this.state, m).position);
+      position = w.length ? { x: avg(w, 'x'), y: avg(w, 'y'), z: avg(w, 'z') } : { x: 0, y: 0, z: 0 };
+    }
+    const group = normalizeGroup({ id, name: body.name, position, rotation: body.rotation }, 0);
+    const shapes = this.state.shapes.map((s) => (ids.includes(s.id) ? { ...s, ...toGroupLocal(this.state, s, group), group: id } : s));
+    this._commit({ ...this.state, groups: [...this.state.groups, group], shapes });
+    return this.getGroup(id);
+  }
+
+  /** Move shapes into a group (or out of any group with groupId null), keeping their place in the world. */
+  setShapesGroup(ids, groupId) {
+    const group = groupId ? this.getGroup(groupId) : null;
+    ids.forEach((x) => this.getShape(x));
+    const shapes = this.state.shapes.map((s) => {
+      if (!ids.includes(s.id)) return s;
+      const { group: _old, ...rest } = s;
+      return group ? { ...rest, ...toGroupLocal(this.state, s, group), group: group.id } : { ...rest, ...worldTransform(this.state, s) };
+    });
+    this._commit({ ...this.state, shapes });
+    return ids.map((x) => this.getShape(x));
+  }
+
+  patchGroup(id, patch) {
+    this.getGroup(id);
+    if (!isObj(patch)) throw httpError(400, 'Body must be a JSON object');
+    const groups = this.state.groups.map((g) => (g.id === id ? normalizeGroup(deepMerge(g, { ...patch, id }), 0) : g));
+    this._commit({ ...this.state, groups });
+    return this.getGroup(id);
+  }
+
+  /** Remove a group. Its shapes stay where they are in the world (or are deleted with deleteShapes). */
+  removeGroup(id, { deleteShapes = false } = {}) {
+    this.getGroup(id);
+    const shapes = deleteShapes
+      ? this.state.shapes.filter((s) => s.group !== id)
+      : this.state.shapes.map((s) => {
+          if (s.group !== id) return s;
+          const { group, ...rest } = s;
+          return { ...rest, ...worldTransform(this.state, s) };
+        });
+    this._commit({ ...this.state, groups: this.state.groups.filter((g) => g.id !== id), shapes });
+    return { removed: id };
+  }
+
   patchCalibration(patch) {
     return this._commit({ ...this.state, calibration: deepMerge(this.state.calibration, patch) }).calibration;
   }
@@ -355,6 +517,7 @@ class SceneStore extends EventEmitter {
           case 'patch':
           case 'set':
             if (id === 'projector') work.patchProjector(rest.values || rest);
+            else if (work.state.groups.some((g) => g.id === id)) work.patchGroup(id, rest.values || rest);
             else if (id === 'settings') work.patchSettings(rest.values || rest);
             else work.patchShape(id, rest.values || rest);
             results.push(id);
@@ -369,7 +532,8 @@ class SceneStore extends EventEmitter {
             results.push(id);
             break;
           case 'nudge': {
-            const cur = id === 'projector' ? work.state.projector : work.getShape(id);
+            const isGroup = work.state.groups.some((g) => g.id === id);
+            const cur = id === 'projector' ? work.state.projector : isGroup ? work.getGroup(id) : work.getShape(id);
             const patch = {};
             for (const [k, d] of Object.entries(rest.values || {})) {
               const keys = k.split('.');
@@ -380,6 +544,7 @@ class SceneStore extends EventEmitter {
               t[keys[keys.length - 1]] = Math.round((base + Number(d)) * 1e6) / 1e6;
             }
             if (id === 'projector') work.patchProjector(patch);
+            else if (isGroup) work.patchGroup(id, patch);
             else work.patchShape(id, patch);
             results.push(id);
             break;
@@ -396,8 +561,27 @@ class SceneStore extends EventEmitter {
             work.patchCalibration(rest);
             results.push('calibration');
             break;
+          case 'group':
+            results.push(work.addGroup({ id, ...rest }).id);
+            break;
+          case 'patchGroup':
+            work.patchGroup(id, rest.values || rest);
+            results.push(id);
+            break;
+          case 'joinGroup':
+            work.setShapesGroup([].concat(rest.shapes || []), id);
+            results.push(id);
+            break;
+          case 'leaveGroup':
+            work.setShapesGroup([].concat(rest.shapes || []), null);
+            results.push('ungrouped');
+            break;
+          case 'removeGroup':
+            work.removeGroup(id, { deleteShapes: !!rest.deleteShapes });
+            results.push(id);
+            break;
           default:
-            throw httpError(400, `unknown op "${op}" (add, patch, remove, faces, nudge, projector, settings, calibration)`);
+            throw httpError(400, `unknown op "${op}" (add, patch, remove, faces, nudge, projector, settings, calibration, group, patchGroup, removeGroup)`);
         }
       } catch (err) {
         throw httpError(err.status || 400, `Operation ${i + 1} (${JSON.stringify(o).slice(0, 120)}): ${err.message}`);
@@ -436,6 +620,9 @@ module.exports = {
   SceneStore,
   normalizeState,
   normalizeCalibration,
+  worldTransform,
+  worldShapes,
+  shelfOps,
   normalizeShape,
   defaultState,
   deepMerge,
@@ -443,4 +630,5 @@ module.exports = {
   httpError,
   CUBOID_FACES,
   CYLINDER_FACES,
+  PANEL_FACES,
 };

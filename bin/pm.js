@@ -12,7 +12,7 @@ Scene
   state                              Print the whole scene as JSON
   shapes                             List shapes (one line each)
   shape <id>                         Print one shape as JSON
-  add <cuboid|cylinder> [k=v ...]    Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
+  add <cuboid|cylinder|panel> [k=v ...]    Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
   set <id|projector|settings|calibration> k=v ..
                                      Set values by dotted path, e.g. set box1 position.x=0.12 rotation.y=30
   nudge <id|projector> k=delta ..    Add to numeric values, e.g. nudge projector rotation.x=-0.5 position.z=0.01
@@ -22,6 +22,19 @@ Scene
   undo | redo                        Step through change history
   save <file.json>                   Write the scene to a file
   load <file.json>                   Replace the scene with a file
+
+Groups, solo, masks, templates
+  group                              List groups
+  group create <id> [shape ...] [position.x=..]  New group; listed shapes join and keep their place
+  group join <id> <shape ...>        Shapes join a group (keep their place in the world)
+  group leave <shape ...>            Shapes leave their group
+  group rm <id> [--delete-shapes]    Remove a group (its shapes stay, unless --delete-shapes)
+                                     Move a group with set/nudge: nudge board position.x=0.01 rotation.y=1
+  solo <shape|group> | solo off      Light only that shape or group (white), everything else black
+  mask <shape> on|off                Mask / occluder: always black, hides what is behind it
+  shelf <id> [width=0.8 height=0.8 depth=0.3 cols=1 rows=3 thickness=0.018 back=true position.x=..]
+                                     Build a shelf (sides, top, bottom, boards, dividers, back) as a group
+  add panel id=sign size.x=0.4 size.y=0.3   Flat panel (one face, "front" = +Z)
 
 Projector and output
   projector                          Print projector pose and lens
@@ -48,7 +61,7 @@ Feedback loop images (default folder: ./captures)
 
 Bulk changes (one call, one undo step)
   batch <file|-> [...] [--measure]   Apply many operations from JSON files ([{op, ...}] or {ops:[...]}),
-                                     text files with one CLI command per line (add/set/nudge/rm/face),
+                                     text files with one CLI command per line (add/set/nudge/rm/face/mask/group),
                                      or "-" for stdin. --measure runs a measuring calibration afterwards.
   do "<cmd>" "<cmd>" ... [--measure] Same with commands as arguments, e.g.
                                      do "set box1 position.x=0.1" "nudge cyl1 rotation.y=2" "add cuboid id=box2"
@@ -209,9 +222,20 @@ async function saveImage(endpoint, file, ext, query) {
   return path.resolve(file);
 }
 
+let groupIds = null;
+async function isGroup(id) {
+  if (['projector', 'settings', 'calibration'].includes(id)) return false;
+  if (!groupIds) groupIds = (await api('GET', '/api/groups').catch(() => [])).map((g) => g.id);
+  return groupIds.includes(id);
+}
+
 async function target(id) {
   if (id === 'projector') return { kind: 'projector', get: () => api('GET', '/api/projector'), patch: (b) => api('PATCH', '/api/projector', b) };
   if (id === 'settings') return { kind: 'settings', get: () => api('GET', '/api/settings'), patch: (b) => api('PATCH', '/api/settings', b) };
+  if (await isGroup(id)) {
+    const enc = encodeURIComponent(id);
+    return { kind: 'group', get: () => api('GET', `/api/groups/${enc}`), patch: (b) => api('PATCH', `/api/groups/${enc}`, b) };
+  }
   if (id === 'calibration') return { kind: 'calibration', get: () => api('GET', '/api/calibration'), patch: (b) => api('PATCH', '/api/calibration', b) };
   const enc = encodeURIComponent(id);
   return { kind: 'shape', get: () => api('GET', `/api/shapes/${enc}`), patch: (b) => api('PATCH', `/api/shapes/${enc}`, b) };
@@ -399,6 +423,35 @@ const commands = {
     }
     throw new Error('Usage: landmarks [points | set <point>=<x>,<y> ... | rm <point...|all> | overlay [file]]');
   },
+  group: async ([sub, id, ...rest]) => {
+    if (!sub) {
+      const [groups, shapes] = await Promise.all([api('GET', '/api/groups'), api('GET', '/api/shapes')]);
+      if (!groups.length) return out('No groups.');
+      return out(groups.map((g) => `${g.id.padEnd(10)} pos ${fmt(g.position)} rot ${fmt(g.rotation)}  shapes: ${shapes.filter((s) => s.group === g.id).map((s) => s.id).join(', ') || '-'}`).join('\n'));
+    }
+    if (sub === 'create') {
+      const kv = rest.filter((x) => x.includes('='));
+      const ids = rest.filter((x) => !x.includes('='));
+      return out(await api('POST', '/api/groups', { id, shapes: ids, ...kvPatch(kv) }));
+    }
+    if (sub === 'join') return out((await api('POST', `/api/groups/${encodeURIComponent(id)}/shapes`, { shapes: rest })).map((s) => s.id).join(', ') + ` joined ${id}`);
+    if (sub === 'leave') return out((await api('POST', '/api/groups/none/shapes', { shapes: [id, ...rest] })).map((s) => s.id).join(', ') + ' left their group');
+    if (sub === 'rm') return out(await api('DELETE', `/api/groups/${encodeURIComponent(id)}${opts['delete-shapes'] ? '?deleteShapes=1' : ''}`));
+    throw new Error('Usage: group [create <id> [shape...] | join <id> <shape...> | leave <shape...> | rm <id>]');
+  },
+  solo: async ([id]) => {
+    const s = await api('PATCH', '/api/settings', { solo: !id || id === 'off' ? null : id });
+    out(s.solo ? `Solo: ${s.solo} (white), everything else black. "pm solo off" ends it.` : 'Solo off.');
+  },
+  mask: async ([id, v]) => {
+    const s = await api('PATCH', `/api/shapes/${encodeURIComponent(id)}`, { mask: onOff(v || 'on') ? true : null });
+    out(`${s.id}: ${s.mask ? 'mask (always black)' : 'normal'}`);
+  },
+  shelf: async ([id, ...kv]) => {
+    if (!id) throw new Error('Usage: shelf <id> [width= height= depth= cols= rows= thickness= back= position.x= ...]');
+    const r = await api('POST', '/api/templates/shelf', { id, ...kvPatch(kv) });
+    out(`Shelf group "${r.group}" with ${r.created.length - 1} boards: ${r.created.slice(1).join(', ')}`);
+  },
   overlay: async ([type, ...a]) => {
     if (!type) return out(await api('GET', '/api/overlay'));
     if (type === 'clear') return out((await api('DELETE', '/api/overlay')) && 'Overlay cleared.');
@@ -499,6 +552,16 @@ function lineToOp(line) {
     }
     case 'rm':
       return { op: 'remove', id };
+    case 'mask':
+      return { op: 'patch', id, mask: kv[0] === 'off' ? null : true };
+    case 'group': {
+      const [gid, ...more] = kv;
+      if (id === 'create') return { op: 'group', id: gid, shapes: more.filter((x) => !x.includes('=')), ...kvPatch(more.filter((x) => x.includes('='))) };
+      if (id === 'join') return { op: 'joinGroup', id: gid, shapes: more };
+      if (id === 'leave') return { op: 'leaveGroup', shapes: [gid, ...more] };
+      if (id === 'rm') return { op: 'removeGroup', id: gid };
+      throw new Error(`Unknown group line "${line}"`);
+    }
     case 'face': {
       const [faces, kind, value, ...rest] = kv;
       const content = { kind };
@@ -509,7 +572,7 @@ function lineToOp(line) {
       return { op: 'faces', id, faces: faces === 'all' ? 'all' : faces.split(','), content };
     }
     default:
-      throw new Error(`Batch lines support add, set, nudge, rm and face; got "${line}"`);
+      throw new Error(`Batch lines support add, set, nudge, rm, face, mask and group; got "${line}"`);
   }
 }
 

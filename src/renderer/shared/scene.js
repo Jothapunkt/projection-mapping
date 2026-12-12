@@ -4,10 +4,11 @@ import * as THREE from 'three';
 
 export const CUBOID_FACES = ['right', 'left', 'top', 'bottom', 'front', 'back']; // BoxGeometry material order
 export const CYLINDER_FACES = ['side', 'top', 'bottom']; // CylinderGeometry group order
+export const PANEL_FACES = ['front'];
 const DEG = Math.PI / 180;
 
 export function facesFor(type) {
-  return type === 'cylinder' ? CYLINDER_FACES : CUBOID_FACES;
+  return type === 'cylinder' ? CYLINDER_FACES : type === 'panel' ? PANEL_FACES : CUBOID_FACES;
 }
 
 // Colors are passed straight through (no color management) so a face set to #ff0000 sends
@@ -257,6 +258,7 @@ const FRAG = /* glsl */ `
 
 function faceAspect(shape, face) {
   if (shape.type === 'cylinder') return face === 'side' ? (2 * Math.PI * shape.radius) / shape.height : 1;
+  if (shape.type === 'panel') return shape.size.x / shape.size.y;
   const { x, y, z } = shape.size;
   if (face === 'front' || face === 'back') return x / y;
   if (face === 'left' || face === 'right') return z / y;
@@ -274,7 +276,16 @@ function makeFaceMaterial(shape, face, faceIndex, settings, media) {
     uBrightness: { value: 1 },
     uUvTransform: { value: new THREE.Matrix3() },
   };
-  if (settings.testPattern) {
+  const solo = settings.solo;
+  if (shape.mask) {
+    // Mask / occluder: always black.
+    uniforms.uBrightness.value = 0;
+  } else if (solo) {
+    // Solo: the chosen shape (or group) white, everything else black.
+    const on = shape.id === solo || shape.group === solo;
+    uniforms.uColor.value = new THREE.Vector3(1, 1, 1);
+    uniforms.uBrightness.value = on ? 1 : 0;
+  } else if (settings.testPattern) {
     uniforms.uMap.value = patternTexture(shape.id, face, faceIndex, fa);
     uniforms.uHasMap.value = true;
   } else if (f.kind === 'off') {
@@ -298,7 +309,7 @@ function makeFaceMaterial(shape, face, faceIndex, settings, media) {
       uniforms.uUvTransform.value.setUvTransform((1 - rx) / 2, (1 - ry) / 2, rx, ry, (f.rotation || 0) * DEG, 0.5, 0.5);
     }
   }
-  return new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: FRAG });
+  return new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: FRAG, side: shape.type === 'panel' ? THREE.DoubleSide : THREE.FrontSide });
 }
 
 function makeGeometry(shape) {
@@ -306,28 +317,40 @@ function makeGeometry(shape) {
     // thetaStart = PI puts the texture seam at the back (-z), away from a projector in front.
     return new THREE.CylinderGeometry(shape.radius, shape.radius, shape.height, shape.segments, 1, false, Math.PI, Math.PI * 2);
   }
+  if (shape.type === 'panel') return new THREE.PlaneGeometry(shape.size.x, shape.size.y);
   return new THREE.BoxGeometry(shape.size.x, shape.size.y, shape.size.z);
 }
 
 /** Build a group with one mesh per visible shape. */
 export function buildShapes(state, media, { edges = false, edgeColor = 0xffffff } = {}) {
   const group = new THREE.Group();
+  // Groups move their shapes together: one Object3D per group with the group's transform.
+  const groupNodes = new Map();
+  for (const g of state.groups || []) {
+    const node = new THREE.Group();
+    node.name = `group:${g.id}`;
+    node.position.set(g.position.x, g.position.y, g.position.z);
+    node.rotation.set(g.rotation.x * DEG, g.rotation.y * DEG, g.rotation.z * DEG, 'YXZ');
+    groupNodes.set(g.id, node);
+    group.add(node);
+  }
   for (const shape of state.shapes) {
     if (!shape.visible) continue;
     const geom = makeGeometry(shape);
     const faces = facesFor(shape.type);
     const mats = faces.map((face, i) => makeFaceMaterial(shape, face, i, state.settings, media));
-    const mesh = new THREE.Mesh(geom, mats);
+    const mesh = new THREE.Mesh(geom, shape.type === 'panel' ? mats[0] : mats);
     mesh.name = shape.id;
     mesh.userData.shapeId = shape.id;
     mesh.position.set(shape.position.x, shape.position.y, shape.position.z);
     mesh.rotation.set(shape.rotation.x * DEG, shape.rotation.y * DEG, shape.rotation.z * DEG, 'YXZ');
-    if (edges || state.settings.showEdges || state.settings.testPattern) {
+    // Solo shows only the chosen shape: no outlines on the others.
+    if (edges || ((state.settings.showEdges || state.settings.testPattern) && !state.settings.solo)) {
       const lines = new THREE.LineSegments(new THREE.EdgesGeometry(geom, 25), new THREE.LineBasicMaterial({ color: edgeColor }));
       lines.raycast = () => {};
       mesh.add(lines);
     }
-    group.add(mesh);
+    (groupNodes.get(shape.group) || group).add(mesh);
   }
   return group;
 }
