@@ -1,0 +1,357 @@
+// Builds a three.js scene from the scene state. Shared by the output window (rendered
+// through the projector camera) and the config window (3D preview).
+import * as THREE from 'three';
+
+export const CUBOID_FACES = ['right', 'left', 'top', 'bottom', 'front', 'back']; // BoxGeometry material order
+export const CYLINDER_FACES = ['side', 'top', 'bottom']; // CylinderGeometry group order
+const DEG = Math.PI / 180;
+
+export function facesFor(type) {
+  return type === 'cylinder' ? CYLINDER_FACES : CUBOID_FACES;
+}
+
+// Colors are passed straight through (no color management) so a face set to #ff0000 sends
+// exactly 255,0,0 to the projector.
+export function hexToVec3(hex) {
+  const n = parseInt(String(hex || '#000000').slice(1), 16) || 0;
+  return new THREE.Vector3(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Media: images, animated GIFs (decoded with WebCodecs ImageDecoder) and videos.
+// ---------------------------------------------------------------------------------------------
+class MediaEntry {
+  constructor(url, name) {
+    this.name = name;
+    this.url = url;
+    this.texture = null;
+    this.aspect = 1;
+    this.frames = null; // GIF frames: [{ bitmap, end }]
+    this.duration = 0;
+    this.error = null;
+    this.ready = this._load().catch((err) => {
+      this.error = err;
+      console.warn(`Could not load media ${name}:`, err);
+    });
+  }
+
+  async _load() {
+    const ext = this.name.split('.').pop().toLowerCase();
+    if (['mp4', 'webm', 'mov'].includes(ext)) return this._loadVideo();
+    const res = await fetch(this.url, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    if (ext === 'gif' && 'ImageDecoder' in window) return this._loadGif(blob);
+    const bitmap = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+    this.aspect = bitmap.width / bitmap.height;
+    this.texture = this._configure(new THREE.Texture(bitmap));
+    this.texture.flipY = false; // already flipped by createImageBitmap
+    this.texture.needsUpdate = true;
+  }
+
+  async _loadGif(blob) {
+    const decoder = new ImageDecoder({ data: blob.stream(), type: 'image/gif' });
+    await decoder.tracks.ready;
+    await decoder.completed;
+    const count = decoder.tracks.selectedTrack.frameCount;
+    const frames = [];
+    let t = 0;
+    for (let i = 0; i < count; i++) {
+      const { image } = await decoder.decode({ frameIndex: i });
+      const bitmap = await createImageBitmap(image);
+      // Browsers treat very short GIF delays as 100 ms.
+      const ms = image.duration ? image.duration / 1000 : 100;
+      t += ms < 20 ? 100 : ms;
+      frames.push({ bitmap, end: t });
+      image.close();
+    }
+    decoder.close();
+    this.frames = frames;
+    this.duration = t;
+    const { width, height } = frames[0].bitmap;
+    this.aspect = width / height;
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.ctx = this.canvas.getContext('2d');
+    this.ctx.drawImage(frames[0].bitmap, 0, 0);
+    this.currentFrame = 0;
+    this.texture = this._configure(new THREE.CanvasTexture(this.canvas));
+  }
+
+  async _loadVideo() {
+    const video = document.createElement('video');
+    video.crossOrigin = 'anonymous';
+    video.src = this.url;
+    video.loop = true;
+    video.muted = true;
+    video.playsInline = true;
+    await new Promise((resolve, reject) => {
+      video.onloadedmetadata = resolve;
+      video.onerror = () => reject(new Error('video failed to load'));
+    });
+    await video.play().catch(() => {});
+    this.video = video;
+    this.aspect = video.videoWidth / video.videoHeight || 1;
+    this.texture = this._configure(new THREE.VideoTexture(video));
+  }
+
+  _configure(tex) {
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    return tex;
+  }
+
+  update(nowMs) {
+    if (!this.frames || this.frames.length < 2) return;
+    const t = nowMs % this.duration;
+    let i = 0;
+    while (i < this.frames.length - 1 && this.frames[i].end <= t) i++;
+    if (i !== this.currentFrame) {
+      this.currentFrame = i;
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      this.ctx.drawImage(this.frames[i].bitmap, 0, 0);
+      this.texture.needsUpdate = true;
+    }
+  }
+
+  dispose() {
+    if (this.texture) this.texture.dispose();
+    if (this.video) {
+      this.video.pause();
+      this.video.removeAttribute('src');
+      this.video.load();
+    }
+    if (this.frames) this.frames.forEach((f) => f.bitmap.close());
+  }
+}
+
+export class MediaCache {
+  constructor(apiBase) {
+    this.apiBase = apiBase;
+    this.entries = new Map();
+    this.version = 0; // bumps when something finishes loading, so the scene can rebuild
+    this.onLoaded = null;
+  }
+
+  get(name) {
+    if (!name) return null;
+    let e = this.entries.get(name);
+    if (!e) {
+      e = new MediaEntry(`${this.apiBase}/media/${encodeURIComponent(name)}`, name);
+      this.entries.set(name, e);
+      e.ready.then(() => {
+        this.version++;
+        if (this.onLoaded) this.onLoaded(name);
+      });
+    }
+    return e;
+  }
+
+  // Drop entries for files that no longer exist (or were replaced).
+  sync(names) {
+    for (const [name, e] of this.entries) {
+      if (!names.includes(name)) {
+        e.dispose();
+        this.entries.delete(name);
+      }
+    }
+  }
+
+  reload(name) {
+    const e = this.entries.get(name);
+    if (e) {
+      e.dispose();
+      this.entries.delete(name);
+    }
+  }
+
+  update(nowMs) {
+    for (const e of this.entries.values()) e.update(nowMs);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calibration pattern textures: distinct color per face, a 10x10 grid, a border, a label
+// naming the shape and face, and an arrow showing which way is "up" in the face's image.
+// ---------------------------------------------------------------------------------------------
+const patternCache = new Map();
+const PATTERN_COLORS = ['#d62828', '#2a9d8f', '#1d4ed8', '#e9c46a', '#8338ec', '#f77f00'];
+
+function patternTexture(shapeId, face, faceIndex, aspect) {
+  const key = `${shapeId}:${face}:${aspect.toFixed(2)}`;
+  if (patternCache.has(key)) return patternCache.get(key);
+  const w = aspect >= 1 ? 1024 : Math.max(128, Math.round(1024 * aspect));
+  const h = aspect >= 1 ? Math.max(128, Math.round(1024 / aspect)) : 1024;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d');
+  g.fillStyle = PATTERN_COLORS[faceIndex % PATTERN_COLORS.length];
+  g.fillRect(0, 0, w, h);
+  g.strokeStyle = 'rgba(255,255,255,0.55)';
+  g.lineWidth = Math.max(2, Math.min(w, h) / 200);
+  for (let i = 1; i < 10; i++) {
+    g.beginPath();
+    g.moveTo((w * i) / 10, 0);
+    g.lineTo((w * i) / 10, h);
+    g.moveTo(0, (h * i) / 10);
+    g.lineTo(w, (h * i) / 10);
+    g.stroke();
+  }
+  g.strokeStyle = '#ffffff';
+  g.lineWidth = Math.max(6, Math.min(w, h) / 40);
+  g.strokeRect(g.lineWidth / 2, g.lineWidth / 2, w - g.lineWidth, h - g.lineWidth);
+  // Center cross
+  g.lineWidth = Math.max(3, Math.min(w, h) / 120);
+  g.beginPath();
+  g.moveTo(w / 2 - w / 12, h / 2);
+  g.lineTo(w / 2 + w / 12, h / 2);
+  g.moveTo(w / 2, h / 2 - h / 12);
+  g.lineTo(w / 2, h / 2 + h / 12);
+  g.stroke();
+  // Labels
+  const fs = Math.min(w, h) / 9;
+  g.fillStyle = '#ffffff';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.font = `bold ${fs}px sans-serif`;
+  g.fillText(face.toUpperCase(), w / 2, h / 2 + fs * 1.4);
+  g.font = `${fs * 0.7}px sans-serif`;
+  g.fillText(shapeId, w / 2, h / 2 - fs * 1.4);
+  g.font = `bold ${fs}px sans-serif`;
+  g.fillText('▲', w / 2, fs * 0.9);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.NoColorSpace;
+  patternCache.set(key, tex);
+  return tex;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Face material: unlit, exact colors, with stretch / cover / contain image fitting.
+// ---------------------------------------------------------------------------------------------
+const VERT = /* glsl */ `
+  uniform mat3 uUvTransform;
+  varying vec2 vUv;
+  void main() {
+    vUv = (uUvTransform * vec3(uv, 1.0)).xy;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }`;
+const FRAG = /* glsl */ `
+  uniform vec3 uColor;
+  uniform sampler2D uMap;
+  uniform bool uHasMap;
+  uniform bool uContain;
+  uniform float uBrightness;
+  varying vec2 vUv;
+  void main() {
+    vec3 c = uColor;
+    if (uHasMap) {
+      bool outside = vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0;
+      c = (uContain && outside) ? vec3(0.0) : texture2D(uMap, vUv).rgb;
+    }
+    gl_FragColor = vec4(c * uBrightness, 1.0);
+  }`;
+
+function faceAspect(shape, face) {
+  if (shape.type === 'cylinder') return face === 'side' ? (2 * Math.PI * shape.radius) / shape.height : 1;
+  const { x, y, z } = shape.size;
+  if (face === 'front' || face === 'back') return x / y;
+  if (face === 'left' || face === 'right') return z / y;
+  return x / z; // top, bottom
+}
+
+function makeFaceMaterial(shape, face, faceIndex, settings, media) {
+  const f = shape.faces[face] || { kind: 'color', color: '#ffffff' };
+  const fa = faceAspect(shape, face);
+  const uniforms = {
+    uColor: { value: new THREE.Vector3(0, 0, 0) },
+    uMap: { value: null },
+    uHasMap: { value: false },
+    uContain: { value: false },
+    uBrightness: { value: 1 },
+    uUvTransform: { value: new THREE.Matrix3() },
+  };
+  if (settings.testPattern) {
+    uniforms.uMap.value = patternTexture(shape.id, face, faceIndex, fa);
+    uniforms.uHasMap.value = true;
+  } else if (f.kind === 'off') {
+    uniforms.uBrightness.value = 0;
+  } else {
+    uniforms.uColor.value = hexToVec3(f.color);
+    uniforms.uBrightness.value = f.brightness ?? 1;
+    const entry = f.kind === 'media' ? media.get(f.media) : null;
+    if (entry && entry.texture) {
+      uniforms.uMap.value = entry.texture;
+      uniforms.uHasMap.value = true;
+      let ia = entry.aspect || 1;
+      const rot = ((f.rotation || 0) % 360 + 360) % 360;
+      if (Math.abs(rot - 90) < 45 || Math.abs(rot - 270) < 45) ia = 1 / ia;
+      let rx = 1;
+      let ry = 1;
+      const k = fa / ia;
+      if (f.fit === 'cover') k < 1 ? (rx = k) : (ry = 1 / k);
+      if (f.fit === 'contain') k > 1 ? (rx = k) : (ry = 1 / k);
+      uniforms.uContain.value = f.fit === 'contain';
+      uniforms.uUvTransform.value.setUvTransform((1 - rx) / 2, (1 - ry) / 2, rx, ry, (f.rotation || 0) * DEG, 0.5, 0.5);
+    }
+  }
+  return new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: FRAG });
+}
+
+function makeGeometry(shape) {
+  if (shape.type === 'cylinder') {
+    // thetaStart = PI puts the texture seam at the back (-z), away from a projector in front.
+    return new THREE.CylinderGeometry(shape.radius, shape.radius, shape.height, shape.segments, 1, false, Math.PI, Math.PI * 2);
+  }
+  return new THREE.BoxGeometry(shape.size.x, shape.size.y, shape.size.z);
+}
+
+/** Build a group with one mesh per visible shape. */
+export function buildShapes(state, media, { edges = false, edgeColor = 0xffffff } = {}) {
+  const group = new THREE.Group();
+  for (const shape of state.shapes) {
+    if (!shape.visible) continue;
+    const geom = makeGeometry(shape);
+    const faces = facesFor(shape.type);
+    const mats = faces.map((face, i) => makeFaceMaterial(shape, face, i, state.settings, media));
+    const mesh = new THREE.Mesh(geom, mats);
+    mesh.name = shape.id;
+    mesh.userData.shapeId = shape.id;
+    mesh.position.set(shape.position.x, shape.position.y, shape.position.z);
+    mesh.rotation.set(shape.rotation.x * DEG, shape.rotation.y * DEG, shape.rotation.z * DEG, 'YXZ');
+    if (edges || state.settings.showEdges || state.settings.testPattern) {
+      const lines = new THREE.LineSegments(new THREE.EdgesGeometry(geom, 25), new THREE.LineBasicMaterial({ color: edgeColor }));
+      lines.raycast = () => {};
+      mesh.add(lines);
+    }
+    group.add(mesh);
+  }
+  return group;
+}
+
+export function disposeGroup(group) {
+  group.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) [].concat(o.material).forEach((m) => m.dispose());
+  });
+}
+
+/** Apply the projector pose and lens to a PerspectiveCamera. */
+export function applyProjector(camera, p, aspect) {
+  camera.position.set(p.position.x, p.position.y, p.position.z);
+  camera.rotation.set(p.rotation.x * DEG, p.rotation.y * DEG, p.rotation.z * DEG, 'YXZ');
+  camera.fov = p.fov;
+  camera.aspect = aspect;
+  camera.near = p.near;
+  camera.far = p.far;
+  camera.updateProjectionMatrix();
+  // Lens shift: move the image by a fraction of its size (projector-style offset).
+  const e = camera.projectionMatrix.elements;
+  e[8] = 2 * (p.lensShift?.x || 0);
+  e[9] = 2 * (p.lensShift?.y || 0);
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  camera.updateMatrixWorld(true);
+}

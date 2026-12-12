@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Projection Mapping — Output</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #hint { position: fixed; left: 12px; bottom: 10px; color: #666; font: 12px sans-serif; transition: opacity 1s; }
+  </style>
+  <script type="importmap">
+    { "imports": { "three": "../../../node_modules/three/build/three.module.js" } }
+  </script>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="hint">Output window · F11 toggles fullscreen</div>
+  <script type="module" src="./output.js"></script>
+</body>
+</html>

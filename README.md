@@ -1,0 +1,111 @@
+# Projection Mapping
+
+![Config window (left) and projector output with the test pattern (right)](docs/screenshot.png)
+
+Projection mapping onto simple 3D objects (cuboids and cylinders), with a projector output window,
+a configuration window, a webcam for a feedback loop, and an HTTP API + CLI so the mapping can be
+adjusted live by a script or by Claude.
+
+## How it works
+
+You model the real objects in front of the projector (position, rotation, size) and the projector
+itself (position, rotation, field of view, lens shift). The app renders the scene from the
+projector's point of view, fullscreen on the projector, so each face lands on the matching real
+surface. Every face can show a flat color, an image, an animated GIF or a video, or be turned off.
+
+- **Output window**: opens fullscreen on the second monitor (the projector). If only one monitor
+  is connected it opens as a normal window. F11 toggles fullscreen.
+- **Config window**: opens on the main monitor. Shapes list, shape and face editor, projector and
+  output settings, media library, webcam picker, and a preview with three views: free 3D view,
+  "through projector" (what the output shows), and the live webcam image.
+- **API + CLI**: everything in the config window is also available over HTTP on
+  `http://127.0.0.1:7777`, plus a webcam snapshot and a screenshot of the output. See
+  [docs/API.md](docs/API.md).
+
+## Run it
+
+Needs [Node.js](https://nodejs.org) 18 or newer (22 LTS recommended). Works on Windows, macOS and Linux.
+
+```sh
+git clone https://github.com/Jothapunkt/projection-mapping.git
+cd projection-mapping
+npm install
+npm start
+```
+
+On macOS, allow camera access for Electron/Terminal when asked. On Windows, if the firewall asks,
+the API only listens on localhost, so you can decline network access.
+
+### Options
+
+Pass after `npm start --` (or set the matching `PM_*` environment variable):
+
+| Option | Default | |
+|---|---|---|
+| `--port 7777` | 7777 | API port (`PM_PORT`) |
+| `--host 127.0.0.1` | localhost only | Use `0.0.0.0` to reach the API from another machine; then also set `--token` |
+| `--token SECRET` | none | Require `Authorization: Bearer SECRET` (or `?token=`) on API calls |
+| `--display ID` | first non-main monitor | Which monitor gets the output window (see `pm displays`) |
+| `--windowed` | off | Don't go fullscreen on start |
+| `--data DIR` | app data folder | Where `project.json` and `media/` live |
+| `--project FILE` | `DIR/project.json` | Scene file (autosaved on every change) |
+| `--fake-webcam` | off | Use Chromium's synthetic test video instead of a camera |
+
+Example: `npm start -- --display 2 --port 8000`
+
+## Units and coordinates
+
+- Meters and degrees. Y is up, the floor is y = 0, +Z points from the objects toward the viewer.
+- Shape `position` is the center of the shape. Rotation is applied yaw (Y), then pitch (X), then roll (Z).
+- Cuboid faces: `front` (+Z), `back` (−Z), `left` (−X), `right` (+X), `top` (+Y), `bottom` (−Y).
+  Cylinder faces: `side`, `top`, `bottom`. The image seam on a cylinder side is at the back.
+- Projector: `fov` is the **vertical** field of view. `lensShift` moves the image by a fraction of
+  its size (`lensShift.y = 0.5` = image moved up by half its height), like the lens shift / offset
+  in a projector's spec sheet. Most projectors project upwards from the lens axis, so a positive
+  `lensShift.y` is typical for a table-mounted projector.
+
+## Calibrating
+
+1. Measure roughly where the projector is relative to your objects and enter it under Projector,
+   or use "Aim at selected shape".
+2. Turn on **Test pattern**: every face gets a distinct color, a grid, an outline, its name and an
+   arrow pointing to the face's "up".
+3. Adjust projector rotation, FOV and position until the outlines match the real edges. The webcam
+   view helps when you can't see the objects from your desk.
+4. Turn the test pattern off and assign colors or media to faces.
+
+## CLI
+
+```sh
+npm run cli -- help            # or: node bin/pm.js help
+node bin/pm.js shapes
+node bin/pm.js set box1 position.x=0.12 rotation.y=30
+node bin/pm.js nudge projector rotation.x=-0.5
+node bin/pm.js face cyl1 side media fire.gif fit=cover
+node bin/pm.js face box1 all color #ff0000
+node bin/pm.js pattern on
+node bin/pm.js capture         # saves a webcam frame and an output screenshot into ./captures
+```
+
+`npm link` makes it available as `pm` everywhere.
+
+## Project layout
+
+```
+src/main/main.js        Electron main process: windows, displays, IPC, services
+src/main/state.js       Scene model, validation, undo/redo, autosave
+src/main/media.js       Media library (images, GIFs, videos)
+src/main/api.js         HTTP API
+src/preload.js          Bridge between windows and the main process
+src/renderer/shared/scene.js   Builds the three.js scene, GIF decoding, projector camera
+src/renderer/output/    Projector output window
+src/renderer/config/    Configuration window
+bin/pm.js               CLI
+test/                   Unit tests (npm test)
+```
+
+## Roadmap ideas
+
+- Automatic calibration from the webcam (detect test pattern corners, solve the projector pose).
+- Corner-pin / mesh warp on top of the 3D mapping for fine correction.
+- More shapes (planes, spheres, imported meshes) and per-face effects.

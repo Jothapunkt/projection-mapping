@@ -1,0 +1,36 @@
+'use strict';
+// Bridge between the sandboxed renderer windows and the main process.
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+const listen = (channel) => (cb) => {
+  const fn = (_e, payload) => cb(payload);
+  ipcRenderer.on(channel, fn);
+  return () => ipcRenderer.removeListener(channel, fn);
+};
+
+contextBridge.exposeInMainWorld('pm', {
+  info: () => ipcRenderer.invoke('pm:info'),
+  getState: () => ipcRenderer.invoke('pm:state'),
+  call: (method, ...args) => ipcRenderer.invoke('pm:store', method, args),
+  lookAt: (target) => ipcRenderer.invoke('pm:lookAt', target),
+  listMedia: () => ipcRenderer.invoke('pm:media:list'),
+  importMedia: () => ipcRenderer.invoke('pm:media:import'),
+  removeMedia: (name) => ipcRenderer.invoke('pm:media:remove', name),
+  displays: () => ipcRenderer.invoke('pm:displays'),
+  setOutput: (opts) => ipcRenderer.invoke('pm:output', opts),
+  onState: listen('pm:state'),
+  onMedia: listen('pm:media'),
+  onDisplays: listen('pm:displays'),
+  // Main process asks this window for something (webcam frame, screenshot) and waits for the answer.
+  onRequest: (handler) => {
+    ipcRenderer.on('pm:request', async (_e, { id, channel, payload }) => {
+      try {
+        const result = await handler(channel, payload);
+        ipcRenderer.send('pm:response', { id, ok: true, result });
+      } catch (err) {
+        ipcRenderer.send('pm:response', { id, ok: false, error: String((err && err.message) || err) });
+      }
+    });
+  },
+});
