@@ -15,9 +15,16 @@ API `http://127.0.0.1:7777`). `pm help` lists everything.
   images when the numbers don't make sense.
 - **Map every surface you can see.** Unless the user says otherwise, model each separate surface in
   the camera view as its own shape, down to individual items. On a bookshelf, every book is its own
-  cuboid, and so is each shelf board. A desk with a monitor and a mug is a desk top, a monitor and a
-  cylinder. Only cuboids and cylinders exist, so approximate other forms with them, and say what you
-  approximated.
+  shape, and so is each shelf board. A desk with a monitor and a mug is a desk top, a monitor and a mug.
+- **Model every object in detail, with the shape type that matches its real form.** A projection
+  only lands where the model says the surface is, so a vase modeled as a cylinder spills light past its
+  neck and leaves its belly dark. Don't approximate with boxes and cylinders when a better type exists
+  (see "Choosing the shape type" below): rounded edges get a `bevel`, tapering things are cones /
+  frustums, round things are spheres or lathe profiles, flat irregular things are extrusions, and
+  anything complex is an imported model. Measure or estimate real dimensions (rim radius, neck height,
+  edge radius) rather than bounding boxes, and keep refining until the numbers say the object fits
+  (step 5). Only stop at a simpler model if the user asks for it or the object is too small to matter
+  (smaller than ~2 projector pixels of difference), and say so.
 - **Work in batches.** Put many changes into one `pm batch <file>` or `pm do "..." "..."` call. That's
   one round trip and one undo step. Add `--measure` to measure in the same call.
 - **Pick a dot color that doesn't clash with the scene,** like a key color for a greenscreen. Run
@@ -50,11 +57,45 @@ Write all shapes into one file and apply it:
 add cuboid id=shelf  position.x=0    position.y=0.40  position.z=0     size.x=0.80 size.y=0.02 size.z=0.25
 add cuboid id=book1  position.x=-0.35 position.y=0.52 position.z=0.02  size.x=0.03 size.y=0.22 size.z=0.16
 add cuboid id=book2  position.x=-0.31 position.y=0.51 position.z=0.02  size.x=0.04 size.y=0.20 size.z=0.15
-add cylinder id=vase position.x=0.30 position.y=0.51 radius=0.05 height=0.20
+add lathe id=vase position.x=0.30 position.y=0.41 profile=[[0,0],[0.04,0],[0.055,0.06],[0.03,0.17],[0.035,0.2]]
 ```
 
 `pm batch shelf.txt`. Faster for furniture: `pm shelf shelf1 width=0.8 height=1.2 depth=0.3 rows=4 cols=1
 position.x=...` builds the boards as one group. Then add the books inside it.
+
+#### Choosing the shape type
+
+| Real object | Shape | Example |
+|---|---|---|
+| Box, book, cabinet with sharp edges | `cuboid` | `add cuboid id=book1 size.x=0.03 size.y=0.22 size.z=0.16` |
+| Box with rounded edges (speaker, phone, cushion, worn book) | `cuboid` + `bevel` (edge radius, m) | `add cuboid id=speaker size.x=0.2 size.y=0.3 size.z=0.18 bevel=0.015` |
+| Can, candle, pipe | `cylinder` | `add cylinder id=can radius=0.033 height=0.115` |
+| Lamp shade, bucket, flower pot, traffic cone | `cylinder` + `radiusTop` | `add cylinder id=pot radius=0.06 radiusTop=0.08 height=0.12` |
+| Ball, globe, round lamp | `sphere` | `add sphere id=globe radius=0.15 position.y=0.15` |
+| Ramp, roof, lectern, sloped stand | `wedge` | `add wedge id=stand size.x=0.3 size.y=0.1 size.z=0.25` |
+| Vase, bottle, bowl, cup, glass, lamp base, anything turned | `lathe` | `add lathe id=vase profile=[[0,0],[0.05,0],[0.08,0.1],[0.035,0.24],[0.04,0.28]]` |
+| Flat irregular object (sign, cut-out, picture frame, keyboard outline) | `extrusion` | `add extrusion id=sign outline=[[-0.1,0],[0.1,0],[0,0.15]] depth=0.01` |
+| Anything else (figurine, chair, plant pot with handles) | `mesh` from a 3D model | `pm model add statue.stl id=statue scale=0.001 anchor=bottom` |
+| Poster, screen, wall area | `panel` | `add panel id=poster size.x=0.42 size.y=0.59` |
+
+- **Lathe profiles**: list `[radius, y]` from the bottom up, enough points to follow every bulge and
+  neck (5–15 for a vase; more where the curve is tight). Read radii from the webcam silhouette at
+  several heights, or ask the user to measure the widest and narrowest points. The shape's position is
+  the profile's origin, so with y starting at 0, `position.y` is where it stands. A bowl or cup is an
+  open profile that turns back inward for the inside wall (`[[0,0],[0.06,0],[0.08,0.07],[0.075,0.07],[0.055,0.005]]`).
+- **Quoting**: point lists contain commas and brackets. In PowerShell put the whole argument in
+  single quotes (`pm add lathe id=vase 'profile=[[0,0],[0.05,0]]'`), or use a batch file, where lines
+  need no quoting.
+- **Extrusion outlines**: `[x, y]` around the outline in the shape's XY plane; the front face is +Z.
+- **Models**: OBJ, STL, PLY or GLB (no Draco). Ask the user for a model if one exists (a manufacturer
+  CAD file, a 3D print file, a phone scan). `pm model info <name>` tells the size in model units, so you
+  can pick `scale` (0.001 for mm). `anchor=bottom` makes `position` the middle of its base.
+- **Named points**: give any shape extra landmarks where it has a clear corner or mark:
+  `set statue points.nose=[0,0.21,0.04]` adds `statue:nose`.
+- `pm geometry <id>` prints triangles, face areas and world bounds; use it to check a shape's real
+  extent before and after a change.
+- `pm landmarks points` lists the landmark names of the new types (spheres: top/front/...;
+  lathes: `p<i>-front` for profile point i; meshes: `min-x`... extreme vertices).
 
 - **Groups.** Things that move together (a board made of 8 panels, a shelf and its books) go in a
   group: `pm group create board panel1 panel2 ...` (shapes keep their place). `pm nudge board
@@ -112,6 +153,12 @@ pm do "nudge book3 position.x=0.01" "set book4 size.y=0.21" --measure
 
 `--measure` does not change the projector, so you see whether the shape change helped (compare that
 surface's error). When the shapes are right, run `pm calibrate` again to refit the projector.
+
+Curved and detailed shapes are refined the same way, by their parameters: `set vase profile=[...]`
+with one radius changed, `nudge pot radiusTop=0.005`, `nudge speaker bevel=0.003`. A surface is done
+when its `rmsPx` is close to the best surfaces and nearly all its dots are inliers. Then check its
+outline: `pm measure --debug` draws the model's silhouette from the webcam's pose (magenta) over the
+real object; a gap between the line and the object's edge shows where the form is still wrong.
 `pm measure` checks the current mapping at any time without changing anything.
 
 ### 6. Check visually (only when needed)

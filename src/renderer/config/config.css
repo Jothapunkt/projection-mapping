@@ -54,3 +54,7 @@ select { max-width: 100%; }
 .ws-name { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ws-name.dirty::after { content: ' •'; color: #ffcc00; }
 #wsRecent { width: 100%; }
+.media-item .model-thumb { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font: 600 18px sans-serif; color: #8a8f98; }
+textarea { width: 100%; box-sizing: border-box; background: #101114; color: inherit; border: 1px solid #2a2d33; border-radius: 4px; font: 11px monospace; resize: vertical; }
+textarea.bad { border-color: #ff3b30; }
+#addMore { width: 100%; }

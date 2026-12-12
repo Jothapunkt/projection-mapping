@@ -2,7 +2,9 @@
 
 ![Config window (left) and projector output with the test pattern (right)](docs/screenshot.png)
 
-Projection mapping onto simple 3D objects (cuboids, cylinders and flat panels, optionally in groups), with a projector output window,
+Projection mapping onto 3D objects (cuboids with sharp or rounded edges, cylinders and cones, spheres,
+wedges, turned profiles like vases and bowls, extruded outlines, flat panels and imported 3D models,
+optionally in groups), with a projector output window,
 a configuration window, a webcam for a feedback loop, and an HTTP API + CLI so the mapping can be
 adjusted live by a script or by Claude.
 
@@ -80,10 +82,31 @@ another PC. Details in [docs/API.md](docs/API.md#workspaces).
 ## Units and coordinates
 
 - Meters and degrees. Y is up, the floor is y = 0, +Z points from the objects toward the viewer.
-- Shape `position` is the center of the shape. Rotation is applied yaw (Y), then pitch (X), then roll (Z).
-- Cuboid faces: `front` (+Z), `back` (−Z), `left` (−X), `right` (+X), `top` (+Y), `bottom` (−Y).
-  Cylinder faces: `side`, `top`, `bottom`. The image seam on a cylinder side is at the back.
-  Panels have one face, `front` (+Z).
+- Shape `position` is the center of the shape (lathe, extrusion and mesh shapes: their own origin,
+  see below). Rotation is applied yaw (Y), then pitch (X), then roll (Z).
+- Shapes in a group are positioned relative to the group, so moving the group moves all of them.
+
+### Shapes
+
+| Type | Geometry | Faces |
+|---|---|---|
+| `cuboid` | `size` {x,y,z}; `bevel` = radius of rounded edges and corners (0 = sharp) | `front` (+Z), `back`, `left` (−X), `right`, `top` (+Y), `bottom` |
+| `cylinder` | `radius`, `height`; `radiusTop` makes a cone (0) or frustum (lamp shade, bucket) | `side`, `top`, `bottom` |
+| `sphere` | `radius` | `surface` |
+| `wedge` | `size`; full height at the back (−Z), sloping down to the front bottom edge (ramp, roof, lectern) | `slope`, `back`, `bottom`, `left`, `right` |
+| `lathe` | `profile` [[radius, y], …] from bottom to top, turned around the Y axis (vase, bowl, bottle, lamp). Position = profile origin | `side`, `top`, `bottom` |
+| `extrusion` | `outline` [[x, y], …] in the XY plane, extruded along Z by `depth` (sign, cut-out, frame, an irregular flat object) | `front` (+Z), `back`, `side` |
+| `mesh` | `model` = an OBJ, STL, PLY or GLB file in the media folder; `scale` (number or {x,y,z}, e.g. 0.001 for mm), `anchor` = `origin`, `center` or `bottom` | `surface` |
+| `panel` | `size.x`, `size.y`, flat, one-sided | `front` (+Z) |
+
+Any shape can carry `points`: named points in its own coordinates (`{ "handle": [0.05, 0.1, 0] }`),
+which become extra landmarks `<id>:<name>` for the calibration. The image seam on round sides is at the
+back. Images on `side` / `surface` faces wrap around (u = around, v = along the profile); imported
+models use their own UVs or, without them, a projection from the front.
+
+The calibration, the simulated camera and the projector output all use the same triangle meshes
+(`src/shared/geometry.js`), so the measured geometry is exactly what is projected.
+
 - Shapes in a group are positioned relative to the group, so moving the group moves all of them.
 - Projector: `fov` is the **vertical** field of view. `lensShift` moves the image by a fraction of
   its size (`lensShift.y = 0.5` = image moved up by half its height), like the lens shift / offset
@@ -144,7 +167,8 @@ node bin/pm.js save shows/shelf.pmws   # save the workspace; pm open / pm recent
 ```
 src/main/main.js        Electron main process: windows, displays, IPC, services
 src/main/state.js       Scene model, validation, undo/redo, autosave
-src/main/media.js       Media library (images, GIFs, videos)
+src/main/media.js       Media library (images, GIFs, videos, 3D models)
+src/shared/geometry.js  Shape meshes and OBJ/STL/PLY/GLB parsers, shared by main and renderer
 src/main/workspace.js   Workspace files: save / open / recent list
 src/main/api.js         HTTP API
 src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera
@@ -159,4 +183,4 @@ test/                   Unit tests (npm test)
 ## Roadmap ideas
 
 - Corner-pin / mesh warp on top of the 3D mapping for fine correction.
-- More shapes (planes, spheres, imported meshes) and per-face effects.
+- Per-face effects, and faces on imported models (material groups).

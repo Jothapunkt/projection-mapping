@@ -8,7 +8,7 @@ const img = require('./image');
 
 function drawModel(out, state, cameraView, color = '#ff40ff') {
   const cam = M.prepared(cameraView);
-  for (const [a, b] of modelEdges(state)) {
+  for (const [a, b] of modelEdges(state, cameraView)) {
     const p = M.project(cam, a);
     const q = M.project(cam, b);
     if (p && q) img.line(out, p, q, color, Math.max(1, Math.round(out.width / 800)));

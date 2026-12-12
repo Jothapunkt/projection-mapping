@@ -226,6 +226,9 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
 
   // Media library
   route('GET', '/api/media', () => media.list());
+  // 3D models (mesh shapes) and the geometry of any shape
+  route('GET', '/api/models/:name', (req, p) => require('./calib/meshcast').modelInfo(p.name));
+  route('GET', '/api/shapes/:id/geometry', (req, p) => require('./calib/geometryinfo').shapeGeometry(store.get(), p.id));
   route('POST', '/api/media', async (req, p, q) => {
     const type = req.headers['content-type'] || '';
     if (type.startsWith('application/json')) {

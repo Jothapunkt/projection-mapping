@@ -6,16 +6,43 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 
-const CUBOID_FACES = ['front', 'back', 'left', 'right', 'top', 'bottom'];
-const CYLINDER_FACES = ['side', 'top', 'bottom'];
-const PANEL_FACES = ['front'];
-const SHAPE_TYPES = ['cuboid', 'cylinder', 'panel'];
+const GEOMETRY = require('../shared/geometry');
+
+const CUBOID_FACES = GEOMETRY.FACES.cuboid;
+const CYLINDER_FACES = GEOMETRY.FACES.cylinder;
+const PANEL_FACES = GEOMETRY.FACES.panel;
+const SHAPE_TYPES = GEOMETRY.SHAPE_TYPES;
+const ID_PREFIX = { cuboid: 'box', cylinder: 'cyl', panel: 'panel', sphere: 'sphere', wedge: 'wedge', lathe: 'lathe', extrusion: 'extr', mesh: 'mesh' };
+const ANCHORS = ['origin', 'center', 'bottom'];
 const FACE_KINDS = ['color', 'media', 'off'];
 const FITS = ['stretch', 'cover', 'contain'];
 const PALETTE = ['#ff3b30', '#34c759', '#007aff', '#ffcc00', '#af52de', '#ff9500', '#5ac8fa', '#ff2d55'];
 
 function facesFor(type) {
-  return type === 'cylinder' ? CYLINDER_FACES : type === 'panel' ? PANEL_FACES : CUBOID_FACES;
+  return GEOMETRY.FACES[type] || CUBOID_FACES;
+}
+
+// A list of 2D points: [[a, b], ...] or [{ <ka>, <kb> }, ...]. Returns null if fewer than `min`.
+function pointList(v, ka, kb, min) {
+  if (!Array.isArray(v)) return null;
+  const out = [];
+  for (const p of v) {
+    const a = num(Array.isArray(p) ? p[0] : isObj(p) ? p[ka] : NaN, NaN);
+    const b = num(Array.isArray(p) ? p[1] : isObj(p) ? p[kb] : NaN, NaN);
+    if (Number.isFinite(a) && Number.isFinite(b)) out.push([Math.round(a * 1e6) / 1e6, Math.round(b * 1e6) / 1e6]);
+  }
+  return out.length >= min ? out.slice(0, 4096) : null;
+}
+
+// Named points on a shape in its own coordinates, used as extra calibration landmarks.
+function namedPoints(v) {
+  if (!isObj(v)) return null;
+  const out = {};
+  for (const [k, p] of Object.entries(v)) {
+    if (!/^[\w.-]+$/.test(k) || !(isObj(p) || Array.isArray(p))) continue;
+    out[k] = vec3(p, { x: 0, y: 0, z: 0 });
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 function isObj(v) {
@@ -80,17 +107,57 @@ function normalizeShape(shape, index = 0) {
   if (typeof shape.group === 'string' && shape.group) out.group = shape.group;
   // Mask / occluder: always black, but still hides what is behind it (and counts as a surface).
   if (shape.mask) out.mask = true;
+  const pos = (v) => Math.max(0.001, v);
+  const size3 = (d) => {
+    const sz = vec3(shape.size, d);
+    return { x: pos(sz.x), y: pos(sz.y), z: pos(sz.z) };
+  };
+  const segments = (d, lo = 8) => Math.round(Math.max(lo, Math.min(256, num(shape.segments, d))));
   if (type === 'cuboid') {
     out.size = vec3(shape.size, { x: 0.3, y: 0.3, z: 0.3 });
+    // Rounded edges and corners: bevel radius in meters (0 = sharp box).
+    const bevel = Math.max(0, num(shape.bevel, 0));
+    if (bevel > 0) out.bevel = Math.min(bevel, Math.min(Math.abs(out.size.x), Math.abs(out.size.y), Math.abs(out.size.z)) / 2);
   } else if (type === 'panel') {
     // Flat rectangle in the shape's XY plane, facing +Z (front). size.z is ignored.
     const sz = vec3(shape.size, { x: 0.3, y: 0.3, z: 0 });
     out.size = { x: Math.max(0.001, sz.x), y: Math.max(0.001, sz.y), z: 0 };
-  } else {
-    out.radius = Math.max(0.001, num(shape.radius, 0.15));
-    out.height = Math.max(0.001, num(shape.height, 0.4));
-    out.segments = Math.round(Math.max(8, Math.min(256, num(shape.segments, 64))));
+  } else if (type === 'cylinder') {
+    out.radius = pos(num(shape.radius, 0.15));
+    // Cone / frustum: a different radius at the top (0 = pointed cone).
+    if (shape.radiusTop !== undefined && shape.radiusTop !== null && Number.isFinite(num(shape.radiusTop, NaN))) out.radiusTop = Math.max(0, num(shape.radiusTop, out.radius));
+    out.height = pos(num(shape.height, 0.4));
+    out.segments = segments(64);
+  } else if (type === 'sphere') {
+    out.radius = pos(num(shape.radius, 0.15));
+    out.segments = segments(48);
+  } else if (type === 'wedge') {
+    // Ramp: full height at the back (-Z), sloping down to the bottom front edge.
+    out.size = size3({ x: 0.3, y: 0.2, z: 0.3 });
+  } else if (type === 'lathe') {
+    // Surface of revolution around the shape's Y axis: [[radius, y], ...] from bottom to top, meters.
+    // The shape's position is the profile's origin (y = 0 of the profile), not its center.
+    const prof = pointList(shape.profile, 'r', 'y', 2);
+    out.profile = (prof || [[0, 0], [0.1, 0], [0.1, 0.2], [0, 0.2]]).map(([r, y]) => [Math.max(0, r), y]);
+    out.segments = segments(64);
+  } else if (type === 'extrusion') {
+    // 2D outline in the shape's XY plane ([[x, y], ...], meters, around the shape's origin), extruded
+    // along Z by `depth` (centered on z = 0). Front = +Z.
+    out.outline = pointList(shape.outline, 'x', 'y', 3) || [[-0.15, -0.1], [0.15, -0.1], [0.15, 0.1], [-0.15, 0.1]];
+    out.depth = pos(num(shape.depth, 0.02));
+  } else if (type === 'mesh') {
+    // Imported model (OBJ, STL, PLY or GLB in the media folder), in meters after `scale`.
+    // anchor: where the shape's position sits: the model's own origin, its bounding box center, or
+    // the middle of its bounding box bottom.
+    out.model = typeof shape.model === 'string' ? shape.model : '';
+    out.scale = typeof shape.scale === 'number' || typeof shape.scale === 'string' ? (() => {
+      const k = num(shape.scale, 1);
+      return { x: k, y: k, z: k };
+    })() : vec3(shape.scale, { x: 1, y: 1, z: 1 });
+    out.anchor = ANCHORS.includes(shape.anchor) ? shape.anchor : 'origin';
   }
+  const pts = namedPoints(shape.points);
+  if (pts) out.points = pts;
   const faces = isObj(shape.faces) ? shape.faces : {};
   out.faces = {};
   facesFor(type).forEach((f, i) => {
@@ -401,8 +468,9 @@ class SceneStore extends EventEmitter {
   addShape(shape) {
     shape = isObj(shape) ? { ...shape } : {};
     const type = SHAPE_TYPES.includes(shape.type) ? shape.type : 'cuboid';
+    if (shape.type && !SHAPE_TYPES.includes(shape.type)) throw httpError(400, `Unknown shape type "${shape.type}" (${SHAPE_TYPES.join(', ')})`);
     if (!shape.id) {
-      const prefix = type === 'cylinder' ? 'cyl' : type === 'panel' ? 'panel' : 'box';
+      const prefix = ID_PREFIX[type];
       let n = 1;
       while (this.state.shapes.some((s) => s.id === `${prefix}${n}`)) n++;
       shape.id = `${prefix}${n}`;
@@ -693,4 +761,5 @@ module.exports = {
   CUBOID_FACES,
   CYLINDER_FACES,
   PANEL_FACES,
+  SHAPE_TYPES,
 };
