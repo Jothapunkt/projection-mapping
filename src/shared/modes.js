@@ -22,6 +22,11 @@
       summary: 'The 3D workflow with simple shapes and a fixed budget of time and refinement rounds. The agent stops at the budget and hands the open points to you instead of looping.',
       budget: true,
     },
+    {
+      id: 'manual',
+      label: 'Manual (drag on the projector)',
+      summary: 'No automatic mapping: drag the corners (corner pin) or a mesh grid of the image directly on the projector until it sits on the objects. Seconds per fix, no camera needed. The warp also works as a final touch-up on top of every other mode.',
+    },
   ];
   const DEFAULT_MODE = 'max-effort';
   const DEFAULT_BUDGET = { minutes: 15, rounds: 2 };

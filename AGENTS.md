@@ -25,6 +25,10 @@ would be better: say so to the user instead. Don't change the mode yourself unle
 |---|---|---|
 | `max-effort` | The most accurate 3D model, needed for 3D effects; slow (an hour or more) | "Mode: max-effort" |
 | `fast-agent` | The 3D workflow with simple shapes, a fixed time and round budget, then hand over | "Mode: fast-agent" |
+| `manual` | The user aligns by hand on the projector (corner pin / mesh warp); you only help | "Mode: manual" |
+
+The touch-up warp ("Touch-up" below) works on top of every mode: when a few centimeters are left at
+the end, suggest that the user drags them into place instead of another measuring round.
 
 **In every mode, check the camera first**: `pm lens` must say the lens is calibrated. Uncorrected
 lens distortion bends straight edges by many pixels near the image border, and that alone puts
@@ -295,6 +299,37 @@ seconds; an agent loop costs an hour. Don't eyeball and nudge in a loop: every s
 Not allowed in this mode: more rounds than the budget, hand nudges in a loop (at most one
 `pm do ... --measure` per shape), `pm fit --profile` and `pm scanmesh` (they belong to max-effort),
 and looking at more than one or two images per round.
+
+## Mode: manual
+
+The user maps by hand: the whole projector image (or a grid of it) is dragged directly on the
+projector until it sits on the objects. You don't measure or fit anything.
+
+1. `pm mode start`. Set up what the user needs to see: `pm pattern on` (labelled faces and outlines)
+   and `pm warp edit on` (the control points appear on the projector).
+2. Tell the user how it works: drag a point with the mouse on the projector screen, or click it and
+   use the arrow keys (Shift = 10 px, Alt = 0.2 px), Tab = next point, R = reset, Esc = done. Start
+   with the corner pin (`pm warp grid 1x1`); if the image is right at the corners but off in the
+   middle, `pm warp grid 3x3` keeps what was dragged and adds points in between.
+3. If the user describes an offset instead ("top left 1 cm too far left"), move points yourself:
+   `pm warp move tl dx=-6 dy=0` (output pixels; `pm warp` prints the points in pixels).
+4. When the user is happy: `pm warp edit off`, `pm pattern off`, `pm save`, `pm mode stop`.
+
+Shapes and the projector pose stay as they are; if the scene has no shapes yet, a single `panel`
+covering the area works as a canvas for content.
+
+## Touch-up (all modes)
+
+The output warp moves parts of the rendered image after everything else, like the corner pin or
+mesh warp of VJ software. It fixes what is left after any mode in seconds.
+
+- `pm warp` shows it, `pm warp edit on|off` shows the draggable points on the projector, `pm warp
+  grid 1x1|3x3|...` changes the grid (keeps the current shape), `pm warp move <tl|tr|bl|br|i,j>
+  dx= dy=` moves points by output pixels, `pm warp off|on|reset`.
+- Calibrations and scans measure the unwarped projector (their patterns are drawn on top of the
+  warp). So after `pm calibrate` applies a new pose, reset the warp (`pm warp reset`) or the
+  correction is applied twice; `pm calibrate` warns about it.
+- The warp is saved with the workspace; `warpEdit` is not.
 
 ## Cameras and precision
 

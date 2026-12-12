@@ -138,6 +138,9 @@ function createCalibrator(store, io) {
       throw err;
     }
     const { _debug, ...summary } = result;
+    if (state.warp && state.warp.enabled && require('../../shared/warp').active(state.warp)) {
+      summary.warnings.push('An output warp (touch-up) is active. Calibrations measure the unwarped projector, so after applying this the warp corrects twice: reset it (pm warp reset) and touch up again if needed.');
+    }
     for (const id of skipped) summary.warnings.push(`Camera "${id}" skipped: it needs 6 landmarks first ("pm landmarks set ... --camera ${id}").`);
     for (const [id, msg] of Object.entries(captured.failed)) summary.warnings.push(`Camera "${id}" could not be read: ${msg}`);
     const apply = opts.apply !== false;

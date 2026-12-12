@@ -29,19 +29,224 @@ function resize() {
   renderer.setSize(window.innerWidth, window.innerHeight, false);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Output warp (touch-up): the scene is rendered into a texture, which is drawn through a mesh whose
+// corners / grid points are where the user dragged them. Calibration dots and scans are drawn on
+// their own canvas on top, so they always measure the unwarped projector.
+// ---------------------------------------------------------------------------------------------
+const W = globalThis.PMWarp;
+let editWarp = null; // warp being dragged (shown before it is committed)
+let warpTarget = null;
+const warpScene = new THREE.Scene();
+const warpCamera = new THREE.OrthographicCamera(0, 1, 0, 1, -1, 1); // x right, y down, 0..1
+let warpMesh = null;
+let warpKey = '';
+const currentWarp = () => editWarp || state.warp;
+
+function updateWarpMesh() {
+  const w = currentWarp();
+  const key = W.active(w) ? JSON.stringify(w) : '';
+  if (key === warpKey) return;
+  warpKey = key;
+  if (warpMesh) {
+    warpScene.remove(warpMesh);
+    warpMesh.geometry.dispose();
+    warpMesh.material.dispose();
+    warpMesh = null;
+  }
+  if (!key) return;
+  const m = W.mesh(w, w.cols === 1 && w.rows === 1 ? 24 : 8);
+  const geom = new THREE.BufferGeometry();
+  const pos = new Float32Array((m.positions.length / 2) * 3);
+  for (let i = 0; i < m.positions.length / 2; i++) {
+    pos[3 * i] = m.positions[2 * i];
+    pos[3 * i + 1] = m.positions[2 * i + 1];
+  }
+  // Render targets have v going up; the warp's image coordinates go down.
+  const uv = new Float32Array(m.uvs.length);
+  for (let i = 0; i < m.uvs.length; i += 2) {
+    uv[i] = m.uvs[i];
+    uv[i + 1] = 1 - m.uvs[i + 1];
+  }
+  geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geom.setIndex(m.indices);
+  warpMesh = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({ map: null, side: THREE.DoubleSide }));
+  warpScene.add(warpMesh);
+}
+
 function render() {
   applyProjector(camera, state.projector, window.innerWidth / window.innerHeight);
   if (state.settings.blackout) {
     renderer.setClearColor(0x000000, 1);
     renderer.clear();
-  } else {
-    renderer.render(scene, camera);
+    return;
   }
+  updateWarpMesh();
+  if (!warpMesh) {
+    renderer.render(scene, camera);
+    return;
+  }
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  if (!warpTarget || warpTarget.width !== size.x || warpTarget.height !== size.y) {
+    if (warpTarget) warpTarget.dispose();
+    warpTarget = new THREE.WebGLRenderTarget(size.x, size.y, { samples: 4 });
+  }
+  renderer.setRenderTarget(warpTarget);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  warpMesh.material.map = warpTarget.texture;
+  const bg = hexToVec3(state.settings.background);
+  warpScene.background = new THREE.Color(bg.x, bg.y, bg.z);
+  renderer.render(warpScene, warpCamera);
 }
+
+// Editing on the projector (settings.warpEdit): drag a point with the mouse, or select one (click,
+// Tab) and move it with the arrow keys (Shift = 10 px, Alt = 0.2 px). Esc ends editing.
+const warpUi = document.getElementById('warpui');
+let selectedPoint = 0;
+let dragging = false;
+const editing = () => !!state.settings.warpEdit;
+const shownWarp = () => currentWarp() || W.identity(1, 1);
+
+function drawWarpUi() {
+  const on = editing();
+  warpUi.style.display = on ? 'block' : 'none';
+  document.body.classList.toggle('warp-edit', on);
+  if (!on) return;
+  const dpr = window.devicePixelRatio;
+  const Wc = window.innerWidth;
+  const Hc = window.innerHeight;
+  warpUi.width = Wc * dpr;
+  warpUi.height = Hc * dpr;
+  const g = warpUi.getContext('2d');
+  g.scale(dpr, dpr);
+  const w = shownWarp();
+  const pt = (i, j) => w.points[j * (w.cols + 1) + i];
+  g.lineWidth = 1;
+  g.strokeStyle = 'rgba(0, 229, 255, 0.8)';
+  // Grid lines through the warp (curved for mesh warps).
+  const steps = 32;
+  g.beginPath();
+  for (let j = 0; j <= w.rows; j++) {
+    for (let k = 0; k <= steps; k++) {
+      const p = W.evaluate(w, k / steps, j / w.rows);
+      k ? g.lineTo(p[0] * Wc, p[1] * Hc) : g.moveTo(p[0] * Wc, p[1] * Hc);
+    }
+  }
+  for (let i = 0; i <= w.cols; i++) {
+    for (let k = 0; k <= steps; k++) {
+      const p = W.evaluate(w, i / w.cols, k / steps);
+      k ? g.lineTo(p[0] * Wc, p[1] * Hc) : g.moveTo(p[0] * Wc, p[1] * Hc);
+    }
+  }
+  g.stroke();
+  for (let j = 0; j <= w.rows; j++) {
+    for (let i = 0; i <= w.cols; i++) {
+      const k = j * (w.cols + 1) + i;
+      const [x, y] = pt(i, j);
+      g.fillStyle = k === selectedPoint ? '#ff922b' : '#00e5ff';
+      g.beginPath();
+      g.arc(x * Wc, y * Hc, k === selectedPoint ? 9 : 7, 0, Math.PI * 2);
+      g.fill();
+      g.strokeStyle = '#000';
+      g.stroke();
+    }
+  }
+  g.fillStyle = 'rgba(0,0,0,0.6)';
+  g.fillRect(10, 10, 470, 46);
+  g.fillStyle = '#fff';
+  g.font = '13px sans-serif';
+  g.fillText(`Touch-up ${w.cols}x${w.rows}: drag a point, or click it and use the arrow keys`, 18, 28);
+  g.fillText('Shift = 10 px, Alt = 0.2 px, Tab = next point, R = reset, Esc = done', 18, 46);
+}
+
+function nearestPoint(x, y) {
+  const w = shownWarp();
+  let best = -1;
+  let bd = 30;
+  w.points.forEach(([u, v], k) => {
+    const d = Math.hypot(u * window.innerWidth - x, v * window.innerHeight - y);
+    if (d < bd) {
+      bd = d;
+      best = k;
+    }
+  });
+  return best;
+}
+
+function movePoint(k, x, y, { absolute = false } = {}) {
+  const w = JSON.parse(JSON.stringify(shownWarp()));
+  const p = w.points[k];
+  if (absolute) {
+    p[0] = x;
+    p[1] = y;
+  } else {
+    p[0] += x;
+    p[1] += y;
+  }
+  w.enabled = true;
+  editWarp = w;
+  drawWarpUi();
+}
+
+async function commitWarp() {
+  if (!editWarp) return;
+  const w = editWarp;
+  await window.pm.call('setWarp', { enabled: true, cols: w.cols, rows: w.rows, points: w.points });
+  editWarp = null;
+}
+
+warpUi.addEventListener('mousedown', (e) => {
+  const k = nearestPoint(e.clientX, e.clientY);
+  if (k < 0) return;
+  selectedPoint = k;
+  dragging = true;
+  drawWarpUi();
+});
+window.addEventListener('mousemove', (e) => {
+  if (!dragging || !editing()) return;
+  movePoint(selectedPoint, e.clientX / window.innerWidth, e.clientY / window.innerHeight, { absolute: true });
+});
+window.addEventListener('mouseup', () => {
+  if (!dragging) return;
+  dragging = false;
+  commitWarp();
+});
+let keyTimer = null;
+window.addEventListener('keydown', (e) => {
+  if (!editing()) return;
+  const w = shownWarp();
+  if (e.key === 'Escape') return window.pm.call('patchSettings', { warpEdit: false });
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    selectedPoint = (selectedPoint + (e.shiftKey ? -1 : 1) + w.points.length) % w.points.length;
+    return drawWarpUi();
+  }
+  if (e.key === 'r' || e.key === 'R') return window.pm.call('setWarp', { ...W.identity(w.cols, w.rows) });
+  const step = (e.shiftKey ? 10 : e.altKey ? 0.2 : 1) * window.devicePixelRatio;
+  const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!d) return;
+  e.preventDefault();
+  const px = (window.innerWidth * window.devicePixelRatio);
+  const py = (window.innerHeight * window.devicePixelRatio);
+  movePoint(selectedPoint, (d[0] * step) / px, (d[1] * step) / py);
+  // One undo step per burst of key presses.
+  clearTimeout(keyTimer);
+  keyTimer = setTimeout(() => {
+    keyTimer = null;
+    commitWarp();
+  }, 400);
+});
+window.addEventListener('resize', () => drawWarpUi());
 
 media.onLoaded = () => rebuild();
 window.pm.onState((s) => {
   state = s;
+  if (!dragging && !keyTimer) editWarp = null;
+  const w = shownWarp();
+  if (selectedPoint >= w.points.length) selectedPoint = 0;
+  drawWarpUi();
   media.html.sync((state.html || []).map((x) => x.id));
   rebuild();
 });
@@ -205,6 +410,7 @@ setTimeout(() => (document.getElementById('hint').style.opacity = 0), 3000);
 
 resize();
 rebuild();
+drawWarpUi();
 renderer.setAnimationLoop((t) => {
   media.update(performance.now());
   render();
