@@ -174,3 +174,27 @@ test('two cameras solve the projector better together than either alone', () => 
   assert.ok(M.len(M.sub(res.projector.position, truth.position)) < 0.04, JSON.stringify(res.projector.position));
   for (const c of res.cameras) assert.ok(M.len(M.sub(c.position, cams[c.id].position)) < 0.06, `${c.id} ${JSON.stringify(c.position)}`);
 });
+
+test('a camera with a known fov (calibrated lens) keeps it and still solves the projector', () => {
+  const state = defaultState();
+  const truth = { ...state.projector, position: { x: 0.04, y: 0.55, z: 1.95 }, rotation: { x: -10.5, y: 1.5, z: 0.8 }, fov: 27, lensShift: { x: 0, y: 0.1 }, width: 1280, height: 720 };
+  const camPos = { x: 0.6, y: 0.9, z: 1.6 };
+  const camera = { position: camPos, rotation: lookAt(camPos, { x: 0, y: 0.15, z: 0 }), fov: 45, lensShift: { x: 0, y: 0 }, width: 800, height: 450 };
+  const sim = createSimulation({ state, projector: truth, camera });
+  const layout = D.dotLayout({ cols: 24, rows: 14 }, 1280, 720);
+  const frames = { bits: [] };
+  for (const f of D.frameSequence(layout)) {
+    const img = sim.render(D.frameSpec(layout, f));
+    if (f.show === 'bit') (frames.bits[f.bit] ||= {})[f.value ? 'on' : 'off'] = img;
+    else frames[f.name] = img;
+  }
+  const offsets = [[3, -2], [-3, 2], [2, 3], [-2, -3], [3, 3], [-3, -1], [1, -3], [0, 2]];
+  const landmarks = projectLandmarks(state, camera)
+    .filter((l) => l.pixel && l.name.startsWith('box1') && !occluded(state, camera.position, l.world, { floor: false }))
+    .map((l, i) => ({ point: l.name, u: (l.pixel.x + offsets[i][0]) / 800, v: (l.pixel.y + offsets[i][1]) / 450 }));
+  const res = calibrate({ state, layout, views: [{ id: 'main', frames, landmarks, fov: 45 }] });
+  assert.ok(res.error.rms < 1, `rms ${res.error.rms}`);
+  const cam = res.cameras.find((c) => c.id === 'main');
+  assert.ok(Math.abs(cam.fov - 45) < 1e-9, `camera fov ${cam.fov}`);
+  assert.ok(M.len(M.sub(res.projector.position, truth.position)) < 0.05);
+});

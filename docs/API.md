@@ -197,6 +197,25 @@ Result (abridged):
 gets a warning: that shape is probably modeled in the wrong place or size. Applying stores the
 projector and the webcam pose as one undo step.
 
+### Lens calibration
+
+Once per camera, with a printed checkerboard moved around in front of it. Afterwards the camera's
+frames are undistorted everywhere (calibration, scan, `GET /api/webcam`), and its fov is fixed to the
+undistorted value in calibrations. Stored as `calibration.lens` (main) or `calibration.cameras[i].lens`:
+`{ width, height, fx, fy, cx, cy, k1, k2, p1, p2, k3, rms, coverage, views, date }` (pixels of a
+width x height frame, OpenCV's distortion model; other resolutions of the same aspect are scaled).
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/lens?camera=main` | | `{ camera, lens, distortion: { maxShiftPx }, fov, session: { board, views, coverage } }` |
+| POST | `/api/lens/capture` | `{ camera, cols, rows (inner corners, default 9x6), square (default 25), count (views to add, default 1), interval (ms, 1200), timeout (s), image }` | `{ added, views, tries, coverage, board, frame, hint?, image? (base64 PNG) }` |
+| POST | `/api/lens/solve` | `{ camera, apply (default true), tangential (true), k3 (false) }` | `{ applied, lens, model, perView, distortion, fov, warnings }`; applying moves the camera's landmarks into the undistorted image |
+| POST | `/api/lens/reset` | `{ camera }` | drops the collected views |
+| DELETE | `/api/lens?camera=main` | | removes the lens (landmarks are moved back) |
+| POST | `/api/webcam/lock` | `{ lock: true \| false }` | locks exposure, white balance and focus of the main webcam until unlocked: `{ locked, locks?, reason? }` |
+
+`GET /api/webcam?raw=1` returns a frame without undistortion.
+
 ### Cameras
 
 The main webcam (id `main`, chosen in the config window) can be joined by more cameras: other webcam

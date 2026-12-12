@@ -89,6 +89,7 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     gain: q.has('gain') ? parseFloat(q.get('gain')) || 1 : 1,
     settle: q.has('settle') ? parseInt(q.get('settle'), 10) || 0 : 0,
     camera: q.get('camera') || 'main',
+    raw: q.get('raw') === '1' || q.get('raw') === 'true',
   });
   const png = (buffer) => ({ type: 'image/png', buffer });
 
@@ -312,6 +313,15 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('GET', '/api/screenshot', async (req, p, q) => services.screenshot(imageOpts(q)));
   route('GET', '/api/webcam', async (req, p, q) => services.webcamFrame(imageOpts(q)));
   route('GET', '/api/webcam/devices', () => services.webcamDevices());
+  route('POST', '/api/webcam/lock', async (req) => services.lockWebcam((await readJson(req)).lock !== false));
+
+  // Webcam lens calibration with a printed checkerboard (see docs/API.md, "Lens calibration")
+  const lens = services.lens;
+  route('GET', '/api/lens', (req, p, q) => lens.status({ camera: q.get('camera') || 'main' }));
+  route('POST', '/api/lens/capture', async (req) => lens.capture(await readJson(req)));
+  route('POST', '/api/lens/solve', async (req) => lens.solve(await readJson(req)));
+  route('POST', '/api/lens/reset', async (req) => lens.reset(await readJson(req)));
+  route('DELETE', '/api/lens', (req, p, q) => lens.remove({ camera: q.get('camera') || 'main' }));
   route('GET', '/api/phone', () => services.phone());
   route('POST', '/api/webcam', async (req) => services.setWebcam(await readJson(req)));
 

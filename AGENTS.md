@@ -26,6 +26,12 @@ would be better: say so to the user instead. Don't change the mode yourself unle
 | `max-effort` | The most accurate 3D model, needed for 3D effects; slow (an hour or more) | "Mode: max-effort" |
 | `fast-agent` | The 3D workflow with simple shapes, a fixed time and round budget, then hand over | "Mode: fast-agent" |
 
+**In every mode, check the camera first**: `pm lens` must say the lens is calibrated. Uncorrected
+lens distortion bends straight edges by many pixels near the image border, and that alone puts
+shapes centimeters off. If it isn't calibrated, ask the user to do the one-time lens calibration
+("Lens calibration" below) before mapping; it needs a person to hold a printed checkerboard. Also run
+`pm webcam lock on` so auto exposure doesn't change the image between measurements.
+
 Start the run timer with `pm mode start` at the beginning and `pm mode stop` at the end; `pm mode`
 then shows the time spent (and, with a budget, the time left).
 
@@ -304,6 +310,28 @@ and looking at more than one or two images per round.
   2 m), not the webcam. A 1080p webcam is enough. Crops beat higher resolution, because images reach
   agents downscaled.
 - In a dark room with dark surfaces, use difference images (`--diff`) and longer `--settle`.
+
+## Lens calibration (once per webcam, all modes)
+
+Webcams bend straight lines, most at the edges of the image (often 10-40 px at 1080p). Calibrate each
+camera's lens once with a printed checkerboard; afterwards every frame the app measures with (dots,
+landmarks, scan, `pm webcam`, `pm capture`) is undistorted, and the camera's fov is known exactly, so
+the calibration only has to find its position.
+
+1. Print a checkerboard (e.g. 10x7 squares of 25 mm, which is 9x6 inner corners) and tape it flat to
+   cardboard. Measure one square.
+2. Ask the user to hold it in front of the webcam and slowly move and tilt it: near every corner and
+   edge of the image, tilted left/right/up/down by 20-40°, close and far. Then run
+   `pm lens capture --count 15 --cols 9 --rows 6 --square 25` (it takes a view about every 1.2 s and
+   skips views that are the same as earlier ones). `--image` saves the last frame with the found corners.
+3. `pm lens solve`. Good: rms below 0.5 px, coverage 60% or more. The warnings say what to add.
+   Then the camera's landmarks are moved into the undistorted image; run `pm calibrate` again.
+4. `pm lens` shows the result at any time; `pm lens rm` removes it; `--camera <id>` for extra cameras.
+   Recalibrate only if the camera's zoom or resolution changes (moving the camera is fine).
+
+`pm webcam lock on` keeps exposure, white balance and focus fixed until `pm webcam lock off` (the
+calibration and the scan lock them for their own duration anyway). If the camera offers no manual
+controls, lock them in the camera's own software.
 
 ## Several cameras
 

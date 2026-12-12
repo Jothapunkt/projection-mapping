@@ -301,6 +301,20 @@ function normalizePose(c) {
   };
 }
 
+/** Webcam lens from a checkerboard calibration (src/main/calib/lens.js), or null. */
+function normalizeLens(l) {
+  if (!isObj(l)) return null;
+  const n = (k, d) => num(l[k], d);
+  const out = { width: Math.round(n('width', 0)), height: Math.round(n('height', 0)), fx: n('fx', 0), fy: n('fy', 0), cx: n('cx', 0), cy: n('cy', 0) };
+  if (!(out.width > 0 && out.height > 0 && out.fx > 0 && out.fy > 0)) return null;
+  for (const k of ['k1', 'k2', 'p1', 'p2', 'k3']) out[k] = n(k, 0);
+  if (Number.isFinite(num(l.rms, NaN))) out.rms = num(l.rms, 0);
+  if (Number.isFinite(num(l.coverage, NaN))) out.coverage = num(l.coverage, 0);
+  if (Number.isFinite(num(l.views, NaN))) out.views = Math.round(num(l.views, 0));
+  if (typeof l.date === 'string') out.date = l.date;
+  return out;
+}
+
 function normalizeCalibration(c) {
   c = isObj(c) ? c : {};
   const d = isObj(c.dots) ? c.dots : {};
@@ -323,6 +337,8 @@ function normalizeCalibration(c) {
   };
   // Webcam pose and lens from the last calibration (start point for the next one).
   out.camera = normalizePose(c.camera);
+  // Lens intrinsics and distortion of the main webcam (pm lens). Frames are undistorted with it.
+  out.lens = normalizeLens(c.lens);
   // Extra cameras besides the config window's webcam ("main"), e.g. a second webcam or a phone.
   // source: { kind: 'device', deviceId } (a webcam / virtual webcam such as DroidCam or Iris)
   //      or { kind: 'url', url } (MJPEG stream or JPEG snapshot URL, e.g. http://phone:8080/video).
@@ -337,6 +353,7 @@ function normalizeCalibration(c) {
       source,
       landmarks: normalizeLandmarks(cam.landmarks),
       camera: normalizePose(cam.camera),
+      lens: normalizeLens(cam.lens),
     });
   }
   return out;
@@ -739,7 +756,7 @@ class SceneStore extends EventEmitter {
   /** Landmarks and solved pose of a camera ('main' = the config window's webcam). */
   cameraCalibration(id = 'main') {
     const c = this.state.calibration;
-    if (!id || id === 'main') return { id: 'main', landmarks: c.landmarks, camera: c.camera };
+    if (!id || id === 'main') return clone({ id: 'main', landmarks: c.landmarks, camera: c.camera, lens: c.lens });
     const cam = c.cameras.find((x) => x.id === id);
     if (!cam) throw httpError(404, `No camera "${id}" (cameras: main${c.cameras.map((x) => ', ' + x.id).join('')})`);
     return clone(cam);
