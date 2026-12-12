@@ -70,11 +70,18 @@ function dataUrlToResult(dataUrl) {
 }
 
 // ---------- displays ----------
+// Monitors numbered 1, 2, 3 ... from left to right (then top to bottom). The F1-F3 hotkeys and the
+// "Monitor N" labels use this order.
+function orderedDisplays() {
+  return screen.getAllDisplays().slice().sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y);
+}
+
 function displays() {
   const primary = screen.getPrimaryDisplay().id;
-  return screen.getAllDisplays().map((d, i) => ({
+  return orderedDisplays().map((d, i) => ({
     id: d.id,
-    label: d.label || `Display ${i + 1}`,
+    number: i + 1,
+    label: `Monitor ${i + 1}${d.label ? ` (${d.label})` : ''}`,
     primary: d.id === primary,
     output: d.id === outputDisplayId,
     bounds: d.bounds,
@@ -84,34 +91,98 @@ function displays() {
 }
 
 function pickOutputDisplay() {
-  const all = screen.getAllDisplays();
+  const all = orderedDisplays();
   if (OPTS.display) {
-    const want = all.find((d) => String(d.id) === String(OPTS.display)) || all[parseInt(OPTS.display, 10)];
+    // --display accepts a monitor number (1, 2, 3 ...) or a display id from `pm displays`.
+    const want = all.find((d) => String(d.id) === String(OPTS.display)) || all[parseInt(OPTS.display, 10) - 1];
     if (want) return want;
   }
   const primary = screen.getPrimaryDisplay();
   return all.find((d) => d.id !== primary.id) || null;
 }
 
-function setOutput({ displayId, fullscreen } = {}) {
+function waitFor(emitter, event, ms) {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      emitter.removeListener(event, done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    emitter.once(event, done);
+  });
+}
+
+function showOutputToast(text) {
+  if (outputWin && !outputWin.isDestroyed()) outputWin.webContents.send('pm:toast', text);
+}
+
+// Serialize moves so quickly pressed hotkeys don't interleave fullscreen transitions.
+let outputQueue = Promise.resolve();
+
+/** Move the output window to a display and/or change fullscreen. displayId may be an id or { number }. */
+function setOutput({ displayId, number, fullscreen } = {}) {
   if (!outputWin || outputWin.isDestroyed()) createOutputWindow();
+  const all = orderedDisplays();
   let target = null;
-  if (displayId !== undefined && displayId !== null) {
-    target = screen.getAllDisplays().find((d) => String(d.id) === String(displayId));
+  if (number !== undefined && number !== null) {
+    target = all[parseInt(number, 10) - 1];
+    if (!target) throw Object.assign(new Error(`There is no monitor ${number} (found ${all.length})`), { status: 404 });
+  } else if (displayId !== undefined && displayId !== null && displayId !== '') {
+    target = all.find((d) => String(d.id) === String(displayId));
     if (!target) throw Object.assign(new Error(`No display with id ${displayId}`), { status: 404 });
   }
-  const fs = fullscreen === undefined ? outputWin.isFullScreen() : !!fullscreen;
-  outputWin.setFullScreen(false);
-  setTimeout(() => {
+  const wantFullscreen = fullscreen === undefined ? outputWin.isFullScreen() : !!fullscreen;
+  const win = outputWin;
+
+  outputQueue = outputQueue.then(async () => {
+    if (win.isDestroyed()) return;
     if (target) {
+      // Leave fullscreen first; moving a fullscreen window between monitors is unreliable on Windows.
+      if (win.isFullScreen()) {
+        const left = waitFor(win, 'leave-full-screen', 1000);
+        win.setFullScreen(false);
+        await left;
+      }
+      const b = target.bounds;
+      if (wantFullscreen) win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
+      else {
+        const wa = target.workArea;
+        win.setBounds({ x: wa.x + 40, y: wa.y + 40, width: Math.min(1280, wa.width - 80), height: Math.min(720, wa.height - 80) });
+      }
       outputDisplayId = target.id;
-      const b = target.workArea;
-      outputWin.setBounds({ x: b.x + 40, y: b.y + 40, width: Math.min(1280, b.width - 80), height: Math.min(720, b.height - 80) });
     }
-    if (fs) setTimeout(() => outputWin.setFullScreen(true), 150);
+    if (win.isFullScreen() !== wantFullscreen) {
+      const changed = waitFor(win, wantFullscreen ? 'enter-full-screen' : 'leave-full-screen', 1000);
+      win.setFullScreen(wantFullscreen);
+      await changed;
+    }
+    const n = orderedDisplays().findIndex((d) => d.id === outputDisplayId) + 1;
+    showOutputToast(`Monitor ${n}${wantFullscreen ? ' · fullscreen' : ' · windowed'}`);
     broadcast('pm:displays', displays());
-  }, 150);
-  return { displayId: target ? target.id : outputDisplayId, fullscreen: fs };
+  });
+  return { displayId: target ? target.id : outputDisplayId, fullscreen: wantFullscreen };
+}
+
+// Hotkeys work in both windows, so the projector can be moved without focusing it:
+// F1/F2/F3 = move the output to monitor 1/2/3 (fullscreen), F11 = toggle fullscreen.
+function handleHotkeys(win) {
+  win.webContents.on('before-input-event', (e, input) => {
+    if (input.type !== 'keyDown' || input.control || input.alt || input.meta || input.shift) return;
+    const m = /^F([1-3])$/.exec(input.key);
+    try {
+      if (m) {
+        e.preventDefault();
+        setOutput({ number: parseInt(m[1], 10), fullscreen: true });
+      } else if (input.key === 'F11') {
+        e.preventDefault();
+        setOutput({ fullscreen: !(outputWin && !outputWin.isDestroyed() && outputWin.isFullScreen()) });
+      }
+    } catch (err) {
+      showOutputToast(err.message);
+      if (configWin && !configWin.isDestroyed()) configWin.webContents.send('pm:toast', err.message);
+    }
+  });
 }
 
 // ---------- windows ----------
@@ -134,6 +205,7 @@ function createConfigWindow() {
     webPreferences,
   });
   configWin.loadFile(path.join(__dirname, '..', 'renderer', 'config', 'index.html'));
+  handleHotkeys(configWin);
   configWin.on('closed', () => {
     configWin = null;
     app.quit();
@@ -159,11 +231,11 @@ function createOutputWindow() {
   });
   outputWin.setMenuBarVisibility(false);
   outputWin.loadFile(path.join(__dirname, '..', 'renderer', 'output', 'index.html'));
-  outputWin.webContents.on('before-input-event', (e, input) => {
-    if (input.type === 'keyDown' && input.key === 'F11') {
-      outputWin.setFullScreen(!outputWin.isFullScreen());
-      e.preventDefault();
-    }
+  handleHotkeys(outputWin);
+  // Keep track of the monitor if the window is dragged by hand.
+  outputWin.on('moved', () => {
+    if (outputWin) outputDisplayId = screen.getDisplayMatching(outputWin.getBounds()).id;
+    broadcast('pm:displays', displays());
   });
   outputWin.on('closed', () => {
     outputWin = null;

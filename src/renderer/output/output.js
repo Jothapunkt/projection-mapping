@@ -56,6 +56,15 @@ window.pm.onRequest(async (channel) => {
   throw new Error(`Unknown request ${channel}`);
 });
 window.addEventListener('resize', resize);
+// Short on-screen message, e.g. after a hotkey moved the window. Not included in screenshots (DOM, not canvas).
+let toastTimer = null;
+window.pm.onToast((text) => {
+  const el = document.getElementById('toast');
+  el.textContent = text;
+  el.style.opacity = 1;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.style.opacity = 0), 1500);
+});
 setTimeout(() => (document.getElementById('hint').style.opacity = 0), 3000);
 
 resize();

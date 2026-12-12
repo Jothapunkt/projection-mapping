@@ -84,8 +84,10 @@ The webcam runs in the config window, so that window must stay open (it can be m
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/displays` | monitors with `id`, `label`, `primary`, `output`, `bounds`, `pixels` |
-| POST | `/api/output` | `{ "displayId": 2, "fullscreen": true }` moves the output window |
+| GET | `/api/displays` | monitors with `id`, `number`, `label`, `primary`, `output`, `bounds`, `pixels` |
+| POST | `/api/output` | `{ "number": 2, "fullscreen": true }` or `{ "displayId": <id>, ... }` moves the output window; `{ "fullscreen": false }` alone just changes fullscreen |
+
+Monitors are numbered 1, 2, 3 ... from left to right (then top to bottom), the same numbers the F1–F3 hotkeys use.
 
 ## Examples
 
