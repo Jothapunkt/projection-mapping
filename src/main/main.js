@@ -362,6 +362,13 @@ const webPreferences = {
   backgroundThrottling: false,
 };
 
+/** Script errors of a window go to the terminal too, so they show up when testing headless. */
+function logRendererErrors(win, name) {
+  win.webContents.on('console-message', (e) => {
+    if (e.level === 'error') console.error(`[${name}] ${e.message}${e.sourceId ? ` (${e.sourceId}:${e.lineNumber})` : ''}`);
+  });
+}
+
 function createConfigWindow() {
   const wa = screen.getPrimaryDisplay().workArea;
   configWin = new BrowserWindow({
@@ -374,6 +381,7 @@ function createConfigWindow() {
     webPreferences,
   });
   configWin.loadFile(path.join(__dirname, '..', 'renderer', 'config', 'index.html'));
+  logRendererErrors(configWin, 'config');
   configWin.webContents.on('did-finish-load', () => html && html.resetWindow('config'));
   // Keep our title (workspace name) instead of the page's <title>.
   configWin.on('page-title-updated', (e) => e.preventDefault());
@@ -403,6 +411,7 @@ function createOutputWindow() {
   });
   outputWin.setMenuBarVisibility(false);
   outputWin.loadFile(path.join(__dirname, '..', 'renderer', 'output', 'index.html'));
+  logRendererErrors(outputWin, 'output');
   // Restore the hand-toggled dot grid after the window (re)loads.
   outputWin.webContents.on('did-finish-load', () => {
     if (html) html.resetWindow('output');
@@ -711,7 +720,7 @@ const services = {
 };
 
 // Methods the config window may call over IPC.
-const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchMapping', 'setWarp', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
+const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchMapping', 'setWarp', 'addSurfaces', 'patchSurface', 'removeSurfaces', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'addShape', 'patchShape', 'setFaces', 'removeShape', 'undo', 'redo'];
 
 ipcMain.handle('pm:info', () => ({
   apiBase: `http://${OPTS.host === '0.0.0.0' ? '127.0.0.1' : OPTS.host}:${OPTS.port}`,

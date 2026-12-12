@@ -7,7 +7,8 @@ started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`
 ## Mapping mode
 
 How the scene is mapped: `max-effort` (full 3D model, default), `fast-agent` (the 3D workflow with a
-time and round budget) or `manual` (corner pin / mesh warp by hand, see "Touch-up"). Stored in the scene as `mapping: { mode, budget: { minutes, rounds } }`,
+time and round budget), `projector-space` (2D surfaces from a scan, see "Projector-space surfaces") or
+`manual` (corner pin / mesh warp by hand, see "Touch-up"). Stored in the scene as `mapping: { mode, budget: { minutes, rounds } }`,
 so it is saved with workspaces. Agents read it before a run and follow AGENTS.md, "Mode: <id>".
 
 | Method | Path | Body | Returns |
@@ -17,6 +18,29 @@ so it is saved with workspaces. Agents read it before a run and follow AGENTS.md
 | POST | `/api/mapping/run` | `{ "action": "start" }` or `{ "action": "stop" }` | start: the same, with `run: { startedAt, elapsedMinutes, remainingMinutes, overBudget }`; stop: `{ stopped, elapsedMinutes }` |
 
 `budget` is only reported for modes that have one. The run timer lives in the app (not saved).
+
+## Projector-space surfaces
+
+2D regions of the projector image with their own content, drawn over the 3D shapes (and under the
+touch-up warp). Stored as `surfaces: [{ id, name, visible, outline: [[x, y], ...], corners?:
+[TL, TR, BR, BL], face: {face content}, mask?, source? }]`, coordinates 0..1 across and down the
+output. `corners` place the content (homography); without them it fills the outline's bounding box.
+Parts of the outline outside the corners repeat the content, dimmed. `source` is how the surface was
+found (camera centroid, bbox in camera pixels, area %, `planarRmsPx`). `settings.surfaceEdit` (a surface
+id) shows its outline and corners on the projector for dragging.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/surfaces` | | surfaces |
+| POST | `/api/surfaces` | surface or `{ surfaces: [...], replace }`; or `{ id, polygon: [[x, y], ...], imageWidth }` (camera pixels; needs a scan) | surfaces / `{ id, ... }` |
+| GET / PATCH / DELETE | `/api/surfaces/:id` | PATCH: partial surface (`id` renames; `corners: null` removes them) | surface |
+| DELETE | `/api/surfaces?ids=a,b` | no ids = all | `{ removed }` |
+| POST | `/api/surfaces/detect` | `{ replace (true), color (0 = off), minArea (0.004), crease (0.22), depthJump (0.6), step, maxSurfaces (40), image }` | `{ surfaces: [summary], seconds, image? (base64 PNG) }` |
+| GET | `/api/surfaces/image?maxWidth=` | | PNG: camera image, detected surfaces colored and numbered in list order |
+| POST | `/api/surfaces/at` | `{ x, y, imageWidth }` | summary of the detected surface at that camera pixel |
+| POST | `/api/surfaces/merge` | `{ ids: [first, ...] }` | the first takes the union; the others are removed (one undo step) |
+
+Detection, merging and `at` use the last scan and detection of this app session.
 
 ## Touch-up (output warp)
 

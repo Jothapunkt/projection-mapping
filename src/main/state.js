@@ -162,7 +162,51 @@ function htmlUsage(state) {
       if (f.kind === 'html' && f.html) (used[f.html] = used[f.html] || []).push({ shape: sh.id, face });
     }
   }
+  for (const su of state.surfaces || []) {
+    if (su.visible && !su.mask && su.face.kind === 'html' && su.face.html) (used[su.face.html] = used[su.face.html] || []).push({ surface: su.id });
+  }
   return used;
+}
+
+// ---------- projector-space surfaces: 2D regions of the projector image (projector-space mode) ----------
+const SURFACE_ID = /^[\w.-]{1,64}$/;
+
+/** Points in output coordinates (0..1 from the top left), as [[x, y], ...]. */
+function uvList(v, min) {
+  const pts = pointList(v, 'x', 'y', min);
+  return pts ? pts.map(([x, y]) => [Math.max(-0.5, Math.min(1.5, x)), Math.max(-0.5, Math.min(1.5, y))]) : null;
+}
+
+/**
+ * One surface: an outline in the projector image and the content shown in it. corners (top-left,
+ * top-right, bottom-right, bottom-left) say where the content's corners go; without them the content
+ * fills the outline's bounding box. source: where it came from (camera centroid, bbox, area, how
+ * planar), for agents.
+ */
+function normalizeSurface(su, index = 0) {
+  su = isObj(su) ? su : {};
+  const outline = uvList(su.outline, 3) || [[0.4, 0.4], [0.6, 0.4], [0.6, 0.6], [0.4, 0.6]];
+  const out = {
+    id: String(su.id || `s${index + 1}`),
+    name: typeof su.name === 'string' ? su.name : '',
+    visible: su.visible !== false,
+    outline,
+  };
+  const corners = uvList(su.corners, 4);
+  if (corners && corners.length === 4) out.corners = corners;
+  if (su.mask) out.mask = true;
+  out.face = normalizeFace(su.face, PALETTE[index % PALETTE.length]);
+  if (isObj(su.source)) out.source = clone(su.source);
+  return out;
+}
+
+function surfaceList(list) {
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach((su, i) => {
+    const n = normalizeSurface(su, i);
+    if (SURFACE_ID.test(n.id) && !out.some((x) => x.id === n.id)) out.push(n);
+  });
+  return out;
 }
 
 function normalizeShape(shape, index = 0) {
@@ -280,6 +324,8 @@ function normalizeSettings(s) {
     dots: !!s.dots,
     // Show the warp's control points on the projector and let the mouse / arrow keys move them.
     warpEdit: !!s.warpEdit,
+    // The same for one projector-space surface's outline and content corners (its id; null = off).
+    surfaceEdit: typeof s.surfaceEdit === 'string' && s.surfaceEdit ? s.surfaceEdit : null,
     // Light only this shape or group (white), everything else black. null = off.
     solo: typeof s.solo === 'string' && s.solo ? s.solo : null,
     background: color(s.background, '#000000'),
@@ -408,6 +454,8 @@ function normalizeState(s) {
     settings: normalizeSettings(s.settings),
     calibration: normalizeCalibration(s.calibration),
     mapping: normalizeMapping(s.mapping),
+    // Projector-space surfaces (2D regions of the projector image), drawn over the 3D shapes.
+    surfaces: surfaceList(s.surfaces),
     // Output warp (touch-up): moves parts of the rendered image, see src/shared/warp.js. null = none.
     warp: WARP.normalize(s.warp),
     groups,
@@ -570,6 +618,58 @@ class SceneStore extends EventEmitter {
     if (!isObj(patch)) throw httpError(400, 'Body must be a JSON object');
     if (patch.mode !== undefined && !MODES.byId(patch.mode)) throw httpError(400, `Unknown mapping mode "${patch.mode}". Modes: ${MODES.MODES.map((m) => m.id).join(', ')}`);
     return this._commit({ ...this.state, mapping: deepMerge(this.state.mapping, patch) }).mapping;
+  }
+
+  // ---------- projector-space surfaces ----------
+  getSurface(id) {
+    const su = (this.state.surfaces || []).find((x) => x.id === id);
+    if (!su) throw httpError(404, `No surface "${id}"`);
+    return clone(su);
+  }
+
+  /** Add surfaces (list), or replace all of them with { replace: true }. Returns the surfaces. */
+  addSurfaces(list, { replace = false } = {}) {
+    const cur = replace ? [] : this.state.surfaces;
+    const taken = new Set(cur.map((x) => x.id));
+    const added = [].concat(list).map((su, i) => {
+      let id = String((su && su.id) || '');
+      if (!id || taken.has(id)) {
+        let n = cur.length + i + 1;
+        while (taken.has(`s${n}`)) n++;
+        id = `s${n}`;
+      }
+      taken.add(id);
+      return { ...su, id };
+    });
+    return this._commit({ ...this.state, surfaces: [...cur, ...added] }).surfaces;
+  }
+
+  patchSurface(id, patch) {
+    this.getSurface(id);
+    if (!isObj(patch)) throw httpError(400, 'Body must be a JSON object');
+    if (patch.id !== undefined && patch.id !== id) {
+      if (!SURFACE_ID.test(String(patch.id))) throw httpError(400, 'Surface ids use letters, digits, ".", "_" and "-"');
+      if (this.state.surfaces.some((x) => x.id === patch.id)) throw httpError(409, `Surface "${patch.id}" already exists`);
+    }
+    const surfaces = this.state.surfaces.map((x) => {
+      if (x.id !== id) return x;
+      const { outline, corners, ...rest } = patch;
+      const next = deepMerge(x, rest);
+      if (outline) next.outline = outline;
+      if (corners === null) delete next.corners;
+      else if (corners !== undefined) next.corners = corners;
+      return next;
+    });
+    const settings = this.state.settings.surfaceEdit === id && patch.id ? { ...this.state.settings, surfaceEdit: patch.id } : this.state.settings;
+    const st = this._commit({ ...this.state, surfaces, settings });
+    return st.surfaces.find((x) => x.id === (patch.id || id));
+  }
+
+  removeSurfaces(ids) {
+    ids = ids && [].concat(ids).length ? [].concat(ids) : this.state.surfaces.map((x) => x.id);
+    ids.forEach((x) => this.getSurface(x));
+    this._commit({ ...this.state, surfaces: this.state.surfaces.filter((x) => !ids.includes(x.id)) });
+    return { removed: ids };
   }
 
   /** Replace or change the output warp. patch: { enabled, cols, rows, points } or null to remove it. */
@@ -948,6 +1048,7 @@ module.exports = {
   normalizeState,
   normalizeCalibration,
   normalizeMapping,
+  normalizeSurface,
   worldTransform,
   worldShapes,
   shelfOps,

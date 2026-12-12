@@ -248,6 +248,22 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('POST', '/api/scan', async (req) => cal.runScan(await readJson(req)));
   route('POST', '/api/scan/lookup', async (req) => cal.scanLookup(await readJson(req)));
   // 3D measurement from the scan (see docs/API.md, "Measuring shapes")
+  // Projector-space surfaces (see docs/API.md, "Projector-space surfaces")
+  route('GET', '/api/surfaces', () => store.get().surfaces);
+  route('POST', '/api/surfaces', async (req) => {
+    const b = await readJson(req);
+    if (b.polygon) return cal.surfaceFromPolygon(b);
+    return store.addSurfaces([].concat(b.surfaces || b), { replace: !!b.replace });
+  });
+  route('DELETE', '/api/surfaces', (req, p, q) => store.removeSurfaces(q.get('ids') ? q.get('ids').split(',') : []));
+  route('POST', '/api/surfaces/detect', async (req) => cal.detectSurfaces(await readJson(req)));
+  route('GET', '/api/surfaces/image', (req, p, q) => png(cal.surfacePicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0 })));
+  route('POST', '/api/surfaces/at', async (req) => cal.surfaceAt(await readJson(req)));
+  route('POST', '/api/surfaces/merge', async (req) => cal.mergeSurfaces(await readJson(req)));
+  route('GET', '/api/surfaces/:id', (req, p) => store.getSurface(p.id));
+  route('PATCH', '/api/surfaces/:id', async (req, p) => store.patchSurface(p.id, await readJson(req)));
+  route('DELETE', '/api/surfaces/:id', (req, p) => store.removeSurfaces([p.id]));
+
   route('POST', '/api/reconstruct', async (req) => cal.reconstruct(await readJson(req)));
   route('GET', '/api/reconstruct/deviation', (req, p, q) => cal.deviationReport({ shapes: q.get('shapes') ? q.get('shapes').split(',') : null, tolerance: q.has('tolerance') ? parseFloat(q.get('tolerance')) : 0.03 }));
   route('GET', '/api/reconstruct/image', (req, p, q) => png(cal.deviationPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0, crop: parseCrop(q), tolerance: q.has('tolerance') ? parseFloat(q.get('tolerance')) : 0.03 })));

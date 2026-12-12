@@ -37,6 +37,7 @@ saved with the workspace, and agents read it (`pm mode`) before a run and follow
 |---|---|
 | Max effort | Full 3D model of every object, calibrated and measured to millimeters. Most accurate, slow. |
 | Fast agent | The same tools with simple shapes and a fixed time / round budget (set next to the dropdown); then the agent hands over what is left. |
+| Projector space | One scan, then each surface becomes a pixel-exact outline in projector pixels with its own content (Projector-space surfaces panel, `pm surfaces`). No 3D model, about a minute. |
 | Manual | Drag the corners (corner pin) or a grid of the image directly on the projector. |
 
 **Touch-up** (Output panel, "Touch-up (warp)", or `pm warp edit on`) works on top of every mode: the

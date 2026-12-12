@@ -25,6 +25,7 @@ would be better: say so to the user instead. Don't change the mode yourself unle
 |---|---|---|
 | `max-effort` | The most accurate 3D model, needed for 3D effects; slow (an hour or more) | "Mode: max-effort" |
 | `fast-agent` | The 3D workflow with simple shapes, a fixed time and round budget, then hand over | "Mode: fast-agent" |
+| `projector-space` | 2D mapping straight from one scan: surfaces as projector-pixel outlines, no 3D model; about a minute | "Mode: projector-space" |
 | `manual` | The user aligns by hand on the projector (corner pin / mesh warp); you only help | "Mode: manual" |
 
 The touch-up warp ("Touch-up" below) works on top of every mode: when a few centimeters are left at
@@ -299,6 +300,42 @@ seconds; an agent loop costs an hour. Don't eyeball and nudge in a loop: every s
 Not allowed in this mode: more rounds than the budget, hand nudges in a loop (at most one
 `pm do ... --measure` per shape), `pm fit --profile` and `pm scanmesh` (they belong to max-effort),
 and looking at more than one or two images per round.
+
+## Mode: projector-space
+
+No 3D model and no pose solving. One Gray-code scan tells which projector pixel lights each camera
+pixel; the app finds the surfaces in the camera image (where that map jumps or bends) and carries each
+one over to the projector as a pixel-exact outline. Content goes onto those outlines. Expect a few
+minutes in total and two or three images to look at. It doesn't need landmarks or `pm calibrate`.
+Not suitable for effects that need depth (light that wraps around an object, parallax, shadows): say
+so and suggest max-effort if the user asks for those.
+
+1. `pm mode start`. `pm lens` (see "Mapping modes": lens calibrated, exposure locked).
+2. `pm scan` (20-40 s). Check `decoded` (most of the scene should be; if not: darker room, longer
+   `--settle`, lock exposure).
+3. `pm surfaces detect --image captures/surfaces.png`. It prints one line per surface (number, id,
+   camera centroid and bbox, area, `planar` = how flat it is in projector px). Look at the image once:
+   every surface is colored and numbered in list order.
+4. Fix the list in one go, by what you see in the image:
+   - Name them: `pm surfaces rename s3 poster` (`pm surfaces at 412,233` tells which surface is at a
+     camera pixel).
+   - Too many pieces of one surface: `pm surfaces merge s4 s5`. Background you don't want lit:
+     `pm surfaces rm s1` or `pm surfaces mask s1 on` (stays black).
+   - A surface that wasn't split (a poster on a wall, a painted area): `pm surfaces detect --color 40`
+     also splits by color, or draw it: `pm surfaces add poster 400,40 600,40 600,150 400,150`
+     (camera pixels; 4 points become the content corners). Surfaces later in the list are drawn on top.
+   - Small things are dropped below `--min-area` (default 0.4% of the scanned area); lower it if needed.
+5. Content: `pm surfaces face poster media cat.gif fit=cover`, `pm surfaces face s2 color #2040ff`,
+   `pm surfaces face all off`, HTML with `pm surfaces face s3 html clock`.
+6. Check once: `pm pattern on` + `pm capture --max-width 1280` (the test pattern shows each surface's
+   id and an arrow for "up"). If an outline or the content corners are a bit off, the user can drag
+   them on the projector: `pm surfaces edit <id>` (round points = outline, squares = content
+   corners). The touch-up warp works too.
+7. `pm pattern off`, `pm save`, `pm mode stop`, and report the list.
+
+Rescan and detect again whenever the projector, the camera or the objects move (`--keep` adds to the
+list instead of replacing it). Content corners are placed so content looks straight from the
+camera's point of view; for a different audience position, adjust them with `pm surfaces edit`.
 
 ## Mode: manual
 
