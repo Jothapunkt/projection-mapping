@@ -12,7 +12,14 @@ Scene
   state                              Print the whole scene as JSON
   shapes                             List shapes (one line each)
   shape <id>                         Print one shape as JSON
-  add <cuboid|cylinder|panel> [k=v ...]    Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
+  add <type> [k=v ...]               Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
+                                     Types: cuboid (bevel=edge radius), cylinder (radiusTop= for cones),
+                                     panel, sphere, wedge, lathe (profile=[[r,y],...]),
+                                     extrusion (outline=[[x,y],...] depth=), mesh (model=FILE scale= anchor=)
+  geometry <id>                      Triangles, face areas and bounds of a shape (local and world)
+  model add <file> [k=v ...]         Upload an OBJ/STL/PLY/GLB file and add a mesh shape for it,
+                                     e.g. model add vase.stl id=vase scale=0.001 anchor=bottom position.x=0.3
+  model info <name>                  Vertices, triangles and size of a model file in the media folder
   set <id|projector|settings|calibration> k=v ..
                                      Set values by dotted path, e.g. set box1 position.x=0.12 rotation.y=30
   nudge <id|projector> k=delta ..    Add to numeric values, e.g. nudge projector rotation.x=-0.5 position.z=0.01
@@ -270,12 +277,33 @@ const commands = {
     const shapes = await api('GET', '/api/shapes');
     if (!shapes.length) return out('No shapes.');
     for (const s of shapes) {
-      const dims = s.type === 'cuboid' ? `size ${fmt(s.size)}` : `r ${s.radius} h ${s.height}`;
+      const dims = ({
+        cuboid: () => `size ${fmt(s.size)}${s.bevel ? ` bevel ${s.bevel}` : ''}`,
+        panel: () => `size ${fmt(s.size)}`,
+        wedge: () => `size ${fmt(s.size)}`,
+        cylinder: () => `r ${s.radius}${s.radiusTop !== undefined ? ` rTop ${s.radiusTop}` : ''} h ${s.height}`,
+        sphere: () => `r ${s.radius}`,
+        lathe: () => `profile ${s.profile.length} points, h ${+(Math.max(...s.profile.map((p) => p[1])) - Math.min(...s.profile.map((p) => p[1]))).toFixed(4)}`,
+        extrusion: () => `outline ${s.outline.length} points, depth ${s.depth}`,
+        mesh: () => `model ${s.model || '(none)'} scale ${fmt(s.scale)} anchor ${s.anchor}`,
+      }[s.type] || (() => ''))();
       const faces = Object.entries(s.faces).map(([f, c]) => `${f}:${c.kind === 'media' ? c.media : c.kind === 'off' ? 'off' : c.color}`).join(' ');
       out(`${s.id.padEnd(8)} ${s.type.padEnd(8)} pos ${fmt(s.position)} rot ${fmt(s.rotation)} ${dims}${s.visible ? '' : ' [hidden]'}\n         ${faces}`);
     }
   },
   shape: async ([id]) => out(await api('GET', `/api/shapes/${encodeURIComponent(id)}`)),
+  geometry: async ([id]) => out(await api('GET', `/api/shapes/${encodeURIComponent(id)}/geometry`)),
+  model: async ([sub, file, ...kv]) => {
+    if (sub === 'info') return out(await api('GET', `/api/models/${encodeURIComponent(file)}`));
+    if (sub === 'add') {
+      const up = await api('POST', `/api/media?name=${encodeURIComponent(path.basename(file))}`, fs.readFileSync(file));
+      const info = await api('GET', `/api/models/${encodeURIComponent(up.name)}`);
+      if (info.error) throw new Error(`${up.name}: ${info.error}`);
+      out(`Uploaded ${up.name}: ${info.triangles} triangles, size ${fmt(info.size)} (model units)`);
+      return out(await api('POST', '/api/shapes', { anchor: 'bottom', ...kvPatch(kv), type: 'mesh', model: up.name }));
+    }
+    throw new Error('Usage: model add <file> [k=v ...] | model info <name>');
+  },
   add: async ([type, ...kv]) => out(await api('POST', '/api/shapes', { ...kvPatch(kv), type })),
   set: async ([id, ...kv]) => {
     if (!id || !kv.length) throw new Error('Usage: set <id|projector|settings> key=value ...');

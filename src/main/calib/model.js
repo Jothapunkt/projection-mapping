@@ -4,6 +4,7 @@
 
 const { rotationMatrix, mat3Vec, mat3T, sub, add, scale, dot, prepared, project } = require('./math');
 const { worldShapes } = require('../state');
+const MC = require('./meshcast');
 
 function toWorld(shape, local) {
   return add(mat3Vec(rotationMatrix(shape.rotation), local), shape.position);
@@ -27,24 +28,80 @@ function landmarkPoints(state) {
         const name = `${s.id}:${y > 0 ? 'top' : 'bottom'}-${z > 0 ? 'front' : 'back'}-${x > 0 ? 'right' : 'left'}`;
         out.push({ name, shape: s.id, world: toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: (z * s.size.z) / 2 }) });
       }
-    } else {
+    } else if (s.type === 'cylinder') {
       for (const y of [1, -1]) {
         const cap = y > 0 ? 'top' : 'bottom';
         const h = (y * s.height) / 2;
-        const pts = { center: [0, 0], front: [0, s.radius], back: [0, -s.radius], left: [-s.radius, 0], right: [s.radius, 0] };
+        const r = y > 0 ? s.radiusTop ?? s.radius : s.radius;
+        const pts = r > 0 ? { center: [0, 0], front: [0, r], back: [0, -r], left: [-r, 0], right: [r, 0] } : { center: [0, 0] };
         for (const [k, [x, z]] of Object.entries(pts)) out.push({ name: `${s.id}:${cap}-${k}`, shape: s.id, world: toWorld(s, { x, y: h, z }) });
       }
+    } else if (s.type === 'sphere') {
+      const r = s.radius;
+      const pts = { top: [0, r, 0], bottom: [0, -r, 0], front: [0, 0, r], back: [0, 0, -r], left: [-r, 0, 0], right: [r, 0, 0] };
+      for (const [k, [x, y, z]] of Object.entries(pts)) out.push({ name: `${s.id}:${k}`, shape: s.id, world: toWorld(s, { x, y, z }) });
+    } else if (s.type === 'wedge') {
+      const [x, y, z] = [s.size.x / 2, s.size.y / 2, s.size.z / 2];
+      for (const sx of [-1, 1]) {
+        const lr = sx > 0 ? 'right' : 'left';
+        out.push({ name: `${s.id}:bottom-front-${lr}`, shape: s.id, world: toWorld(s, { x: sx * x, y: -y, z }) });
+        out.push({ name: `${s.id}:bottom-back-${lr}`, shape: s.id, world: toWorld(s, { x: sx * x, y: -y, z: -z }) });
+        out.push({ name: `${s.id}:top-back-${lr}`, shape: s.id, world: toWorld(s, { x: sx * x, y, z: -z }) });
+      }
+    } else if (s.type === 'lathe') {
+      // Rim points of every profile point: "<id>:p<i>-<front|back|left|right>", centers on the axis.
+      const P = s.profile;
+      out.push({ name: `${s.id}:bottom-center`, shape: s.id, world: toWorld(s, { x: 0, y: P[0][1], z: 0 }) });
+      out.push({ name: `${s.id}:top-center`, shape: s.id, world: toWorld(s, { x: 0, y: P[P.length - 1][1], z: 0 }) });
+      const step = Math.max(1, Math.ceil(P.length / 24));
+      P.forEach(([r, y], i) => {
+        if (r <= 0 || (i % step && i !== P.length - 1)) return;
+        for (const [k, x, z] of [['front', 0, r], ['back', 0, -r], ['left', -r, 0], ['right', r, 0]]) out.push({ name: `${s.id}:p${i}-${k}`, shape: s.id, world: toWorld(s, { x, y, z }) });
+      });
+    } else if (s.type === 'extrusion') {
+      // Outline corners on both sides: "<id>:<front|back>-<i>" (i = index in the outline).
+      const O = s.outline;
+      const n = O.length;
+      O.forEach(([x, y], i) => {
+        if (n > 24) {
+          const [ax, ay] = O[(i + n - 1) % n];
+          const [bx, by] = O[(i + 1) % n];
+          const a1 = Math.atan2(y - ay, x - ax);
+          const a2 = Math.atan2(by - y, bx - x);
+          let turn = Math.abs(a2 - a1);
+          if (turn > Math.PI) turn = 2 * Math.PI - turn;
+          if (turn < (30 * Math.PI) / 180) return; // only real corners of long, smooth outlines
+        }
+        out.push({ name: `${s.id}:front-${i}`, shape: s.id, world: toWorld(s, { x, y, z: s.depth / 2 }) });
+        out.push({ name: `${s.id}:back-${i}`, shape: s.id, world: toWorld(s, { x, y, z: -s.depth / 2 }) });
+      });
+    } else if (s.type === 'mesh') {
+      // Extreme vertices along the shape's own axes: "<id>:<min|max>-<x|y|z>".
+      const m = MC.shapeMesh(s);
+      if (m) for (const [k, p] of Object.entries(MC.extremes(m))) out.push({ name: `${s.id}:${k}`, shape: s.id, world: toWorld(s, p) });
     }
+    // Named points of any shape (shape.points), in its own coordinates.
+    for (const [k, p] of Object.entries(s.points || {})) out.push({ name: `${s.id}:${k}`, shape: s.id, world: toWorld(s, p) });
   }
   return out;
 }
 
-/** Straight edges of the model (for drawing wireframes into debug images). Cylinders get rims + 2 sides. */
-function modelEdges(state) {
+/**
+ * Straight edges of the model (for drawing wireframes into debug images). Cylinders get their rims.
+ * Other shapes get their creases and borders and, when `view` is given, their silhouette as seen
+ * from it (curved surfaces have no other edges).
+ */
+function modelEdges(state, view = null) {
   const edges = [];
   for (const s of worldShapes(state)) {
     if (!s.visible) continue;
-    if (s.type === 'panel') {
+    if (!MC.isAnalytic(s)) {
+      const m = MC.shapeMesh(s);
+      if (!m) continue;
+      const Rt = mat3T(rotationMatrix(s.rotation));
+      const eye = view ? mat3Vec(Rt, sub(view.position, s.position)) : null;
+      for (const [a, b] of MC.wireEdges(m, eye)) edges.push([toWorld(s, a), toWorld(s, b)]);
+    } else if (s.type === 'panel') {
       const c = (x, y) => toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: 0 });
       edges.push([c(-1, -1), c(1, -1)], [c(1, -1), c(1, 1)], [c(1, 1), c(-1, 1)], [c(-1, 1), c(-1, -1)]);
     } else if (s.type === 'cuboid') {
@@ -82,7 +139,12 @@ function raycast(state, origin, dir, { floor = true, floorExtent = 1.0, planes =
     const Rt = mat3T(R);
     const o = mat3Vec(Rt, sub(origin, s.position));
     const d = mat3Vec(Rt, dir);
-    const local = s.type === 'cuboid' ? hitBox(o, d, s) : s.type === 'panel' ? hitPanel(o, d, s) : hitCylinder(o, d, s);
+    let local;
+    if (MC.isAnalytic(s)) local = s.type === 'cuboid' ? hitBox(o, d, s) : s.type === 'panel' ? hitPanel(o, d, s) : hitCylinder(o, d, s);
+    else {
+      const m = MC.shapeMesh(s);
+      local = m ? MC.hitMesh(m, o, d) : null;
+    }
     if (local) {
       consider({
         t: local.t,

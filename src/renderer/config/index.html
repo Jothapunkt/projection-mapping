@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <title>Projection Mapping — Config</title>
   <link rel="stylesheet" href="./config.css" />
+  <script src="../../shared/geometry.js"></script>
   <script type="importmap">
     {
       "imports": {
@@ -40,6 +41,18 @@
         <button id="addCuboid">+ Cuboid</button>
         <button id="addCylinder">+ Cylinder</button>
         <button id="addPanel">+ Panel</button>
+      </div>
+      <div class="row">
+        <select id="addMore" title="More shape types">
+          <option value="">+ More shapes…</option>
+          <option value="sphere">Sphere</option>
+          <option value="cone">Cone / frustum</option>
+          <option value="rounded">Rounded box</option>
+          <option value="wedge">Wedge (ramp)</option>
+          <option value="lathe">Lathe (vase, bowl, bottle)</option>
+          <option value="extrusion">Extruded outline</option>
+          <option value="mesh">3D model (OBJ / STL / PLY / GLB)</option>
+        </select>
       </div>
     </section>
     <section>
@@ -79,7 +92,7 @@
     <section>
       <h2>Media</h2>
       <div id="mediaList" class="media-grid"></div>
-      <div class="row"><button id="addMedia">+ Add images / GIFs / videos</button></div>
+      <div class="row"><button id="addMedia">+ Add images / GIFs / videos / 3D models</button></div>
     </section>
     <section>
       <h2>Webcam</h2>

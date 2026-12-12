@@ -2,14 +2,26 @@
 // through the projector camera) and the config window (3D preview).
 import * as THREE from 'three';
 
+// Shape meshes and model parsers shared with the main process (loaded as a classic script first).
+const G = globalThis.PMGeometry;
+
 export const CUBOID_FACES = ['right', 'left', 'top', 'bottom', 'front', 'back']; // BoxGeometry material order
 export const CYLINDER_FACES = ['side', 'top', 'bottom']; // CylinderGeometry group order
 export const PANEL_FACES = ['front'];
 const DEG = Math.PI / 180;
 
 export function facesFor(type) {
-  return type === 'cylinder' ? CYLINDER_FACES : type === 'panel' ? PANEL_FACES : CUBOID_FACES;
+  return type === 'cylinder' ? CYLINDER_FACES : type === 'panel' ? PANEL_FACES : type === 'cuboid' ? CUBOID_FACES : G.FACES[type] || CUBOID_FACES;
 }
+
+// Face names in the order the UI lists them.
+export function faceNames(type) {
+  return G.FACES[type] || G.FACES.cuboid;
+}
+
+// Shapes drawn with three.js' own geometries (same UVs as before); everything else is meshed by
+// the shared geometry module, exactly like the calibration sees it.
+const threeNative = (s) => (s.type === 'cuboid' && !(s.bevel > 0)) || s.type === 'cylinder' || s.type === 'panel';
 
 // Colors are passed straight through (no color management) so a face set to #ff0000 sends
 // exactly 255,0,0 to the projector.
@@ -129,6 +141,31 @@ class MediaEntry {
   }
 }
 
+// 3D model files for mesh shapes: fetched once and parsed with the shared parsers.
+class ModelEntry {
+  constructor(url, name) {
+    this.name = name;
+    this.data = null;
+    this.error = null;
+    this.ready = fetch(url, { cache: 'no-store' })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((buf) => {
+        this.data = G.parseModel(name, buf);
+      })
+      .catch((err) => {
+        this.error = err;
+        console.warn(`Could not load model ${name}:`, err);
+      });
+  }
+  update() {}
+  dispose() {}
+}
+
+const isModelName = (name) => G.MODEL_EXTENSIONS.includes(String(name).split('.').pop().toLowerCase());
+
 export class MediaCache {
   constructor(apiBase) {
     this.apiBase = apiBase;
@@ -141,7 +178,8 @@ export class MediaCache {
     if (!name) return null;
     let e = this.entries.get(name);
     if (!e) {
-      e = new MediaEntry(`${this.apiBase}/media/${encodeURIComponent(name)}`, name);
+      const url = `${this.apiBase}/media/${encodeURIComponent(name)}`;
+      e = isModelName(name) ? new ModelEntry(url, name) : new MediaEntry(url, name);
       this.entries.set(name, e);
       e.ready.then(() => {
         this.version++;
@@ -256,7 +294,8 @@ const FRAG = /* glsl */ `
     gl_FragColor = vec4(c * uBrightness, 1.0);
   }`;
 
-function faceAspect(shape, face) {
+function faceAspect(shape, face, mesh) {
+  if (mesh) return G.faceAspect(mesh, face);
   if (shape.type === 'cylinder') return face === 'side' ? (2 * Math.PI * shape.radius) / shape.height : 1;
   if (shape.type === 'panel') return shape.size.x / shape.size.y;
   const { x, y, z } = shape.size;
@@ -265,9 +304,9 @@ function faceAspect(shape, face) {
   return x / z; // top, bottom
 }
 
-function makeFaceMaterial(shape, face, faceIndex, settings, media) {
+function makeFaceMaterial(shape, face, faceIndex, settings, media, mesh = null) {
   const f = shape.faces[face] || { kind: 'color', color: '#ffffff' };
-  const fa = faceAspect(shape, face);
+  const fa = faceAspect(shape, face, mesh);
   const uniforms = {
     uColor: { value: new THREE.Vector3(0, 0, 0) },
     uMap: { value: null },
@@ -309,13 +348,26 @@ function makeFaceMaterial(shape, face, faceIndex, settings, media) {
       uniforms.uUvTransform.value.setUvTransform((1 - rx) / 2, (1 - ry) / 2, rx, ry, (f.rotation || 0) * DEG, 0.5, 0.5);
     }
   }
-  return new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: FRAG, side: shape.type === 'panel' ? THREE.DoubleSide : THREE.FrontSide });
+  // Open surfaces (panels, lathe profiles, imported and scanned meshes) are visible from both sides.
+  const doubleSide = ['panel', 'lathe', 'mesh'].includes(shape.type);
+  return new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: FRAG, side: doubleSide ? THREE.DoubleSide : THREE.FrontSide });
+}
+
+/** BufferGeometry from a shared-geometry mesh, one group per face in `faces` order. */
+function meshGeometry(mesh, faces) {
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(mesh.positions, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(mesh.uvs, 2));
+  geom.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
+  for (const g of mesh.groups) geom.addGroup(g.start, g.count, Math.max(0, faces.indexOf(g.face)));
+  geom.computeBoundingSphere();
+  return geom;
 }
 
 function makeGeometry(shape) {
   if (shape.type === 'cylinder') {
     // thetaStart = PI puts the texture seam at the back (-z), away from a projector in front.
-    return new THREE.CylinderGeometry(shape.radius, shape.radius, shape.height, shape.segments, 1, false, Math.PI, Math.PI * 2);
+    return new THREE.CylinderGeometry(shape.radiusTop ?? shape.radius, shape.radius, shape.height, shape.segments, 1, false, Math.PI, Math.PI * 2);
   }
   if (shape.type === 'panel') return new THREE.PlaneGeometry(shape.size.x, shape.size.y);
   return new THREE.BoxGeometry(shape.size.x, shape.size.y, shape.size.z);
@@ -336,9 +388,18 @@ export function buildShapes(state, media, { edges = false, edgeColor = 0xffffff 
   }
   for (const shape of state.shapes) {
     if (!shape.visible) continue;
-    const geom = makeGeometry(shape);
     const faces = facesFor(shape.type);
-    const mats = faces.map((face, i) => makeFaceMaterial(shape, face, i, state.settings, media));
+    let geom;
+    let shared = null;
+    if (threeNative(shape)) geom = makeGeometry(shape);
+    else {
+      const model = shape.type === 'mesh' ? media.get(shape.model) : null;
+      if (shape.type === 'mesh' && !(model && model.data)) continue; // not loaded (yet): rebuilt when it is
+      shared = G.buildMesh(shape, model && model.data);
+      if (!shared || !shared.indices.length) continue;
+      geom = meshGeometry(shared, faces);
+    }
+    const mats = faces.map((face, i) => makeFaceMaterial(shape, face, i, state.settings, media, shared));
     const mesh = new THREE.Mesh(geom, shape.type === 'panel' ? mats[0] : mats);
     mesh.name = shape.id;
     mesh.userData.shapeId = shape.id;

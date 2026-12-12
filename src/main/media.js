@@ -1,5 +1,6 @@
 'use strict';
-// Media library: images, GIFs and videos that can be projected onto faces.
+// Media library: images, GIFs and videos that can be projected onto faces, and 3D model files
+// (OBJ, STL, PLY, GLB) used by mesh shapes.
 // Files live in one folder and are referenced from the scene by file name.
 
 const fs = require('fs');
@@ -17,6 +18,11 @@ const TYPES = {
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
   '.mov': 'video/quicktime',
+  // 3D models for mesh shapes (meters, Y up; see README "Shapes")
+  '.obj': 'model/obj',
+  '.stl': 'model/stl',
+  '.ply': 'model/ply',
+  '.glb': 'model/gltf-binary',
 };
 
 function mimeFor(name) {

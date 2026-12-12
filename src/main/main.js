@@ -40,6 +40,8 @@ if (flag('fake-webcam')) {
 
 const store = new SceneStore(OPTS.project);
 const media = new MediaLibrary(OPTS.mediaDir);
+// 3D models (OBJ/STL/PLY/GLB) for mesh shapes live in the media folder too.
+require('./calib/meshcast').setModelDir(OPTS.mediaDir);
 const workspace = new WorkspaceManager({ store, media, file: path.join(OPTS.dataDir, 'workspaces.json') });
 let configWin = null;
 let outputWin = null;
@@ -688,7 +690,7 @@ ipcMain.handle('pm:media:import', async () => {
   const res = await dialog.showOpenDialog(configWin, {
     title: 'Add images, GIFs or videos',
     properties: ['openFile', 'multiSelections'],
-    filters: [{ name: 'Media', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'mp4', 'webm', 'mov'] }],
+    filters: [{ name: 'Media and 3D models', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'mp4', 'webm', 'mov', 'obj', 'stl', 'ply', 'glb'] }],
   });
   if (res.canceled) return [];
   const added = res.filePaths.map((f) => media.importFile(f));

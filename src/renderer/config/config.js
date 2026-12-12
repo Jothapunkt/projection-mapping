@@ -2,7 +2,7 @@
 // manage media and run the webcam used for the feedback loop.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { MediaCache, buildShapes, disposeGroup, applyProjector, facesFor } from '../shared/scene.js';
+import { MediaCache, buildShapes, disposeGroup, applyProjector, facesFor, faceNames } from '../shared/scene.js';
 
 const pm = window.pm;
 const info = await pm.info();
@@ -59,6 +59,25 @@ function select(options, get, set) {
   bindings.push({ el, write });
   return el;
 }
+
+// JSON value (point lists like a lathe profile), applied when the field loses focus.
+function jsonInput(get, set, attrs = {}) {
+  const el = h('textarea', { rows: 3, spellcheck: false, ...attrs });
+  const write = () => (el.value = JSON.stringify(get()));
+  el.addEventListener('change', () => {
+    try {
+      set(JSON.parse(el.value));
+      el.classList.remove('bad');
+    } catch {
+      el.classList.add('bad');
+    }
+  });
+  write();
+  bindings.push({ el, write });
+  return el;
+}
+
+const isModel = (m) => m.type.startsWith('model/');
 
 const field = (label, ...controls) => h('div', { class: 'field' }, h('label', {}, label), h('div', { class: 'vec' }, controls));
 
@@ -149,7 +168,7 @@ function faceEditor(shape, face) {
   const f = () => selected()?.faces[face] || {};
   const set = (patch) => patchShape(shape.id, { faces: { [face]: patch } });
   const kind = shape.faces[face].kind;
-  const mediaOptions = [['', '— choose —'], ...mediaList.map((m) => [m.name, m.name])];
+  const mediaOptions = [['', '— choose —'], ...mediaList.filter((m) => !isModel(m)).map((m) => [m.name, m.name])];
   return h('div', { class: 'face' },
     h('div', { class: 'face-title' }, FACE_LABELS[face] || face,
       select([['color', 'Color'], ['media', 'Image / GIF / video'], ['off', 'Off (black)']], () => f().kind, (v) => set({ kind: v }))),
@@ -173,6 +192,42 @@ function groupFields(gid) {
       h('button', { onclick: () => pm.call('removeGroup', gid) }, 'Ungroup')));
 }
 
+// Size / form fields for each shape type.
+function geometryFields(s, get, set) {
+  const num = (label, key, step = 0.005, attrs = {}) => field(label, input('number', () => (get()[key] === undefined ? '' : round(get()[key])), (v) => set({ [key]: v }), { step, ...attrs }));
+  switch (s.type) {
+    case 'cuboid':
+      return [vecField('Size (m)', () => get().size, (v) => set({ size: v }), 0.005), num('Edge radius (m)', 'bevel', 0.001, { title: 'Rounded edges and corners, 0 = sharp', min: 0 })];
+    case 'cylinder':
+      return [num('Radius (m)', 'radius'), num('Top radius (m)', 'radiusTop', 0.005, { title: 'Cone / frustum. Empty = same as the radius, 0 = pointed', min: 0 }), num('Height (m)', 'height')];
+    case 'sphere':
+      return [num('Radius (m)', 'radius')];
+    case 'wedge':
+      return [vecField('Size (m)', () => get().size, (v) => set({ size: v }), 0.005), h('div', { class: 'muted small' }, 'Full height at the back (−Z), sloping down to the front.')];
+    case 'lathe':
+      return [
+        field('Profile', jsonInput(() => get().profile, (v) => set({ profile: v }), { title: '[[radius, y], ...] from bottom to top, meters' })),
+        h('div', { class: 'muted small' }, '[[radius, y], …] from bottom to top, in meters, turned around the Y axis. The position is the profile origin.'),
+      ];
+    case 'extrusion':
+      return [
+        field('Outline', jsonInput(() => get().outline, (v) => set({ outline: v }), { title: '[[x, y], ...] in meters' })),
+        num('Depth (m)', 'depth'),
+        h('div', { class: 'muted small' }, '[[x, y], …] in the shape\'s XY plane, meters, extruded along Z.'),
+      ];
+    case 'mesh': {
+      const models = mediaList.filter(isModel);
+      return [
+        field('Model', select([['', models.length ? '— choose —' : 'add a model file in Media'], ...models.map((m) => [m.name, m.name])], () => get().model, (v) => set({ model: v }))),
+        vecField('Scale', () => get().scale, (v) => set({ scale: v }), 0.001),
+        field('Anchor', select([['origin', 'Model origin'], ['center', 'Bounding box center'], ['bottom', 'Bottom center']], () => get().anchor, (v) => set({ anchor: v }))),
+      ];
+    }
+    default:
+      return [];
+  }
+}
+
 function renderInspector() {
   const el = $('inspector');
   const s = selected();
@@ -192,17 +247,12 @@ function renderInspector() {
       ? field('Size (m)',
           input('number', () => round(get().size.x), (v) => set({ size: { x: v } }), { step: 0.005, title: 'Width' }),
           input('number', () => round(get().size.y), (v) => set({ size: { y: v } }), { step: 0.005, title: 'Height' }))
-      : s.type === 'cuboid'
-      ? vecField('Size (m)', () => get().size, (v) => set({ size: v }), 0.005)
-      : [
-          field('Radius (m)', input('number', () => round(get().radius), (v) => set({ radius: v }), { step: 0.005 })),
-          field('Height (m)', input('number', () => round(get().height), (v) => set({ height: v }), { step: 0.005 })),
-        ],
+      : geometryFields(s, get, set),
     h('div', { class: 'row' },
       h('button', { onclick: duplicateSelected }, 'Duplicate'),
       h('button', { class: 'danger', onclick: () => pm.call('removeShape', s.id).then(() => select_(null)) }, 'Delete')),
     h('h3', {}, 'Faces'),
-    (s.type === 'cuboid' ? ['front', 'back', 'left', 'right', 'top', 'bottom'] : facesFor(s.type)).map((face) => faceEditor(s, face)),
+    faceNames(s.type).map((face) => faceEditor(s, face)),
     h('div', { class: 'row' }, h('button', {
       onclick: async () => {
         let n = 1;
@@ -210,14 +260,14 @@ function renderInspector() {
         await pm.call('addGroup', { id: `group${n}`, shapes: [s.id] });
       },
     }, 'New group with this shape')),
-  ].flat(Infinity));
+  ].flat(Infinity).filter((x) => x != null));
 }
 
 function renderMedia() {
   $('mediaList').replaceChildren(
     ...mediaList.map((m) => {
       const url = `${info.apiBase}/media/${encodeURIComponent(m.name)}`;
-      const thumb = m.type.startsWith('video/') ? h('video', { src: url, muted: true, autoplay: true, loop: true }) : h('img', { src: url });
+      const thumb = isModel(m) ? h('div', { class: 'model-thumb' }, '3D') : m.type.startsWith('video/') ? h('video', { src: url, muted: true, autoplay: true, loop: true }) : h('img', { src: url });
       return h('div', { class: 'media-item', title: `${m.name} (${Math.round(m.bytes / 1024)} KB)` },
         thumb,
         h('div', { class: 'name' }, m.name),
@@ -258,8 +308,20 @@ function select_(id) {
   render();
 }
 
+const NEW_SHAPES = {
+  sphere: { type: 'sphere', radius: 0.12, position: { x: 0, y: 0.12, z: 0 } },
+  cone: { type: 'cylinder', radius: 0.12, radiusTop: 0, height: 0.3, position: { x: 0, y: 0.15, z: 0 } },
+  rounded: { type: 'cuboid', size: { x: 0.3, y: 0.3, z: 0.3 }, bevel: 0.03, position: { x: 0, y: 0.15, z: 0 } },
+  wedge: { type: 'wedge', size: { x: 0.3, y: 0.2, z: 0.3 }, position: { x: 0, y: 0.1, z: 0 } },
+  lathe: { type: 'lathe', profile: [[0, 0], [0.06, 0], [0.08, 0.05], [0.05, 0.18], [0.035, 0.22], [0.04, 0.25]] },
+  extrusion: { type: 'extrusion', outline: [[-0.15, 0], [0.15, 0], [0.15, 0.2], [0, 0.3], [-0.15, 0.2]], depth: 0.03 },
+  mesh: { type: 'mesh', anchor: 'bottom' },
+};
+
 async function addShape(type) {
-  const s = await pm.call('addShape', { type, position: { x: 0, y: type === 'cylinder' ? 0.2 : 0.15, z: 0 } });
+  const body = NEW_SHAPES[type] ? JSON.parse(JSON.stringify(NEW_SHAPES[type])) : { type, position: { x: 0, y: type === 'cylinder' ? 0.2 : 0.15, z: 0 } };
+  if (type === 'mesh') body.model = (mediaList.find(isModel) || {}).name || '';
+  const s = await pm.call('addShape', body);
   select_(s.id);
 }
 
@@ -276,6 +338,11 @@ async function duplicateSelected() {
 $('addCuboid').onclick = () => addShape('cuboid');
 $('addCylinder').onclick = () => addShape('cylinder');
 $('addPanel').onclick = () => addShape('panel');
+$('addMore').onchange = (e) => {
+  const v = e.target.value;
+  e.target.value = '';
+  if (v) addShape(v);
+};
 $('addMedia').onclick = () => pm.importMedia();
 $('undo').onclick = () => pm.call('undo');
 $('redo').onclick = () => pm.call('redo');

@@ -33,12 +33,18 @@ function workspaceScene(state) {
 
 function mediaNames(state) {
   const names = new Set();
-  for (const sh of state.shapes) for (const f of Object.values(sh.faces)) if (f.media) names.add(f.media);
+  for (const sh of state.shapes) {
+    for (const f of Object.values(sh.faces)) if (f.media) names.add(f.media);
+    if (sh.type === 'mesh' && sh.model) names.add(sh.model); // 3D model files travel like media
+  }
   return [...names].sort();
 }
 
 function renameMedia(state, renames) {
-  for (const sh of state.shapes) for (const f of Object.values(sh.faces)) if (f.media && renames[f.media]) f.media = renames[f.media];
+  for (const sh of state.shapes) {
+    for (const f of Object.values(sh.faces)) if (f.media && renames[f.media]) f.media = renames[f.media];
+    if (sh.model && renames[sh.model]) sh.model = renames[sh.model];
+  }
 }
 
 function sameFile(a, b) {

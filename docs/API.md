@@ -13,7 +13,9 @@ started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`
 | PATCH | `/api/state` | partial scene (deep merge; `shapes` array replaces) | scene |
 | POST | `/api/undo`, `/api/redo` | | `{ ok, state }` |
 | GET | `/api/shapes` | | shapes |
-| POST | `/api/shapes` | shape (`type` = `cuboid` or `cylinder`; other fields optional) | new shape |
+| POST | `/api/shapes` | shape (`type`: `cuboid`, `cylinder`, `panel`, `sphere`, `wedge`, `lathe`, `extrusion`, `mesh`; other fields optional) | new shape |
+| GET | `/api/shapes/:id/geometry` | | triangles, face areas and texture aspect, local and world bounds |
+| GET | `/api/models/:name` | | model file in the media folder: vertices, triangles, uvs, bounds, size (model units) |
 | GET / PATCH / DELETE | `/api/shapes/:id` | PATCH: partial shape, deep merged | shape |
 | POST | `/api/shapes/:id/faces` | `{ "faces": "all" \| ["front","top"], "content": {face} }` | shape |
 | GET / PATCH | `/api/projector` | partial projector | projector |
@@ -58,6 +60,22 @@ falls back to its default).
 ```
 
 Shape `type` can also be `panel`: a flat rectangle (`size.x`, `size.y`) with one face, `front` (+Z).
+
+More detailed shapes (see README.md, "Shapes", for faces):
+
+```json
+{ "type": "cuboid", "size": { "x": 0.3, "y": 0.2, "z": 0.2 }, "bevel": 0.02 }
+{ "type": "cylinder", "radius": 0.12, "radiusTop": 0.08, "height": 0.25 }
+{ "type": "sphere", "radius": 0.1, "segments": 48 }
+{ "type": "wedge", "size": { "x": 0.4, "y": 0.1, "z": 0.3 } }
+{ "type": "lathe", "profile": [[0, 0], [0.05, 0], [0.08, 0.1], [0.03, 0.25], [0.04, 0.3]], "segments": 64 }
+{ "type": "extrusion", "outline": [[-0.1, 0], [0.1, 0], [0, 0.15]], "depth": 0.02 }
+{ "type": "mesh", "model": "vase.stl", "scale": 0.001, "anchor": "bottom" }
+```
+
+`profile` and `outline` also accept `[{ "r", "y" }]` / `[{ "x", "y" }]`. `radiusTop: null` makes a
+cylinder straight again, `bevel: 0` a sharp box. Any shape may have `points: { name: [x, y, z] }`
+(own coordinates) that become landmarks `<id>:<name>`.
 Any shape can have `"group": "<group id>"` (its position/rotation are then relative to the group) and
 `"mask": true` (always black, but hides what is behind it, like an occluder). The scene has a
 `groups` array: `[{ id, name, position, rotation }]`.
@@ -124,8 +142,15 @@ How it works:
 
 Landmark `x`/`y` are pixels in an image `imageWidth` × `imageHeight` wide (default: the full webcam
 frame; height defaults to the webcam aspect ratio). Point names: cuboid corners
-`<id>:<top|bottom>-<front|back>-<left|right>` (front = the shape's +Z side, left = −X), cylinders
-`<id>:<top|bottom>-<center|front|back|left|right>`.
+`<id>:<top|bottom>-<front|back>-<left|right>` (front = the shape's +Z side, left = −X; for rounded
+boxes these are the corners of the box before rounding), cylinders and cones
+`<id>:<top|bottom>-<center|front|back|left|right>`, spheres `<id>:<top|bottom|front|back|left|right>`,
+wedges `<id>:<bottom-front|bottom-back|top-back>-<left|right>`, lathes `<id>:<top|bottom>-center` and
+`<id>:p<i>-<front|back|left|right>` (rim of profile point i), extrusions `<id>:<front|back>-<i>`
+(outline point i; long smooth outlines only list real corners), meshes `<id>:<min|max>-<x|y|z>` (the
+vertex furthest along that axis of the shape), plus any named `points` of a shape (`<id>:<name>`).
+`GET /api/calibration/points` lists them all with world positions. The wireframe in the
+debug images shows creases, borders and, for curved shapes, the silhouette seen from the camera.
 
 Run options (all optional): `apply` (default `true`; `false` = measure only), `dots` (overrides),
 `settleMs` (wait after each frame, default 400), `average` (frames averaged per pattern), `fix`
@@ -280,6 +305,8 @@ File format:
 | GET | `/media/:name` | the file itself (no token needed) |
 
 Supported: png, jpg, gif (animated), webp, bmp, svg, mp4, webm, mov. Faces refer to media by name.
+3D models for mesh shapes go in the same library: obj, stl, ply (ASCII or binary), glb (no Draco).
+Workspaces save and copy them like media.
 
 ## Feedback loop
 
