@@ -364,9 +364,8 @@ const webPreferences = {
 
 /** Script errors of a window go to the terminal too, so they show up when testing headless. */
 function logRendererErrors(win, name) {
-  win.webContents.on('console-message', (e, level, message, line, source) => {
-    const lvl = typeof e.level === 'string' ? e.level : level;
-    if (lvl === 'error' || lvl === 3) console.error(`[${name}] ${e.message || message}${(e.sourceId || source) ? ` (${e.sourceId || source}:${e.lineNumber || line})` : ''}`);
+  win.webContents.on('console-message', (e) => {
+    if (e.level === 'error') console.error(`[${name}] ${e.message}${e.sourceId ? ` (${e.sourceId}:${e.lineNumber})` : ''}`);
   });
 }
 
