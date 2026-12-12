@@ -96,3 +96,21 @@ test('end to end: simulated camera, rough landmarks -> projector within a few mm
   }
   assert.ok(M.len(M.sub(res.projector.position, truth.position)) < 0.05);
 });
+
+test('throw ratio limits the solved fov', () => {
+  const { fovRangeFromThrowRatio } = require('../src/main/calib/solve');
+  const range = fovRangeFromThrowRatio({ min: 1.96, max: 2.15 }, 800 / 600);
+  assert.ok(Math.abs(range[0] - 19.79) < 0.01 && Math.abs(range[1] - 21.66) < 0.01);
+  // Points on a plane: fov/distance are ambiguous; the range keeps the fov sane.
+  const truth = { position: { x: 0, y: 0.5, z: 2 }, rotation: { x: -8, y: 0, z: 0 }, fov: 21, lensShift: { x: 0, y: 0 }, width: 800, height: 600 };
+  const P3 = [];
+  const P2 = [];
+  for (let i = 0; i < 10; i++) for (let j = 0; j < 6; j++) {
+    const p = { x: -0.3 + i * 0.06, y: 0.05 + j * 0.06, z: 0.01 * ((i * 7 + j * 3) % 5) };
+    P3.push(p);
+    P2.push(M.project(truth, p));
+  }
+  const start = { ...truth, fov: 40, position: { x: 0, y: 0.5, z: 1 } };
+  const r = M.refineView(start, P3, P2, { fovRange: range });
+  assert.ok(r.view.fov >= range[0] - 0.05 && r.view.fov <= range[1] + 0.05, `fov ${r.view.fov}`);
+});

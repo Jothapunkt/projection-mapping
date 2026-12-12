@@ -41,6 +41,7 @@ Media
 Feedback loop images (default folder: ./captures)
   screenshot [file] [--max-width N] [--jpeg] [--crop x,y,w,h]   Save what the projector output shows
   webcam [file] [--max-width N] [--png] [--crop x,y,w,h]        Save the current webcam frame
+         [--diff [--gain G]] [--settle-ms MS]                   --diff: projection on minus off (only the projected light)
   webcam devices                               List cameras
   webcam use <deviceId|index>                  Switch camera
   capture [dir] [--max-width N]                Save a webcam frame and an output screenshot together
@@ -59,6 +60,7 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
       --color #rrggbb --background #rrggbb
       --settle MS --average N        Wait per frame / frames averaged per pattern
       --fix fov,lensShift,...        Keep these projector values, solve the rest
+      --fov-range MIN,MAX            Allowed vertical fov (default: from projector.throwRatio if set)
       --no-floor                     Don't use dots on the floor (y = 0)
       --snap PX | --no-snap          Snap landmarks to image corners within PX (default 1.2% of width)
       --debug [file]                 Save the debug image (dots, landmarks, model wireframe)
@@ -79,11 +81,11 @@ Other
 
 Paths use the shape's own fields: position.x, rotation.y, size.z, radius, height, visible, name,
 faces.front.color, faces.side.media, faces.top.kind, ... Projector: position.*, rotation.*, fov,
-lensShift.x, lensShift.y. Settings: testPattern, showEdges, blackout, dots, background.
+lensShift.x, lensShift.y, model, throwRatio.min, throwRatio.max. Settings: testPattern, showEdges, blackout, dots, background.
 `;
 
 // ---------- args ----------
-const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin'];
+const VALUE_OPTS = ['url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -177,6 +179,9 @@ function imgQuery(extra = {}) {
   if (opts['max-width']) q.set('maxWidth', opts['max-width']);
   if (opts.quality) q.set('quality', opts.quality);
   if (opts.crop) q.set('crop', opts.crop);
+  if (opts.diff) q.set('diff', '1');
+  if (opts.gain) q.set('gain', opts.gain);
+  if (opts['settle-ms']) q.set('settle', opts['settle-ms']);
   return q.toString() ? `?${q}` : '';
 }
 
@@ -241,6 +246,7 @@ const commands = {
   undo: async () => out((await api('POST', '/api/undo')).ok ? 'Undone.' : 'Nothing to undo.'),
   redo: async () => out((await api('POST', '/api/redo')).ok ? 'Redone.' : 'Nothing to redo.'),
   save: async ([file]) => {
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(await api('GET', '/api/state'), null, 2));
     out(`Saved ${path.resolve(file)}`);
   },
@@ -444,6 +450,7 @@ function calibOptions() {
   if (opts.settle) body.settleMs = +opts.settle;
   if (opts.average) body.average = +opts.average;
   if (opts.fix) body.fix = String(opts.fix).split(',');
+  if (opts['fov-range']) body.fovRange = String(opts['fov-range']).split(',').map(Number);
   if (opts['no-floor']) body.floor = false;
   if (opts['no-snap']) body.snap = false;
   else if (opts.snap) body.snap = opts.snap === true ? true : +opts.snap;
@@ -478,7 +485,7 @@ function printCalibration(r) {
   const lines = [
     `Calibration ${r.quality.toUpperCase()} (${r.applied ? 'applied, pm undo reverts' : 'not applied'}) in ${r.seconds.total} s`,
     `  error      ${r.error.rms} px rms, median ${r.error.median}, max ${r.error.max} over ${r.error.inliers}/${r.error.matched} dots  (before: ${r.before.rms} px rms)`,
-    `  projector  pos ${v(p.position)} rot ${v(p.rotation, 3)} fov ${p.fov} lensShift ${v(p.lensShift)}`,
+    `  projector  pos ${v(p.position)} rot ${v(p.rotation, 3)} fov ${p.fov}${r.fovRange ? ` (allowed ${r.fovRange.join('-')})` : ''} lensShift ${v(p.lensShift)}`,
     `  change     pos ${sg(c.position)} rot ${sg(c.rotation, 3)} fov ${c.fov >= 0 ? '+' : ''}${c.fov} lensShift ${sg(c.lensShift)}`,
     `  surfaces   ${Object.entries(r.perSurface).map(([k, s]) => `${k} ${s.inliers}/${s.dots} ${s.rmsPx ?? '-'}px (before ${s.beforeRmsPx ?? '-'})`).join(' | ')}`,
     `  webcam     ${r.camera.error.rms} px rms over ${r.camera.landmarks.length} landmarks${worst ? ` (worst ${worst.point} ${worst.errorPx} px)` : ''}`,

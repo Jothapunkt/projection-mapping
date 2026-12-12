@@ -145,12 +145,16 @@ function calibrate({ state, frames, layout, landmarks, options = {} }) {
   if (surfaces.size < 2) warnings.push(`All matched dots are on one surface (${[...surfaces][0]}).`);
   const free = M.PARAMS.filter((p) => !fix.has(p));
   const current = { ...state.projector, width: layout.width, height: layout.height };
+  const fovRange = options.fovRange || fovRangeFromThrowRatio(state.projector.throwRatio, layout.width / layout.height);
+  if (fovRange && (current.fov < fovRange[0] - 0.01 || current.fov > fovRange[1] + 0.01)) {
+    warnings.push(`The current fov ${current.fov} is outside the range the throw ratio allows (${fovRange.map((x) => x.toFixed(2)).join('-')}°).`);
+  }
   // Dots on the modeled shapes are trusted more than floor dots (the floor model does not know where
   // a wall starts), so a shapes-only solution is one of the starting points for the full robust fit.
   const onShape = pairs.map((p) => p.surface !== 'floor');
   const shapeCount = onShape.filter(Boolean).length;
   const pick = (arr, mask) => arr.filter((_, i) => mask[i]);
-  const opts = { width: layout.width, height: layout.height, guesses: [current], free };
+  const opts = { width: layout.width, height: layout.height, guesses: [current], free, fovRange };
   if (shapeCount >= 12 && shapeCount < pairs.length && M.planarity(pick(P3, onShape)) >= 0.02) {
     const first = M.solveViewRobust(pick(P3, onShape), pick(P2, onShape), opts);
     if (first) opts.guesses.push(first.view);
@@ -170,7 +174,7 @@ function calibrate({ state, frames, layout, landmarks, options = {} }) {
   // errors in the clicked landmarks.
   if (options.joint !== false) {
     const all = decoded.map((b) => ({ cam: { x: b.x, y: b.y }, proj: layout.dots[b.id] }));
-    const joint = jointRefine({ state, camera, lms, pairs, inliers, view, free, all });
+    const joint = jointRefine({ state, camera, lms, pairs, inliers, view, free, all, fovRange });
     if (joint) {
       view = joint.projector;
       camera = joint.camera;
@@ -228,6 +232,7 @@ function calibrate({ state, frames, layout, landmarks, options = {} }) {
     // How far off the projector was before this calibration, on the same dots.
     before: { rms: beforeStats.rms, median: beforeStats.median, max: beforeStats.max },
     solved: free,
+    ...(fovRange ? { fovRange: fovRange.map(r3) } : {}),
     perSurface,
     dots: summarizeDots(dots, layout, pairs.length),
     camera: cameraSummary(camera),
@@ -349,7 +354,7 @@ function snapLandmarks(img, lms, radius) {
   });
 }
 
-function jointRefine({ state, camera, lms, pairs, inliers, view, free, all }) {
+function jointRefine({ state, camera, lms, pairs, inliers, view, free, all, fovRange }) {
   const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
   const L = lms.filter((l) => named.has(l.point));
   const used = pairs.filter((_, i) => inliers[i]);
@@ -407,6 +412,7 @@ function jointRefine({ state, camera, lms, pairs, inliers, view, free, all }) {
       const e = epiDist(cam, proj, d);
       r.push(e === null ? 0 : e / sigmaD);
     }
+    if (fovRange) r.push(M.fovPenalty(proj.fov, fovRange));
     worldsFor(cam).forEach((w, i) => {
       const q = w && M.project(proj, w);
       r.push(q ? (q.x - used[i].proj.x) / sigmaD : 1e4, q ? (q.y - used[i].proj.y) / sigmaD : 1e4);
@@ -439,6 +445,13 @@ function jointRefine({ state, camera, lms, pairs, inliers, view, free, all }) {
   };
 }
 
+/** Vertical fov range (degrees) for a throw ratio range (distance / image width) and image aspect (w/h). */
+function fovRangeFromThrowRatio(tr, aspect) {
+  if (!tr) return null;
+  const fov = (t) => (2 * Math.atan(1 / (2 * t * aspect))) / M.DEG;
+  return [fov(tr.max), fov(tr.min)];
+}
+
 function summarizeDots(dots, layout, onModel) {
   const out = {
     projected: layout.dots.length,
@@ -460,4 +473,4 @@ function cameraSummary(camera) {
   };
 }
 
-module.exports = { calibrate, findDots, solveCamera, snapLandmarks, roundView };
+module.exports = { calibrate, findDots, solveCamera, snapLandmarks, roundView, fovRangeFromThrowRatio };

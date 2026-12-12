@@ -278,7 +278,7 @@ function reprojectionErrors(view, P3, P2) {
  * Refine a view so the 3D points project onto the 2D points (least squares, Levenberg-Marquardt).
  * free: names from PARAMS that may change (default: all).
  */
-function refineView(view, P3, P2, { free = PARAMS, maxIter = 200 } = {}) {
+function refineView(view, P3, P2, { free = PARAMS, maxIter = 200, fovRange = null } = {}) {
   const idx = free.map((n) => PARAMS.indexOf(n)).filter((i) => i >= 0);
   const BEHIND = 1e4;
   const residuals = (x) => {
@@ -290,13 +290,23 @@ function refineView(view, P3, P2, { free = PARAMS, maxIter = 200 } = {}) {
       r[2 * i] = q ? q.x - P2[i].x : BEHIND;
       r[2 * i + 1] = q ? q.y - P2[i].y : BEHIND;
     }
+    if (fovRange) r.push(fovPenalty(v.fov, fovRange));
     return r;
   };
+  if (fovRange) view = { ...view, fov: clampFov(view.fov, fovRange) };
   const { x, cost } = levenberg(residuals, toVec(view), idx, STEPS, { maxIter });
   const out = fromVec(x, view);
   delete out._R;
   return { view: out, rms: Math.sqrt(cost / Math.max(1, P3.length)) };
 }
+
+/** Residual that grows steeply when the fov leaves the allowed [min, max] range (degrees). */
+function fovPenalty(fov, range) {
+  if (!range) return 0;
+  const over = fov > range[1] ? fov - range[1] : fov < range[0] ? range[0] - fov : 0;
+  return over * 1000;
+}
+const clampFov = (fov, range) => (range ? Math.max(range[0], Math.min(range[1], fov)) : fov);
 
 /**
  * Generic Levenberg-Marquardt with a numerical (central difference) Jacobian.
@@ -363,7 +373,7 @@ const median = (arr) => {
  * RANSAC over DLT (if the points are not all on one plane), then iterative LM refinement on the inliers.
  * guesses: extra starting views (e.g. the current projector pose).
  */
-function solveViewRobust(P3, P2, { width, height, guesses = [], free = PARAMS, threshold, iterations = 400, rng = Math.random } = {}) {
+function solveViewRobust(P3, P2, { width, height, guesses = [], free = PARAMS, threshold, iterations = 400, rng = Math.random, fovRange = null } = {}) {
   const n = P3.length;
   const thr = threshold || Math.max(2, 0.008 * Math.max(width, height));
   const candidates = [];
@@ -384,7 +394,7 @@ function solveViewRobust(P3, P2, { width, height, guesses = [], free = PARAMS, t
   // MSAC: score candidates by truncated squared error, then fully refine the best few and keep the
   // one with the lowest truncated error at a tight threshold.
   const msac = (e, T) => e.reduce((sum, x) => sum + Math.min(x, T) ** 2, 0);
-  const scored = candidates.map((v) => ({ v, score: msac(reprojectionErrors(v, P3, P2), thr * 2) })).sort((a, b) => a.score - b.score);
+  const scored = candidates.map((v) => (fovRange ? { ...v, fov: clampFov(v.fov, fovRange) } : v)).map((v) => ({ v, score: msac(reprojectionErrors(v, P3, P2), thr * 2) })).sort((a, b) => a.score - b.score);
   const poseOnly = free.filter((p) => p.startsWith('position') || p.startsWith('rotation'));
   // Refine with a shrinking inlier threshold (never growing again), so points that are a few pixels
   // off (e.g. dots on an unmodeled wall right next to the floor) cannot pull the fit toward themselves.
@@ -397,8 +407,8 @@ function solveViewRobust(P3, P2, { width, height, guesses = [], free = PARAMS, t
       const next = e.map((x) => x < t);
       if (next.filter(Boolean).length < Math.min(6, n)) break;
       const sel = (arr) => arr.filter((_, i) => next[i]);
-      if (round === 0 && poseOnly.length < free.length) view = refineView(view, sel(P3), sel(P2), { free: poseOnly }).view;
-      view = refineView(view, sel(P3), sel(P2), { free }).view;
+      if (round === 0 && poseOnly.length < free.length) view = refineView(view, sel(P3), sel(P2), { free: poseOnly, fovRange }).view;
+      view = refineView(view, sel(P3), sel(P2), { free, fovRange }).view;
       const same = inl && inl.every((x, i) => x === next[i]);
       inl = next;
       const e2 = reprojectionErrors(view, P3, P2).filter((_, i) => next[i]);
@@ -425,7 +435,7 @@ function solveViewRobust(P3, P2, { width, height, guesses = [], free = PARAMS, t
   const inliers = best.errors.map((x) => x < t);
   if (inliers.filter(Boolean).length >= Math.min(6, n)) {
     const sel = (arr) => arr.filter((_, i) => inliers[i]);
-    const view = refineView(best.view, sel(P3), sel(P2), { free }).view;
+    const view = refineView(best.view, sel(P3), sel(P2), { free, fovRange }).view;
     return { view, inliers, errors: reprojectionErrors(view, P3, P2) };
   }
   return { view: best.view, inliers: best.inliers, errors: best.errors };
@@ -466,6 +476,8 @@ module.exports = {
   dlt,
   refineView,
   levenberg,
+  fovPenalty,
+  clampFov,
   toVec,
   fromVec,
   STEPS,

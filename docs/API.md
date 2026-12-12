@@ -118,7 +118,11 @@ frame; height defaults to the webcam aspect ratio). Point names: cuboid corners
 Run options (all optional): `apply` (default `true`; `false` = measure only), `dots` (overrides),
 `settleMs` (wait after each frame, default 400), `average` (frames averaged per pattern), `fix`
 (e.g. `["fov", "lensShift"]` keeps those), `floor` (default `true`: use dots on the floor y = 0),
-`snap` (`false` or a radius in px), `maxWidth` (webcam frame width used, default 1280).
+`snap` (`false` or a radius in px), `maxWidth` (webcam frame width used, default 1280), `fovRange`
+(`[min, max]` vertical fov in degrees; default from `projector.throwRatio`).
+
+Set `projector.throwRatio` (`{ "min": 1.96, "max": 2.15 }`, distance ÷ image width, from the spec
+sheet) and optionally `projector.model`, so the solver keeps the fov within what the lens can do.
 
 Result (abridged):
 
@@ -159,7 +163,7 @@ Supported: png, jpg, gif (animated), webp, bmp, svg, mp4, webm, mov. Faces refer
 
 | Method | Path | Query | Returns |
 |---|---|---|---|
-| GET | `/api/webcam` | `format=jpeg\|png`, `quality=1-100`, `maxWidth=N`, `crop=x,y,w,h` | current webcam frame (JPEG by default) |
+| GET | `/api/webcam` | `format=jpeg\|png`, `quality=1-100`, `maxWidth=N`, `crop=x,y,w,h`, `diff=1` (projection on minus off), `gain`, `settle=ms` (wait first) | current webcam frame (JPEG by default) |
 | GET | `/api/webcam/devices` | | `{ current, devices: [{ deviceId, label }] }` |
 | POST | `/api/webcam` | `{ deviceId, width, height }` | switches camera, returns its settings |
 | GET | `/api/screenshot` | `format=png\|jpeg`, `quality`, `maxWidth`, `crop=x,y,w,h` | a freshly rendered frame of the output window (PNG by default) |

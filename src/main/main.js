@@ -294,14 +294,16 @@ async function showPattern(spec) {
   await requestRenderer(outputWin, 'calib:show', spec);
 }
 
+async function grabRaw({ maxWidth = 0 } = {}) {
+  if (OPTS.simCamera) return simFrame();
+  const f = await requestRenderer(configWin, 'webcam:raw', { maxWidth });
+  return { width: f.width, height: f.height, data: new Uint8ClampedArray(f.data.buffer || f.data, f.data.byteOffset || 0, f.width * f.height * 4) };
+}
+
 const calibrator = createCalibrator(store, {
   outputSize: () => requestRenderer(outputWin, 'calib:size', {}),
   showPattern,
-  async grabFrame({ maxWidth = 0 } = {}) {
-    if (OPTS.simCamera) return simFrame();
-    const f = await requestRenderer(configWin, 'webcam:raw', { maxWidth });
-    return { width: f.width, height: f.height, data: new Uint8ClampedArray(f.data.buffer || f.data, f.data.byteOffset || 0, f.width * f.height * 4) };
-  },
+  grabFrame: grabRaw,
   webcamSize: async () => (OPTS.simCamera ? { width: simulation().width, height: simulation().height } : requestRenderer(configWin, 'webcam:size', {})),
   lockExposure: (lock) => (OPTS.simCamera ? Promise.resolve() : requestRenderer(configWin, 'webcam:lock', { lock })),
 });
@@ -342,7 +344,33 @@ const services = {
     img = resizeImage(img, maxWidth);
     return format === 'jpeg' ? { type: 'image/jpeg', buffer: img.toJPEG(quality) } : { type: 'image/png', buffer: img.toPNG() };
   },
-  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null } = {}) {
+  async webcamFrame({ format = 'jpeg', quality = 85, maxWidth = 0, crop = null, diff = false, gain = 1, settle = 0 } = {}) {
+    if (settle > 0) await new Promise((r) => setTimeout(r, Math.min(5000, settle)));
+    if (diff) {
+      // Projection on minus projection off: only the projected light remains.
+      if (calibrator.running) throw Object.assign(new Error('A calibration is running'), { status: 409 });
+      const image = require('./calib/image');
+      const wait = () => new Promise((r) => setTimeout(r, store.get().calibration.settleMs));
+      const prev = patternSpec;
+      await requestRenderer(outputWin, 'calib:show', { width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] });
+      patternSpec = { width: 1, height: 1, background: '#000000', color: '#000000', radius: 0, points: [] };
+      await wait();
+      const off = await grabRaw();
+      patternSpec = prev;
+      await requestRenderer(outputWin, 'calib:show', prev);
+      await wait();
+      const on = await grabRaw();
+      const data = new Uint8ClampedArray(on.data.length);
+      for (let i = 0; i < data.length; i += 4) {
+        for (let k = 0; k < 3; k++) data[i + k] = (on.data[i + k] - off.data[i + k]) * gain;
+        data[i + 3] = 255;
+      }
+      let f = { width: on.width, height: on.height, data };
+      if (crop) f = image.crop(f, crop);
+      f = image.resize(f, maxWidth);
+      const png = image.encodePNG(f);
+      return format === 'png' ? { type: 'image/png', buffer: png } : { type: 'image/jpeg', buffer: nativeImage.createFromBuffer(png).toJPEG(quality) };
+    }
     if (OPTS.simCamera) {
       const image = require('./calib/image');
       let f = simFrame();

@@ -33,6 +33,14 @@ API `http://127.0.0.1:7777`). `pm help` lists everything.
 screenshot into `captures/`. List every object and surface you see, with rough sizes. Get real
 measurements from the user when you can, since one measured size sets the scale for everything.
 
+Also set the projector model and its throw ratio (distance ÷ image width, from the spec sheet; a
+range for zoom lenses). The calibration then keeps the fov within what the lens can do, which stops it
+from drifting to nonsense like a projector 8 m away with a 7° lens:
+
+```sh
+pm set projector model="Acer P1120" throwRatio.min=1.96 throwRatio.max=2.15
+```
+
 ### 2. Model the shapes in one batch
 
 Write all shapes into one file and apply it:
@@ -103,6 +111,8 @@ surface's error). When the shapes are right, run `pm calibrate` again to refit t
   orange rejected, blue not on the model, red not decoded), the landmarks (yellow, with a line from the
   click to the snapped corner) and the model wireframe from the solved webcam pose (magenta). A
   wireframe that doesn't sit on the real objects means wrong landmarks or wrong shapes.
+- `pm webcam --diff --crop x,y,w,h` returns projection-on minus projection-off, so only the projected
+  light remains. That makes it easy to read even on dark surfaces. `--gain 2` brightens it.
 - `pm pattern on` + `pm capture --max-width 800` shows the labelled test pattern on the real objects.
   `pm webcam --crop x,y,w,h` keeps images small. `pm pattern off` afterwards.
 
@@ -111,6 +121,21 @@ surface's error). When the shapes are right, run `pm calibrate` again to refit t
 Only for tiny final touches: `pm nudge projector rotation.y=0.2`, `pm nudge <id> position.x=0.005`.
 Keep steps small (0.2–1° rotation, 5 mm position). Rotation order is YXZ (yaw, pitch, roll), and the
 projector looks down −Z.
+
+## Cameras and precision
+
+- **Placement.** For measuring, the webcam should look at the scene from well away from the projector
+  (high and to the side, e.g. looking down onto top surfaces). A camera right next to the lens sees
+  almost exactly what the projector sees. That's good for spotting misalignment, but poor for depth: a
+  15° offset between camera and projector already made lines on surfaces at different depths shift
+  and mislead. The camera must see the top of objects to place things standing on them.
+- **Lock exposure, white balance and focus** (the app tries while measuring; also use the camera's own
+  software). Auto exposure makes before/after comparisons unreliable, and the focus must be on the
+  objects, not on something in front of them.
+- **Precision.** The projector's resolution is usually the limit (800×600 ≈ 2 mm per pixel at
+  2 m), not the webcam. A 1080p webcam is enough. Crops beat higher resolution, because images reach
+  agents downscaled.
+- In a dark room with dark surfaces, use difference images (`--diff`) and longer `--settle`.
 
 ## Testing without hardware
 

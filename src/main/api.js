@@ -85,6 +85,9 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     quality: q.has('quality') ? parseInt(q.get('quality'), 10) : 85,
     maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0,
     crop: parseCrop(q),
+    diff: q.get('diff') === '1' || q.get('diff') === 'true',
+    gain: q.has('gain') ? parseFloat(q.get('gain')) || 1 : 1,
+    settle: q.has('settle') ? parseInt(q.get('settle'), 10) || 0 : 0,
   });
   const png = (buffer) => ({ type: 'image/png', buffer });
 

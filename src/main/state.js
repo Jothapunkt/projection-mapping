@@ -90,6 +90,15 @@ function normalizeShape(shape, index = 0) {
   return out;
 }
 
+function normalizeThrowRatio(t) {
+  if (typeof t === 'number' || typeof t === 'string') t = { min: t, max: t };
+  if (!isObj(t)) return null;
+  const a = num(t.min, NaN);
+  const b = num(t.max, a);
+  if (!(a > 0) || !(b > 0)) return null;
+  return { min: Math.min(a, b), max: Math.max(a, b) };
+}
+
 function normalizeProjector(p) {
   p = isObj(p) ? p : {};
   const ls = isObj(p.lensShift) ? p.lensShift : {};
@@ -100,6 +109,10 @@ function normalizeProjector(p) {
     fov: Math.max(1, Math.min(170, num(p.fov, 30))), // vertical field of view in degrees
     // Lens shift as a fraction of the image size (0.5 = image moved up by half its height).
     lensShift: { x: num(ls.x, 0), y: num(ls.y, 0) },
+    // Projector model and its throw ratio (distance / image width), e.g. from the spec sheet.
+    // A zoom lens has a range. The calibration keeps the fov inside the range this allows.
+    model: typeof p.model === 'string' ? p.model : '',
+    throwRatio: normalizeThrowRatio(p.throwRatio),
     near: Math.max(0.001, num(p.near, 0.05)),
     far: Math.max(0.1, num(p.far, 100)),
   };

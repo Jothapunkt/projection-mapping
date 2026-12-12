@@ -129,6 +129,10 @@ function renderProjectorPanel() {
     field('Lens shift',
       input('number', () => round(p().lensShift.x), (v) => set({ lensShift: { x: v } }), { step: 0.01, title: 'X' }),
       input('number', () => round(p().lensShift.y), (v) => set({ lensShift: { y: v } }), { step: 0.01, title: 'Y' })),
+    field('Model', input('text', () => p().model, (v) => set({ model: v }), { placeholder: 'e.g. Acer P1120' })),
+    field('Throw ratio',
+      input('number', () => p().throwRatio?.min ?? '', (v) => set({ throwRatio: { min: v, max: Math.max(v, p().throwRatio?.max ?? v) } }), { step: 0.01, title: 'Min (zoomed out)' }),
+      input('number', () => p().throwRatio?.max ?? '', (v) => set({ throwRatio: { min: Math.min(v, p().throwRatio?.min ?? v), max: v } }), { step: 0.01, title: 'Max (zoomed in)' })),
     h('div', { class: 'row' },
       h('button', {
         onclick: () => {
