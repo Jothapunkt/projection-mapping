@@ -274,6 +274,9 @@ real object; a gap between the line and the object's edge shows where the form i
 ### Manual fallback
 
 Only for tiny final touches: `pm nudge projector rotation.y=0.2`, `pm nudge <id> position.x=0.005`.
+The user can do the same in the config window (Projector panel: drag handles in the 3D view and nudge
+buttons with a step); the 3D view also shows the estimated webcam poses, a quick check that a
+calibration put the cameras where they really are.
 Keep steps small (0.2–1° rotation, 5 mm position). Rotation order is YXZ (yaw, pitch, roll), and the
 projector looks down −Z.
 

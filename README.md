@@ -20,6 +20,12 @@ surface. Every face can show a flat color, an image, an animated GIF or a video,
 - **Config window**: opens on the main monitor. Shapes list, shape and face editor, projector and
   output settings, media library, webcam picker, and a preview with three views: free 3D view,
   "through projector" (what the output shows), and the live webcam image.
+- **Moving the projector by hand**: in the Projector panel, "Drag to move" / "Drag to turn" put
+  arrows / rings on the projector in the 3D view (W / E switch between them), and the nudge buttons
+  move it by a chosen step (left/right, up/down, closer/farther along its view, tilt, pan, roll). One
+  drag or click is one undo step.
+- **Webcam positions**: once a calibration has estimated where a webcam is (main webcam and extra
+  cameras), the 3D view shows it as a green frustum labelled "(estimated)".
 - **Hotkeys** (work in both windows): **F1 / F2 / F3** move the output to monitor 1 / 2 / 3 and
   make it fullscreen, **F11** toggles fullscreen. Monitors are numbered left to right; the number is
   shown on the projector when you switch, and in the Display dropdown.

@@ -104,3 +104,14 @@ test('the reshape is saved with the scene (workspace / project file)', () => {
   assert.deepStrictEqual(back.shapes[0].deform, st.shapes[0].deform);
   assert.strictEqual(back.settings.shapeEdit, 'box1');
 });
+
+test('live projector drags make one undo step', () => {
+  const store = new SceneStore(null);
+  const n = store.history.length;
+  store.patchProjector({ position: { x: 0.1 } }, { live: true });
+  store.patchProjector({ position: { x: 0.2 } }, { live: true });
+  store.patchProjector({ position: { x: 0.25 } });
+  assert.strictEqual(store.history.length, n + 1);
+  store.undo();
+  assert.strictEqual(store.get().projector.position.x, 0);
+});

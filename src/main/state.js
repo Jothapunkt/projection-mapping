@@ -627,8 +627,8 @@ class SceneStore extends EventEmitter {
     return this._commit(next);
   }
 
-  patchProjector(patch) {
-    return this._commit({ ...this.state, projector: deepMerge(this.state.projector, patch) }).projector;
+  patchProjector(patch, { live = false } = {}) {
+    return this._commitLive({ ...this.state, projector: deepMerge(this.state.projector, patch) }, live).projector;
   }
 
   patchMapping(patch) {
@@ -759,21 +759,28 @@ class SceneStore extends EventEmitter {
     delete next.deform;
     if (deform) next.deform = deform;
     shapes[idx] = normalizeShape(next, idx);
+    this._commitLive({ ...this.state, shapes }, live);
+    return this.getShape(id);
+  }
+
+  /**
+   * Commit for drags: live (while dragging) changes are shown everywhere without an undo step; the
+   * final, non-live commit records one undo step from the state before the drag began.
+   */
+  _commitLive(next, live) {
     if (live) {
       if (!this._liveBase) this._liveBase = this.state;
-      this._commit({ ...this.state, shapes }, { record: false });
-      return this.getShape(id);
+      return this._commit(next, { record: false });
     }
     const base = this._liveBase;
     this._liveBase = null;
-    if (base) {
-      const shown = this.state;
-      this.state = base;
-      const after = this._commit({ ...shown, shapes });
-      // Dragged back to where it started: no undo step, but the windows still show the drag.
-      if (JSON.stringify(after) === JSON.stringify(normalizeState(base)) && JSON.stringify(shown) !== JSON.stringify(base)) this.emit('change', this.get());
-    } else this._commit({ ...this.state, shapes });
-    return this.getShape(id);
+    if (!base) return this._commit(next);
+    const shown = this.state;
+    this.state = base;
+    const after = this._commit(next);
+    // Dragged back to where it started: no undo step, but the windows still show the drag.
+    if (JSON.stringify(after) === JSON.stringify(normalizeState(base)) && JSON.stringify(shown) !== JSON.stringify(base)) this.emit('change', this.get());
+    return after;
   }
 
   // Set the same content on several faces at once ("all" = every face of the shape).
