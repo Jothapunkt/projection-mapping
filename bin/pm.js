@@ -178,7 +178,10 @@ Projector image tools
   overlay clear | overlay                                Remove everything / print the overlay
       u, v = 0..1 across and down the projector image. Drawn over the scene without changing it;
       --replace draws on black instead of the scene, --new drops earlier items first.
-  scan [--skip N] [--settle MS]      Gray-code scan (~20-40 s): which projector pixel lights each webcam pixel
+  scan [--skip N] [--settle MS] [--report] [--no-latency]
+                                     Gray-code scan (~20-40 s): which projector pixel lights each webcam pixel.
+                                     Measures the webcam latency first (sets the wait unless --settle),
+                                     grabs late frames again, fails with a reason; --report: per frame
   scan image [file]                  Save the scan as an image (red = projector x, green = projector y)
   lookup <x>,<y> ... [--image-width W] [--radius PX]
                                      Projector pixel and u/v for webcam pixels (needs a scan)
@@ -824,9 +827,14 @@ const commands = {
     if (opts.skip) body.skip = +opts.skip;
     if (opts.settle) body.settleMs = +opts.settle;
     if (opts.camera) body.camera = opts.camera;
+    if (opts.report) body.report = true;
+    if (opts['no-latency']) body.checkLatency = false;
     const r = await api('POST', '/api/scan', body);
     if (opts.json) return out(r);
     out(`Scan done in ${r.seconds} s: ${r.frames} frames, ${Math.round(r.decodedFraction * 100)}% of webcam pixels (${r.webcam.width}x${r.webcam.height}) mapped to projector pixels (${r.projector.width}x${r.projector.height}).`);
+    out(`  webcam latency ${r.latencyMs === null ? 'not measured' : `${r.latencyMs} ms`}, waited ${r.settleMs} ms per frame; ${r.lateFrames.length ? `${r.lateFrames.length} late frame(s) grabbed again (${r.lateFrames.slice(0, 8).join(', ')}${r.lateFrames.length > 8 ? ', ...' : ''})` : 'no late frames'}${r.exposureDriftPct !== null ? `, brightness drift ${r.exposureDriftPct}%` : ''}`);
+    if (r.quality) for (const q of r.quality) out(`  ${q.name.padEnd(5)} grabs ${q.grabs} waited ${String(q.waitedMs).padStart(5)} ms${q.changedPct !== undefined ? `  changed ${q.changedPct}% (expected ${q.expectedPct}%) crisp ${q.crispPct}%` : ''}${q.blurry ? '  blurry' : ''}`);
+    for (const w of r.warnings || []) out(`  ! ${w}`);
   },
   automap: async ([sub, ...args]) => {
     if (sub === 'image') return out(await saveImage('/api/automap/image', args[0] || path.join('captures', `automap-${stamp()}.png`), 'png', imgQuery()));

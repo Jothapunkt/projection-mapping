@@ -261,6 +261,10 @@ real object; a gap between the line and the object's edge shows where the form i
 - `pm scan` (~20–40 s) maps every webcam pixel to the projector pixel that lights it.
   `pm lookup 412,233 530,240` then gives exact projector positions for spots in the webcam image.
   `pm scan image` shows the map. Rescan after the projector or webcam moves.
+  The scan measures the webcam's latency first and checks every frame; it prints the latency, the
+  wait per frame and late frames. If it fails ("did not change", "still looks like the previous
+  pattern"), don't retry blindly: tell the user the reason it gives (webcam frozen or used by another
+  app, projector not in view). A brightness drift warning means auto exposure: `pm webcam lock on`.
 - `pm solve projector --points file.json` solves the pose from your own 3D ↔ projector pairs
   (e.g. measured corners plus `pm lookup` results, or u/v found with the overlay). `pm solve webcam`
   does the same for the webcam. Keep the fov limited (throw ratio, `--fov`, `--fov-range`), or a flat

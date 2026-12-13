@@ -325,7 +325,7 @@ Items: `{ type: "rect", u0, u1, v0, v1, color, fill, width }`, `{ type: "line", 
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/api/scan` | `{ skip, settleMs, maxWidth }` | `{ frames, decodedFraction, seconds, ... }` |
+| POST | `/api/scan` | `{ skip, settleMs, maxWidth, checkLatency (true), report }` | `{ frames, decodedFraction, latencyMs, settleMs, lateFrames, exposureDriftPct, quality? (report: per frame { name, grabs, waitedMs, changedPct, expectedPct, crispPct, blurry }), warnings, seconds, ... }`; 422 with the reason when frames can't be captured |
 | POST | `/api/scan/lookup` | `{ points: [{ x, y }], imageWidth, radius }` | each point with `projector: { x, y, u, v, samples, precisionPx }` or `null` |
 | GET | `/api/scan/image` | `maxWidth` | PNG: red = projector x, green = projector y, black = not decoded |
 
@@ -333,6 +333,17 @@ Projects black, white and Gray-code stripes (column and row codes, each with its
 and decodes, for every webcam pixel, which projector pixel lights it. Stripes finer than the webcam can
 resolve fall back to the coarser position (`precisionPx` says how coarse). The scan stays in memory
 until the next scan or restart.
+
+Capture is checked, because webcams deliver frames late (buffering) and drift in exposure:
+- A flash test first (black, white, black) measures how long the webcam image takes to follow the
+  projector (`latencyMs`). Without `settleMs` the wait per frame is set from it; a webcam image that
+  doesn't change at all fails the scan right there.
+- Every frame is compared with the previous one: a crisp frame must have changed about as much as the
+  two patterns differ (computed in projector pixels), coarse stripes must come out crisp. A late frame
+  is grabbed again with longer waits, then the pattern is shown again; if it still looks like the
+  previous pattern the scan fails (422) instead of decoding garbage. Late frames are listed in
+  `lateFrames`.
+- The white frame is grabbed again at the end: `exposureDriftPct` (warning above 15%).
 
 ### Measuring shapes
 
