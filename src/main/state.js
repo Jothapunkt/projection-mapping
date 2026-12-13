@@ -209,6 +209,15 @@ function surfaceList(list) {
   return out;
 }
 
+// Reshape: how far each of the 8 bounding box corners moved (shared/geometry.js, "Reshape").
+// Accepts { corners: [[dx, dy, dz] x 8] } (or {x, y, z} objects); null when nothing moved.
+function normalizeDeform(d) {
+  if (!isObj(d) || !Array.isArray(d.corners) || d.corners.length !== 8) return null;
+  const r = (v) => Math.round(Math.max(-10, Math.min(10, num(v, 0))) * 1e6) / 1e6;
+  const corners = d.corners.map((p) => (Array.isArray(p) ? [r(p[0]), r(p[1]), r(p[2])] : isObj(p) ? [r(p.x), r(p.y), r(p.z)] : [0, 0, 0]));
+  return corners.some((p) => p[0] || p[1] || p[2]) ? { corners } : null;
+}
+
 function normalizeShape(shape, index = 0) {
   shape = isObj(shape) ? shape : {};
   const type = SHAPE_TYPES.includes(shape.type) ? shape.type : 'cuboid';
@@ -275,6 +284,8 @@ function normalizeShape(shape, index = 0) {
   }
   const pts = namedPoints(shape.points);
   if (pts) out.points = pts;
+  const deform = normalizeDeform(shape.deform);
+  if (deform) out.deform = deform;
   const faces = isObj(shape.faces) ? shape.faces : {};
   out.faces = {};
   facesFor(type).forEach((f, i) => {
@@ -326,6 +337,9 @@ function normalizeSettings(s) {
     warpEdit: !!s.warpEdit,
     // The same for one projector-space surface's outline and content corners (its id; null = off).
     surfaceEdit: typeof s.surfaceEdit === 'string' && s.surfaceEdit ? s.surfaceEdit : null,
+    // Reshape dots: the corners of this shape's bounding box, draggable in the 3D view, the "Through
+    // projector" view and on the projector (its id; null = off).
+    shapeEdit: typeof s.shapeEdit === 'string' && s.shapeEdit ? s.shapeEdit : null,
     // Light only this shape or group (white), everything else black. null = off.
     solo: typeof s.solo === 'string' && s.solo ? s.solo : null,
     background: color(s.background, '#000000'),
@@ -448,10 +462,12 @@ function normalizeState(s) {
     sh.id = id;
     seen.add(id);
   }
+  const settings = normalizeSettings(s.settings);
+  if (settings.shapeEdit && !seen.has(settings.shapeEdit)) settings.shapeEdit = null;
   return {
     version: 1,
     projector: normalizeProjector(s.projector),
-    settings: normalizeSettings(s.settings),
+    settings,
     calibration: normalizeCalibration(s.calibration),
     mapping: normalizeMapping(s.mapping),
     // Projector-space surfaces (2D regions of the projector image), drawn over the 3D shapes.
@@ -572,6 +588,7 @@ class SceneStore extends EventEmitter {
     next = normalizeState(next);
     if (JSON.stringify(next) === JSON.stringify(this.state)) return this.get();
     if (record) {
+      this._liveBase = null; // a drag that was interrupted by another change keeps its live state
       this.history.push(this.state);
       if (this.history.length > 200) this.history.shift();
       this.future = [];
@@ -724,8 +741,39 @@ class SceneStore extends EventEmitter {
     const idx = this.state.shapes.findIndex((s) => s.id === id);
     const shapes = this.state.shapes.slice();
     shapes[idx] = normalizeShape(merged, idx);
-    this._commit({ ...this.state, shapes });
+    const settings = this.state.settings.shapeEdit === id && newId !== id ? { ...this.state.settings, shapeEdit: newId } : this.state.settings;
+    this._commit({ ...this.state, shapes, settings });
     return this.getShape(newId);
+  }
+
+  /**
+   * Reshape a shape (deform = { corners } or null = undo the reshape). live: true while a dot is
+   * being dragged: every window follows, but only the final call (live false) makes an undo step,
+   * from the state before the drag began.
+   */
+  reshapeShape(id, deform, { live = false } = {}) {
+    const current = this.getShape(id);
+    const idx = this.state.shapes.findIndex((s) => s.id === id);
+    const shapes = this.state.shapes.slice();
+    const next = { ...current };
+    delete next.deform;
+    if (deform) next.deform = deform;
+    shapes[idx] = normalizeShape(next, idx);
+    if (live) {
+      if (!this._liveBase) this._liveBase = this.state;
+      this._commit({ ...this.state, shapes }, { record: false });
+      return this.getShape(id);
+    }
+    const base = this._liveBase;
+    this._liveBase = null;
+    if (base) {
+      const shown = this.state;
+      this.state = base;
+      const after = this._commit({ ...shown, shapes });
+      // Dragged back to where it started: no undo step, but the windows still show the drag.
+      if (JSON.stringify(after) === JSON.stringify(normalizeState(base)) && JSON.stringify(shown) !== JSON.stringify(base)) this.emit('change', this.get());
+    } else this._commit({ ...this.state, shapes });
+    return this.getShape(id);
   }
 
   // Set the same content on several faces at once ("all" = every face of the shape).
@@ -1021,6 +1069,7 @@ class SceneStore extends EventEmitter {
   }
 
   undo() {
+    this._liveBase = null;
     if (!this.history.length) return { ok: false, state: this.get() };
     this.future.push(this.state);
     this.state = this.history.pop();
@@ -1030,6 +1079,7 @@ class SceneStore extends EventEmitter {
   }
 
   redo() {
+    this._liveBase = null;
     if (!this.future.length) return { ok: false, state: this.get() };
     this.history.push(this.state);
     this.state = this.future.pop();

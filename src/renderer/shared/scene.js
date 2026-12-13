@@ -21,7 +21,7 @@ export function faceNames(type) {
 
 // Shapes drawn with three.js' own geometries (same UVs as before); everything else is meshed by
 // the shared geometry module, exactly like the calibration sees it.
-const threeNative = (s) => (s.type === 'cuboid' && !(s.bevel > 0)) || s.type === 'cylinder' || s.type === 'panel';
+const threeNative = (s) => !G.deformActive(s) && ((s.type === 'cuboid' && !(s.bevel > 0)) || s.type === 'cylinder' || s.type === 'panel');
 
 // Colors are passed straight through (no color management) so a face set to #ff0000 sends
 // exactly 255,0,0 to the projector.

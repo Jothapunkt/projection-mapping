@@ -437,8 +437,30 @@ projector until it sits on the objects. You don't measure or fit anything.
    `pm warp move tl dx=-6 dy=0` (output pixels; `pm warp` prints the points in pixels).
 4. When the user is happy: `pm warp edit off`, `pm pattern off`, `pm save`, `pm mode stop`.
 
+If the objects are modeled as shapes, the user can also reshape each one by its corners instead of
+warping the whole image: `pm reshape <id> edit on` (see "Reshape").
+
 Shapes and the projector pose stay as they are; if the scene has no shapes yet, a single `panel`
 covering the area works as a canvas for content.
+
+## Reshape: draggable corners (all modes)
+
+When a real object is not quite the modeled shape (a box that is slightly skewed or squashed, a
+panel that is not a rectangle, a face that leans), reshape the shape instead of fighting with its
+size and rotation: its 8 bounding box corners can be moved and the faces follow.
+
+- The user drags them: `pm reshape <id> edit on` shows yellow dots in the config window's 3D view, its
+  "Through projector" view and on the projector itself. On the projector a dot lands exactly on the
+  pixel under the mouse; PageUp / PageDown move it toward / away from the projector. Tell them the keys
+  (arrows, Shift = 10 px, Alt = 0.2 px, Tab, R = reset that corner, Esc = done). Selecting another shape
+  in the config window moves the dots to it.
+- You move them: `pm reshape <id>` lists the corners with how far they moved, world position and
+  projector pixel. `pm reshape <id> move top-front-left px=-4 py=2` (projector pixels, depth kept: the
+  fast fix for a corner seen off in a screenshot or webcam image), `move top dy=0.01` (all four top
+  corners, meters along the shape's axes), `set bottom-front-right x=0.12 z=0.3` (world position, e.g.
+  a measured `pm lookup` point), `reset [corner]`.
+- Fix the pose and size first (they move the whole shape); reshape only what is left. Landmarks, ray
+  casts and scans use the reshaped shape, and it is saved with the workspace (`shapeEdit` is not).
 
 ## Touch-up (all modes)
 

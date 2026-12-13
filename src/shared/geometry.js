@@ -332,11 +332,88 @@
     return { positions: pos, uvs: Float32Array.from(uvs), indices, groups: [{ face: 'surface', start: 0, count: indices.length }] };
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Reshape (shape.deform): the shape's bounding box as a cage of 8 corners that can be dragged.
+  // deform = { corners: [[dx, dy, dz] x 8] }: how far each corner of the undeformed bounding box has
+  // moved, in meters in the shape's own axes. Corner k = x + 2y + 4z with x 0 = left (-X) / 1 = right,
+  // y 0 = bottom / 1 = top, z 0 = back (-Z) / 1 = front. Every vertex moves by the trilinear blend of
+  // the corner moves, so a cuboid's faces follow its corners exactly; flat axes (a panel's Z) count
+  // as the middle of the box.
+  // ---------------------------------------------------------------------------------------------
+  const CORNER_NAMES = [];
+  for (let k = 0; k < 8; k++) CORNER_NAMES.push(`${k & 2 ? 'top' : 'bottom'}-${k & 4 ? 'front' : 'back'}-${k & 1 ? 'right' : 'left'}`);
+
+  /** Is the shape's deform doing anything? */
+  function deformActive(s) {
+    const c = s && s.deform && s.deform.corners;
+    return !!(c && c.length === 8 && c.some((p) => p[0] || p[1] || p[2]));
+  }
+
+  /** Bounding box { min, max } ([x, y, z]) of a mesh's positions. */
+  function meshBounds(mesh) {
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    const P = mesh.positions;
+    for (let i = 0; i < P.length; i += 3) {
+      for (let k = 0; k < 3; k++) {
+        if (P[i + k] < lo[k]) lo[k] = P[i + k];
+        if (P[i + k] > hi[k]) hi[k] = P[i + k];
+      }
+    }
+    return { min: lo, max: hi };
+  }
+
+  /** The undeformed cage: { min, max, corners: [[x, y, z] x 8] } in shape coordinates, or null. */
+  function restCage(s, model = null) {
+    const mesh = buildRaw(s, model);
+    if (!mesh || !mesh.positions.length) return null;
+    const { min, max } = meshBounds(mesh);
+    const corners = [];
+    for (let k = 0; k < 8; k++) corners.push([k & 1 ? max[0] : min[0], k & 2 ? max[1] : min[1], k & 4 ? max[2] : min[2]]);
+    return { min, max, corners };
+  }
+
+  /** Where shape-local point p ([x, y, z]) goes under the deform (box = rest cage bounds). */
+  function deformPoint(deform, box, p) {
+    const t = [0, 1, 2].map((k) => {
+      const ext = box.max[k] - box.min[k];
+      return ext > 1e-9 ? (p[k] - box.min[k]) / ext : 0.5;
+    });
+    const out = [p[0], p[1], p[2]];
+    const C = deform.corners;
+    for (let k = 0; k < 8; k++) {
+      const w = (k & 1 ? t[0] : 1 - t[0]) * (k & 2 ? t[1] : 1 - t[1]) * (k & 4 ? t[2] : 1 - t[2]);
+      if (!w) continue;
+      out[0] += w * C[k][0];
+      out[1] += w * C[k][1];
+      out[2] += w * C[k][2];
+    }
+    return out;
+  }
+
+  function applyDeform(mesh, deform) {
+    const box = meshBounds(mesh);
+    const P = mesh.positions;
+    for (let i = 0; i < P.length; i += 3) {
+      const q = deformPoint(deform, box, [P[i], P[i + 1], P[i + 2]]);
+      P[i] = q[0];
+      P[i + 1] = q[1];
+      P[i + 2] = q[2];
+    }
+    return mesh;
+  }
+
   /**
-   * Triangle mesh of a normalized shape in its own coordinates. model: parsed model data for mesh
-   * shapes (null until loaded: returns null).
+   * Triangle mesh of a normalized shape in its own coordinates (reshaped by shape.deform). model:
+   * parsed model data for mesh shapes (null until loaded: returns null).
    */
   function buildMesh(s, model = null) {
+    const mesh = buildRaw(s, model);
+    if (mesh && mesh.positions.length && deformActive(s)) applyDeform(mesh, s.deform);
+    return mesh;
+  }
+
+  function buildRaw(s, model = null) {
     switch (s.type) {
       case 'cuboid':
         return boxMesh(s.size, s.bevel || 0, s.bevelSegments || 4);
@@ -648,5 +725,5 @@
     return lines.join('\n') + '\n';
   }
 
-  return { FACES, SHAPE_TYPES, MODEL_EXTENSIONS, buildMesh, faceAspect, parseModel, toOBJ, triangulate, polygonArea, boxMesh, latheMesh };
+  return { FACES, SHAPE_TYPES, MODEL_EXTENSIONS, CORNER_NAMES, buildMesh, deformActive, deformPoint, restCage, meshBounds, faceAspect, parseModel, toOBJ, triangulate, polygonArea, boxMesh, latheMesh };
 });

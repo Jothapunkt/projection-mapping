@@ -70,10 +70,11 @@ function modelInfo(name) {
   };
 }
 
-const GEOMETRY_KEYS = ['type', 'size', 'radius', 'radiusTop', 'height', 'segments', 'bevel', 'profile', 'outline', 'depth', 'model', 'scale', 'anchor'];
+const GEOMETRY_KEYS = ['type', 'size', 'radius', 'radiusTop', 'height', 'segments', 'bevel', 'profile', 'outline', 'depth', 'model', 'scale', 'anchor', 'deform'];
 
 /** Is this shape cast analytically in model.js (exact and fast) rather than as a mesh? */
 function isAnalytic(s) {
+  if (G.deformActive(s)) return false; // reshaped: cast against its mesh
   return (s.type === 'cuboid' && !(s.bevel > 0)) || s.type === 'panel' || (s.type === 'cylinder' && (s.radiusTop === undefined || s.radiusTop === s.radius));
 }
 

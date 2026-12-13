@@ -18,7 +18,7 @@ const EXTENSION = 'pmws';
 const MAX_RECENT = 10;
 // Output toggles that describe what is on the projector right now, not the workspace. They are not
 // saved, don't mark the workspace as changed, and are kept as they are when a workspace is opened.
-const TRANSIENT_SETTINGS = ['testPattern', 'blackout', 'dots', 'warpEdit', 'surfaceEdit'];
+const TRANSIENT_SETTINGS = ['testPattern', 'blackout', 'dots', 'warpEdit', 'surfaceEdit', 'shapeEdit'];
 
 const isWin = process.platform === 'win32';
 const samePath = (a, b) => (isWin ? a.toLowerCase() === b.toLowerCase() : a === b);

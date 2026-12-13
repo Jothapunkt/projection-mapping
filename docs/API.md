@@ -94,6 +94,30 @@ points on the projector for dragging (mouse, arrow keys).
 | POST | `/api/warp/reset` | `{ cols?, rows? }` | an undistorted grid |
 | POST | `/api/warp/move` | `{ moves: [{ point: index \| [i, j] \| "tl" \| "tr" \| "bl" \| "br", dx, dy (output pixels) \| du, dv \| u, v }] }` | the same; one undo step |
 
+## Reshape (draggable corners)
+
+Every shape can be reshaped by moving the 8 corners of its bounding box (its "cage"); every vertex
+follows the trilinear blend of the corner moves, so a cuboid's faces follow its corners exactly. Stored
+as `shape.deform: { corners: [[dx, dy, dz] x 8] }` (meters, the shape's own axes; omitted when nothing
+moved). Corner k = x + 2y + 4z with x 0 = left (−X) / 1 = right, y 0 = bottom / 1 = top, z 0 = back
+(−Z) / 1 = front; names like `top-front-left`. Flat axes (a panel's Z) count as the middle of the box,
+so a panel has 4 corners that move its front and back together. The reshaped shape is what the
+projector shows, what the simulated camera sees, and what landmarks, ray casts and scans use.
+
+`settings.shapeEdit` (a shape id, `null` = off) shows yellow dots on the corners in the config window's
+3D view and "Through projector" view and on the projector itself; drag them with the mouse. A drag
+keeps the dot's distance from the view's camera (on the projector: the corner lands exactly on the
+pixel under the mouse). Keys: arrows = 1 px (Shift 10, Alt 0.2), PageUp / PageDown = 5 mm away from /
+toward the camera (Shift 2 cm, Alt 1 mm), Tab = next dot, R = reset that corner, Esc = done. Every window
+follows a drag live; one drag is one undo step. Not saved with the workspace (the reshape is).
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/shapes/:id/cage` | | `{ id, editing, reshaped, output, corners: [{ index, name, moved {x,y,z}, world {x,y,z}, projector {x,y} \| null }] }` (projector = output pixels before the touch-up warp) |
+| POST | `/api/shapes/:id/reshape` | `{ edit?: bool, moves?: [{ corner, dx, dy, dz }` (meters, shape axes) `\| { corner, px, py }` (projector pixels, depth kept) `\| { corner, x, y, z }` (world position) `\| { corner, reset: true }], reset?: true, deform?: {...} \| null }`; `corner` = index, name, part of a name (`top` = 4 corners) or `all` | the cage; one undo step |
+
+`PATCH /api/shapes/:id` with `{ deform: {...} }` or `{ deform: null }` works too.
+
 ## Scene
 
 | Method | Path | Body / query | Returns |
