@@ -40,11 +40,18 @@ saved with the workspace, and agents read it (`pm mode`) before a run and follow
 | Anchor face | Drag four corners on the projector onto one real flat face and type in its measured size (`pm anchor`): the projector pose comes out exactly, with true scale. A second face (side or top) also fixes the zoom. The rest is mapped relative to it. |
 | Automap | One scan, and the app computes the webcam and projector poses, the floor, walls and a fitted box or cylinder per object (`pm automap`); the agent only names and approves. A few minutes, simple shapes. |
 | Projector space | One scan, then each surface becomes a pixel-exact outline in projector pixels with its own content (Projector-space surfaces panel, `pm surfaces`). No 3D model, about a minute. |
-| Manual | Drag the corners (corner pin) or a grid of the image directly on the projector. |
+| Manual | Drag the corners (corner pin) or a grid of the image directly on the projector, or reshape single shapes by dragging their corners (see Reshape below). |
 
 **Touch-up** (Output panel, "Touch-up (warp)", or `pm warp edit on`) works on top of every mode: the
 image's control points appear on the projector; drag them with the mouse, or click one and use the
 arrow keys (Shift = 10 px, Alt = 0.2 px, Tab = next point, R = reset, Esc = done).
+
+**Reshape** (Selected shape, "Reshape (drag corners)", or `pm reshape <id> edit on`) also works on
+top of every mode: yellow dots on the corners of the shape's bounding box appear in the 3D view, the
+"Through projector" view and on the projector; drag them and the faces follow. A dot keeps its
+distance from the view's camera, so on the projector it lands exactly under the mouse; arrows nudge it
+(Shift = 10 px, Alt = 0.2 px), PageUp / PageDown move it away from / toward the camera, Tab = next,
+R = reset that corner, Esc = done. All windows follow live and the reshape is saved with the workspace.
 
 Every mode benefits from a one-time **webcam lens calibration** with a printed checkerboard
 (`pm lens capture`, `pm lens solve`; see AGENTS.md, "Lens calibration"): afterwards the app works on

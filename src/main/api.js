@@ -321,6 +321,18 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('POST', '/api/shapes', async (req) => store.addShape(await readJson(req)));
   route('GET', '/api/shapes/:id', (req, p) => store.getShape(p.id));
   route('PATCH', '/api/shapes/:id', async (req, p) => store.patchShape(p.id, await readJson(req)));
+  // Reshape: drag the corners of a shape's bounding box (see docs/API.md, "Reshape")
+  const RS = require('./calib/reshape');
+  const cage = async (id) => RS.cage(store.get(), id, await services.outputSize().catch(() => null));
+  route('GET', '/api/shapes/:id/cage', (req, p) => cage(p.id));
+  route('POST', '/api/shapes/:id/reshape', async (req, p) => {
+    const b = await readJson(req);
+    if (b.edit !== undefined) store.patchSettings({ shapeEdit: b.edit ? p.id : null, ...(b.edit ? { warpEdit: false, surfaceEdit: null } : {}) });
+    if (b.reset) store.reshapeShape(p.id, null);
+    else if (b.moves) store.reshapeShape(p.id, RS.moveCorners(store.get(), p.id, b.moves, await services.outputSize().catch(() => null)));
+    else if (b.deform !== undefined) store.reshapeShape(p.id, b.deform);
+    return cage(p.id);
+  });
   route('DELETE', '/api/shapes/:id', (req, p) => store.removeShape(p.id));
   // Body: { faces: "all" | ["front","top"], content: { kind, color, media, fit, rotation, brightness } }
   route('POST', '/api/shapes/:id/faces', async (req, p) => {

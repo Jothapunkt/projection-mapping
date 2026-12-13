@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { MediaCache, buildShapes, disposeGroup, applyProjector, facesFor, faceNames } from '../shared/scene.js';
+import * as RS from '../shared/reshape.js';
 
 const pm = window.pm;
 const info = await pm.info();
@@ -138,7 +139,7 @@ function renderOutputPanel() {
     field('Background', input('color', () => state.settings.background, (v) => pm.call('patchSettings', { background: v }))),
     h('h3', {}, 'Touch-up (warp)'),
     h('div', { class: 'muted small' }, 'Drag the corners or a grid of the image directly on the projector. Works on top of every mapping mode.'),
-    field('Edit', input('checkbox', () => state.settings.warpEdit, (v) => pm.call('patchSettings', { warpEdit: v, ...(v ? { surfaceEdit: null } : {}) }), { title: 'Show the points on the projector; drag them with the mouse, or click one and use the arrow keys' })),
+    field('Edit', input('checkbox', () => state.settings.warpEdit, (v) => pm.call('patchSettings', { warpEdit: v, ...(v ? { surfaceEdit: null, shapeEdit: null } : {}) }), { title: 'Show the points on the projector; drag them with the mouse, or click one and use the arrow keys' })),
     field('Grid', select([['1', 'Corner pin (4 points)'], ['2', '2×2 mesh'], ['3', '3×3 mesh'], ['4', '4×4 mesh'], ['6', '6×6 mesh'], ['8', '8×8 mesh']],
       () => String(state.warp?.cols ?? 1), (v) => pm.call('setWarp', { cols: +v, rows: +v }))),
     field('Active', input('checkbox', () => !!state.warp?.enabled, (v) => pm.call('setWarp', { enabled: v }))),
@@ -279,6 +280,13 @@ function renderInspector() {
           input('number', () => round(get().size.y), (v) => set({ size: { y: v } }), { step: 0.005, title: 'Height' }))
       : geometryFields(s, get, set),
     h('div', { class: 'row' },
+      h('button', {
+        class: state.settings.shapeEdit === s.id ? 'active' : '',
+        title: 'Yellow dots on the corners of the shape: drag them in the 3D view, "Through projector" or on the projector itself. Arrows / PageUp / PageDown nudge the selected dot, Tab = next, R = reset it, Esc = done.',
+        onclick: () => pm.call('patchSettings', state.settings.shapeEdit === s.id ? { shapeEdit: null } : { shapeEdit: s.id, warpEdit: false, surfaceEdit: null }),
+      }, state.settings.shapeEdit === s.id ? 'Done reshaping' : 'Reshape (drag corners)'),
+      s.deform ? h('button', { title: 'Put every corner back', onclick: () => pm.call('reshapeShape', s.id, null) }, 'Reset shape') : null),
+    h('div', { class: 'row' },
       h('button', { onclick: duplicateSelected }, 'Duplicate'),
       h('button', { class: 'danger', onclick: () => pm.call('removeShape', s.id).then(() => select_(null)) }, 'Delete')),
     h('h3', {}, 'Faces'),
@@ -306,7 +314,7 @@ function renderSurfaces() {
         h('div', { class: 'face-title' },
           h('span', {}, su.id, su.name ? h('span', { class: 'muted small' }, ` ${su.name}`) : ''),
           h('span', { class: 'row' },
-            h('button', { class: state.settings.surfaceEdit === su.id ? 'active' : '', title: 'Drag its outline and content corners on the projector', onclick: () => pm.call('patchSettings', { surfaceEdit: state.settings.surfaceEdit === su.id ? null : su.id, warpEdit: false }) }, 'Edit'),
+            h('button', { class: state.settings.surfaceEdit === su.id ? 'active' : '', title: 'Drag its outline and content corners on the projector', onclick: () => pm.call('patchSettings', { surfaceEdit: state.settings.surfaceEdit === su.id ? null : su.id, warpEdit: false, shapeEdit: null }) }, 'Edit'),
             h('button', { class: 'danger', title: 'Remove', onclick: () => pm.call('removeSurfaces', [su.id]) }, '×'))),
         h('div', { class: 'row' },
           select([['color', 'Color'], ['media', 'Media'], ['html', 'HTML'], ['off', 'Off']], () => f().kind, (v) => set(su.id, { face: { kind: v } })),
@@ -373,7 +381,7 @@ function render() {
     state.calibration.landmarks.map((l) => l.point), state.shapes.map((x) => [x.id, x.type, x.visible, x.group, x.mask]),
     (state.groups || []).map((g) => g.id), state.settings.solo, state.html,
     calibCamera, state.calibration.cameras.map((c) => [c.id, c.landmarks.map((l) => l.point)]), cameraDeviceOptions.length,
-    state.mapping.mode, (state.surfaces || []).map((x) => [x.id, x.face.kind]), state.settings.surfaceEdit, !!state.calibration.lens, state.calibration.cameras.map((c) => !!c.lens),
+    state.mapping.mode, (state.surfaces || []).map((x) => [x.id, x.face.kind]), state.settings.surfaceEdit, state.settings.shapeEdit, !!s?.deform, !!state.calibration.lens, state.calibration.cameras.map((c) => !!c.lens),
   ]);
   renderShapeList();
   if (key !== structureKey) {
@@ -395,6 +403,8 @@ function render() {
 
 function select_(id) {
   selectedId = id;
+  // Reshaping follows the selection.
+  if (id && state.settings.shapeEdit && state.settings.shapeEdit !== id) pm.call('patchSettings', { shapeEdit: id });
   render();
 }
 
@@ -523,6 +533,150 @@ function outputAspect() {
   return d ? d.bounds.width / d.bounds.height : 16 / 9;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Reshape dots (settings.shapeEdit): drag the corners of the shape's bounding box in the 3D view or
+// the "Through projector" view; the projector shows the same dots (output window). A drag keeps the
+// dot's distance from the view's camera. Keys: arrows = 1 px (Shift 10, Alt 0.2), PageUp / PageDown
+// = 5 mm away from / toward the camera (Shift 2 cm, Alt 1 mm), Tab = next dot, R = reset the dot,
+// Esc = done. Every window follows a drag live; one drag (or burst of keys) is one undo step.
+// ---------------------------------------------------------------------------------------------
+let viewRect = null; // where the current view is drawn in the canvas (CSS px) and its camera
+const reshapeUi = $('reshapeUi');
+let reshapeCage = null;
+let reshapeKey = '';
+let reshapeDot = 0;
+let reshapeDrag = null; // { id, deform } while dragging / nudging (not committed yet)
+let reshapeHidden = [];
+let reshapeHiddenAt = 0;
+let reshapePts = [];
+let reshapeSent = 0;
+let reshapeKeyTimer = null;
+
+const editingShape = () => (view === 'orbit' || view === 'projector') && state.settings.shapeEdit && state.shapes.some((x) => x.id === state.settings.shapeEdit) ? state.settings.shapeEdit : null;
+
+function currentCage() {
+  const id = editingShape();
+  if (!id) return null;
+  const shape = state.shapes.find((x) => x.id === id);
+  const key = JSON.stringify([id, shape, (state.groups || []).find((g) => g.id === shape.group), shape.type === 'mesh' && !!media.get(shape.model)?.data]);
+  if (key !== reshapeKey) {
+    reshapeKey = key;
+    reshapeCage = RS.cageFor(state, media, id);
+    reshapeHiddenAt = 0;
+    if (reshapeCage && reshapeDot >= reshapeCage.dots.length) reshapeDot = 0;
+  }
+  return reshapeCage;
+}
+
+function drawReshape() {
+  const cage = currentCage();
+  const w = reshapeUi.clientWidth;
+  const h = reshapeUi.clientHeight;
+  const dpr = window.devicePixelRatio;
+  if (reshapeUi.width !== Math.round(w * dpr) || reshapeUi.height !== Math.round(h * dpr)) {
+    reshapeUi.width = Math.round(w * dpr);
+    reshapeUi.height = Math.round(h * dpr);
+  }
+  const g = reshapeUi.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  reshapePts = [];
+  if (!cage || !viewRect) return;
+  const r = viewRect;
+  const now = performance.now();
+  if (now - reshapeHiddenAt > 150 && shapes) {
+    shapes.updateMatrixWorld(true);
+    reshapeHidden = RS.hiddenDots(cage, r.camera, shapes.children);
+    reshapeHiddenAt = now;
+  }
+  const at = (p) => {
+    const v = p.clone().project(r.camera);
+    if (v.z > 1 || v.z < -1) return null;
+    return [r.x + ((v.x + 1) / 2) * r.w, r.y + ((1 - v.y) / 2) * r.h];
+  };
+  reshapePts = RS.drawCage(g, cage, at, { selected: reshapeDot, hidden: reshapeHidden, label: `${cage.id} · ` });
+}
+
+function showReshape(deform) {
+  const id = editingShape();
+  reshapeDrag = { id, deform };
+  state = RS.withDeform(state, id, deform);
+  rebuildScene();
+  // Live to the other windows, a few times a second; the final commit makes the undo step.
+  const now = performance.now();
+  if (now - reshapeSent > 60) {
+    reshapeSent = now;
+    pm.call('reshapeShape', id, deform, { live: true });
+  }
+}
+
+async function commitReshape() {
+  if (!reshapeDrag) return;
+  const { id, deform } = reshapeDrag;
+  await pm.call('reshapeShape', id, deform);
+  reshapeDrag = null;
+}
+
+$('viewport').addEventListener('pointerdown', (e) => {
+  const cage = currentCage();
+  if (!cage || e.button !== 0) return;
+  const b = reshapeUi.getBoundingClientRect();
+  const i = RS.nearestDot(reshapePts, e.clientX - b.left, e.clientY - b.top, reshapeHidden);
+  if (i < 0) return;
+  // A dot under the mouse: drag it instead of orbiting.
+  e.stopPropagation();
+  e.preventDefault();
+  downAt = null;
+  reshapeDot = i;
+  const move = (ev) => {
+    const c = currentCage();
+    if (!c || !viewRect) return;
+    const x = ((ev.clientX - b.left - viewRect.x) / viewRect.w) * 2 - 1;
+    const y = 1 - ((ev.clientY - b.top - viewRect.y) / viewRect.h) * 2;
+    showReshape(RS.dragDot(c, reshapeDot, viewRect.camera, x, y));
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    commitReshape();
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+}, true);
+
+window.addEventListener('keydown', (e) => {
+  const cage = currentCage();
+  if (!cage || !viewRect) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if (e.key === 'Escape') return pm.call('patchSettings', { shapeEdit: null });
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    reshapeDot = (reshapeDot + (e.shiftKey ? -1 : 1) + cage.dots.length) % cage.dots.length;
+    return;
+  }
+  let deform = null;
+  if (e.key === 'r' || e.key === 'R') deform = RS.resetDot(cage, reshapeDot);
+  const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key];
+  if (arrow) {
+    const px = e.shiftKey ? 10 : e.altKey ? 0.2 : 1;
+    const v = cage.dots[reshapeDot].world.clone().project(viewRect.camera);
+    deform = RS.dragDot(cage, reshapeDot, viewRect.camera, v.x + (arrow[0] * px * 2) / viewRect.w, v.y + (arrow[1] * px * 2) / viewRect.h);
+  }
+  if (e.key === 'PageUp' || e.key === 'PageDown') {
+    const m = (e.shiftKey ? 0.02 : e.altKey ? 0.001 : 0.005) * (e.key === 'PageUp' ? 1 : -1);
+    deform = RS.pushDot(cage, reshapeDot, viewRect.camera, m);
+  }
+  if (!deform) return;
+  e.preventDefault();
+  showReshape(deform);
+  clearTimeout(reshapeKeyTimer);
+  reshapeKeyTimer = setTimeout(() => {
+    reshapeKeyTimer = null;
+    commitReshape();
+  }, 400);
+});
+
 function renderPreview() {
   const w = canvas.clientWidth;
   const h = canvas.clientHeight;
@@ -546,6 +700,7 @@ function renderPreview() {
     orbitCam.updateProjectionMatrix();
     helpers.visible = true;
     renderer.render(scene, orbitCam);
+    viewRect = { x: 0, y: 0, w, h, camera: orbitCam };
   } else if (view === 'projector') {
     // Letterbox to the projector's aspect ratio, black like the real output.
     let vw = w;
@@ -562,7 +717,9 @@ function renderPreview() {
     renderer.clear();
     helpers.visible = false;
     if (!state.settings.blackout) renderer.render(scene, projCam);
-  }
+    viewRect = { x, y, w: vw, h: vh, camera: projCam };
+  } else viewRect = null;
+  drawReshape();
 }
 renderer.setAnimationLoop(renderPreview);
 
@@ -587,8 +744,8 @@ function showView(v) {
   canvas.style.display = view === 'webcam' ? 'none' : 'block';
   controls.enabled = view === 'orbit';
   $('viewHint').textContent =
-    view === 'orbit' ? 'Drag to orbit, right-drag to pan, scroll to zoom, click a shape to select it'
-    : view === 'projector' ? 'What the projector output shows' : 'Live webcam image · click to place the selected landmark';
+    view === 'orbit' ? `Drag to orbit, right-drag to pan, scroll to zoom, click a shape to select it${state.settings.shapeEdit ? ' · drag a yellow dot to reshape' : ''}`
+    : view === 'projector' ? `What the projector output shows${state.settings.shapeEdit ? ' · drag a yellow dot to reshape' : ''}` : 'Live webcam image · click to place the selected landmark';
 }
 document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
 
@@ -1194,7 +1351,7 @@ setInterval(async () => {
 // State sync
 // ---------------------------------------------------------------------------------------------
 pm.onState(async (s) => {
-  state = s;
+  state = reshapeDrag && s.settings.shapeEdit === reshapeDrag.id ? RS.withDeform(s, reshapeDrag.id, reshapeDrag.deform) : s;
   media.html.sync((state.html || []).map((x) => x.id));
   await refreshCalibPoints();
   if (selectedId && !state.shapes.some((x) => x.id === selectedId)) selectedId = state.shapes[0]?.id || null;

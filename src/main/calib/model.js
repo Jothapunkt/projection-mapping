@@ -5,8 +5,13 @@
 const { rotationMatrix, mat3Vec, mat3T, sub, add, scale, dot, prepared, project } = require('./math');
 const { worldShapes } = require('../state');
 const MC = require('./meshcast');
+const G = require('../../shared/geometry');
 
 function toWorld(shape, local) {
+  if (shape._deformBox) {
+    const [x, y, z] = G.deformPoint(shape.deform, shape._deformBox, [local.x, local.y, local.z]);
+    local = { x, y, z };
+  }
   return add(mat3Vec(rotationMatrix(shape.rotation), local), shape.position);
 }
 
@@ -17,8 +22,11 @@ function toWorld(shape, local) {
  */
 function landmarkPoints(state) {
   const out = [];
-  for (const s of worldShapes(state)) {
-    if (!s.visible) continue;
+  for (const s0 of worldShapes(state)) {
+    if (!s0.visible) continue;
+    // Reshaped shapes: the same named points, moved with the shape's corners.
+    const box = G.deformActive(s0) ? G.restCage(s0, s0.type === 'mesh' ? (MC.loadModel(s0.model) || {}).data : null) : null;
+    const s = box ? { ...s0, _deformBox: box } : s0;
     if (s.type === 'panel') {
       for (const y of [1, -1]) for (const x of [-1, 1]) {
         out.push({ name: `${s.id}:${y > 0 ? 'top' : 'bottom'}-${x > 0 ? 'right' : 'left'}`, shape: s.id, world: toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: 0 }) });
@@ -78,7 +86,7 @@ function landmarkPoints(state) {
     } else if (s.type === 'mesh') {
       // Extreme vertices along the shape's own axes: "<id>:<min|max>-<x|y|z>".
       const m = MC.shapeMesh(s);
-      if (m) for (const [k, p] of Object.entries(MC.extremes(m))) out.push({ name: `${s.id}:${k}`, shape: s.id, world: toWorld(s, p) });
+      if (m) for (const [k, p] of Object.entries(MC.extremes(m))) out.push({ name: `${s.id}:${k}`, shape: s.id, world: toWorld(s0, p) });
     }
     // Named points of any shape (shape.points), in its own coordinates.
     for (const [k, p] of Object.entries(s.points || {})) out.push({ name: `${s.id}:${k}`, shape: s.id, world: toWorld(s, p) });

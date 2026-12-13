@@ -1,6 +1,7 @@
 // Output window: renders the scene through the projector camera, fullscreen on the projector.
 import * as THREE from 'three';
 import { MediaCache, buildShapes, buildSurfaces, disposeGroup, applyProjector, hexToVec3 } from '../shared/scene.js';
+import * as RS from '../shared/reshape.js';
 
 const canvas = document.getElementById('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -145,8 +146,54 @@ function editTarget() {
       fromScreen: (p) => (W.active(state.warp) ? unwarp(state.warp, p) : p),
     };
   }
+  const cage = shapeCage();
+  if (cage) {
+    // Reshape dots: the shape's bounding box corners, where the projector shows them (image 0..1).
+    applyProjector(camera, state.projector, window.innerWidth / window.innerHeight);
+    const img = cage.dots.map((d) => {
+      const v = d.world.clone().project(camera);
+      return v.z > 1 || v.z < -1 ? [NaN, NaN] : [(v.x + 1) / 2, (1 - v.y) / 2];
+    });
+    return {
+      kind: 'shape',
+      cage,
+      points: img,
+      isCorner: () => false,
+      toScreen: (p) => (W.active(state.warp) ? W.evaluate(state.warp, p[0], p[1]) : p),
+      fromScreen: (p) => (W.active(state.warp) ? unwarp(state.warp, p) : p),
+    };
+  }
   if (state.settings.warpEdit) return { kind: 'warp', points: shownWarp().points, isCorner: () => false, toScreen: (p) => p, fromScreen: (p) => p };
   return null;
+}
+
+// Reshape (settings.shapeEdit): the cage of the shape being reshaped, cached by what it depends on.
+let editDeform = null; // { id, deform } being dragged (shown before it is committed)
+let cageKey = '';
+let cageCache = null;
+let liveSent = 0;
+function shapeCage() {
+  const id = state.settings.shapeEdit;
+  const shape = id && state.shapes.find((x) => x.id === id);
+  if (!shape) return null;
+  const key = JSON.stringify([id, shape, (state.groups || []).find((g) => g.id === shape.group), shape.type === 'mesh' && !!media.get(shape.model)?.data]);
+  if (key !== cageKey) {
+    cageKey = key;
+    cageCache = RS.cageFor(state, media, id);
+  }
+  return cageCache;
+}
+
+function showDeform(deform) {
+  const id = state.settings.shapeEdit;
+  editDeform = { id, deform };
+  state = RS.withDeform(state, id, deform);
+  rebuildSoon();
+  const now = performance.now();
+  if (now - liveSent > 60) {
+    liveSent = now;
+    window.pm.call('reshapeShape', id, deform, { live: true });
+  }
 }
 
 /** Image point that the warp moves to screen point p (Newton's method on the warp). */
@@ -201,6 +248,18 @@ function drawWarpUi() {
       }
     }
     g.stroke();
+  } else if (t.kind === 'shape') {
+    g.strokeStyle = 'rgba(255, 196, 0, 0.8)';
+    g.setLineDash([6, 4]);
+    for (const [a, b] of t.cage.edges) {
+      const p = t.toScreen(t.points[a]);
+      const q = t.toScreen(t.points[b]);
+      if (!Number.isFinite(p[0]) || !Number.isFinite(q[0])) continue;
+      g.moveTo(p[0] * Wc, p[1] * Hc);
+      g.lineTo(q[0] * Wc, q[1] * Hc);
+    }
+    g.stroke();
+    g.setLineDash([]);
   } else {
     const ol = t.su.outline.map(t.toScreen);
     ol.forEach((p, k) => (k ? g.lineTo(p[0] * Wc, p[1] * Hc) : g.moveTo(p[0] * Wc, p[1] * Hc)));
@@ -218,8 +277,9 @@ function drawWarpUi() {
   }
   t.points.forEach((pt, k) => {
     const [x, y] = t.toScreen(pt);
+    if (!Number.isFinite(x)) return;
     const corner = t.isCorner(k);
-    g.fillStyle = k === selectedPoint ? '#ffffff' : corner ? '#ff922b' : '#00e5ff';
+    g.fillStyle = k === selectedPoint ? '#ffffff' : corner ? '#ff922b' : t.kind === 'shape' ? '#ffc400' : '#00e5ff';
     g.beginPath();
     if (corner) g.rect(x * Wc - 6, y * Hc - 6, 12, 12);
     else g.arc(x * Wc, y * Hc, k === selectedPoint ? 8 : 6, 0, Math.PI * 2);
@@ -232,6 +292,15 @@ function drawWarpUi() {
   g.fillStyle = '#fff';
   g.font = '13px sans-serif';
   const w = shownWarp();
+  if (t.kind === 'shape') {
+    g.fillStyle = 'rgba(0,0,0,0.6)';
+    g.fillRect(10, 56, 500, 20);
+    g.fillStyle = '#fff';
+    g.fillText(`Reshape ${t.cage.id}: drag a corner (${t.cage.dots[selectedPoint]?.name || ''} selected) or use the arrow keys`, 18, 28);
+    g.fillText('Shift = 10 px, Alt = 0.2 px, Tab = next point, R = reset point, Esc = done', 18, 46);
+    g.fillText('PageUp / PageDown = 5 mm away from / toward the projector', 18, 68);
+    return;
+  }
   g.fillText(t.kind === 'warp' ? `Touch-up ${w.cols}x${w.rows}: drag a point, or click it and use the arrow keys` : `Surface ${t.su.id}: outline (round), content corners (square)`, 18, 28);
   g.fillText(`Shift = 10 px, Alt = 0.2 px, Tab = next point,${t.kind === 'warp' ? ' R = reset,' : ''} Esc = done`, 18, 46);
 }
@@ -259,6 +328,11 @@ function movePoint(k, x, y, { absolute = false } = {}) {
   const scr = t.toScreen(t.points[k]);
   const target = absolute ? [x, y] : [scr[0] + x, scr[1] + y];
   const p = t.fromScreen(target);
+  if (t.kind === 'shape') {
+    showDeform(RS.dragDot(t.cage, k, camera, p[0] * 2 - 1, 1 - p[1] * 2));
+    drawWarpUi();
+    return;
+  }
   if (t.kind === 'warp') {
     const w = JSON.parse(JSON.stringify(shownWarp()));
     w.points[k] = p;
@@ -287,6 +361,11 @@ function rebuildSoon() {
 }
 
 async function commitEdit() {
+  if (editDeform) {
+    const { id, deform } = editDeform;
+    await window.pm.call('reshapeShape', id, deform);
+    editDeform = null;
+  }
   if (editWarp) {
     const w = editWarp;
     await window.pm.call('setWarp', { enabled: true, cols: w.cols, rows: w.rows, points: w.points });
@@ -319,11 +398,23 @@ let keyTimer = null;
 window.addEventListener('keydown', (e) => {
   const t = editTarget();
   if (!t) return;
-  if (e.key === 'Escape') return window.pm.call('patchSettings', { warpEdit: false, surfaceEdit: null });
+  if (e.key === 'Escape') return window.pm.call('patchSettings', { warpEdit: false, surfaceEdit: null, shapeEdit: null });
   if (e.key === 'Tab') {
     e.preventDefault();
     selectedPoint = (selectedPoint + (e.shiftKey ? -1 : 1) + t.points.length) % t.points.length;
     return drawWarpUi();
+  }
+  if (t.kind === 'shape' && (e.key === 'r' || e.key === 'R' || e.key === 'PageUp' || e.key === 'PageDown')) {
+    e.preventDefault();
+    const m = (e.shiftKey ? 0.02 : e.altKey ? 0.001 : 0.005) * (e.key === 'PageUp' ? 1 : -1);
+    showDeform(e.key === 'r' || e.key === 'R' ? RS.resetDot(t.cage, selectedPoint) : RS.pushDot(t.cage, selectedPoint, camera, m));
+    drawWarpUi();
+    clearTimeout(keyTimer);
+    keyTimer = setTimeout(() => {
+      keyTimer = null;
+      commitEdit();
+    }, 400);
+    return;
   }
   if (t.kind === 'warp' && (e.key === 'r' || e.key === 'R')) {
     const w = shownWarp();
@@ -351,7 +442,8 @@ window.pm.onState((s) => {
   if (!dragging && !keyTimer) {
     editWarp = null;
     editSurface = null;
-  }
+    editDeform = null;
+  } else if (editDeform && s.settings.shapeEdit === editDeform.id) state = RS.withDeform(s, editDeform.id, editDeform.deform);
   const t = editTarget();
   if (t && selectedPoint >= t.points.length) selectedPoint = 0;
   drawWarpUi();

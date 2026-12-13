@@ -71,6 +71,15 @@ Projector-space surfaces (mode projector-space: 2D regions of the projector imag
   surfaces edit <id> | surfaces edit off   Drag the outline (round) and content corners (square) on the projector
   surfaces mask <id> on|off | surfaces hide|show <id>
 
+Reshape: drag the 8 corners of a shape's bounding box (faces follow), on top of any mapping mode
+  reshape <id>                       Corners: how far each moved, world position, projector pixel
+  reshape <id> edit on|off           Show the dots on the projector and in the config window's views
+  reshape <id> move <corner> dx=0.01 [dy= dz=] [<corner> ...]   Move in meters along the shape's axes
+  reshape <id> move <corner> px=-4 py=2   Move in projector pixels (keeps its distance to the projector)
+  reshape <id> set <corner> x= y= z=  Put a corner at a world position (meters)
+  reshape <id> reset [corner]        Undo the reshape (all corners, or some)
+                                     <corner>: top-front-left, front-left (2), top (4), 0-7 or all
+
 Touch-up: output warp (corner pin / mesh), on top of any mapping mode
   warp                               Show the warp (grid, points, active, editing)
   warp edit on|off                   Drag points on the projector with the mouse (arrows, Tab, Esc)
@@ -1033,12 +1042,51 @@ const commands = {
     }
     if (sub === 'edit') {
       const id = args[0];
-      await api('PATCH', '/api/settings', { surfaceEdit: !id || id === 'off' ? null : id, ...(id && id !== 'off' ? { warpEdit: false } : {}) });
+      await api('PATCH', '/api/settings', { surfaceEdit: !id || id === 'off' ? null : id, ...(id && id !== 'off' ? { warpEdit: false, shapeEdit: null } : {}) });
       return out(!id || id === 'off' ? 'Surface editing off.' : `Editing ${id} on the projector: drag the round points (outline) and squares (content corners); Esc when done.`);
     }
     if (sub === 'mask') return out(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { mask: onOff(args[1] || 'on') }));
     if (sub === 'hide' || sub === 'show') return out(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { visible: sub === 'show' }));
     throw new Error('Usage: surfaces [detect | image | at | add | rename | rm | merge | face | edit | mask | hide | show]');
+  },
+  reshape: async ([id, sub, ...args]) => {
+    if (!id) throw new Error('Usage: reshape <shape> [edit on|off | move <corner> dx= dy= dz= | move <corner> px= py= | set <corner> x= y= z= | reset [corner]]');
+    const url = `/api/shapes/${encodeURIComponent(id)}`;
+    const show = (r) => {
+      if (opts.json) return out(r);
+      const f = (v) => (v >= 0 ? ' ' : '') + v.toFixed(4);
+      const lines = r.corners.map((c) => {
+        const mv = c.moved.x || c.moved.y || c.moved.z ? `moved ${f(c.moved.x)} ${f(c.moved.y)} ${f(c.moved.z)}` : 'not moved'.padEnd(29);
+        const px = c.projector ? `  projector ${c.projector.x},${c.projector.y}` : r.output ? '  behind the projector' : '';
+        return `  ${String(c.index)} ${c.name.padEnd(19)} ${mv}  world ${f(c.world.x)} ${f(c.world.y)} ${f(c.world.z)}${px}`;
+      });
+      out([`${r.id}: ${r.reshaped ? 'reshaped' : 'not reshaped'}${r.editing ? ', dots shown for dragging' : ''} (meters, shape axes${r.output ? `; projector pixels of ${r.output.width}x${r.output.height}` : ''}):`, ...lines].join('\n'));
+    };
+    if (!sub) return show(await api('GET', `${url}/cage`));
+    if (sub === 'edit') return show(await api('POST', `${url}/reshape`, { edit: onOff(args[0] || 'on') }));
+    if (sub === 'reset') {
+      if (!args.length) return show(await api('POST', `${url}/reshape`, { reset: true }));
+      return show(await api('POST', `${url}/reshape`, { moves: args.map((corner) => ({ corner, reset: true })) }));
+    }
+    if (sub === 'move' || sub === 'set') {
+      const moves = [];
+      let cur = null;
+      for (const a of args) {
+        if (a.includes('=')) {
+          if (!cur) throw new Error(`Name the corner first: reshape ${id} ${sub} top-front-left ${sub === 'set' ? 'y=0.3' : 'dx=0.01'}`);
+          Object.assign(cur, kvPatch([a]));
+        } else moves.push((cur = { corner: a }));
+      }
+      if (!moves.length) throw new Error(`Usage: reshape ${id} ${sub} <corner> ${sub === 'set' ? 'x= y= z=' : 'dx= dy= dz= | px= py='}`);
+      for (const m of moves) {
+        const keys = Object.keys(m).filter((k) => k !== 'corner');
+        const allowed = sub === 'set' ? ['x', 'y', 'z'] : ['dx', 'dy', 'dz', 'px', 'py'];
+        const bad = keys.filter((k) => !allowed.includes(k));
+        if (bad.length) throw new Error(`reshape ${sub} takes ${allowed.join(', ')} (got ${bad.join(', ')})`);
+      }
+      return show(await api('POST', `${url}/reshape`, { moves }));
+    }
+    throw new Error('Usage: reshape <shape> [edit on|off | move ... | set ... | reset [corner]]');
   },
   warp: async ([sub, ...args]) => {
     const show = (r) => {
@@ -1053,7 +1101,7 @@ const commands = {
     if (!sub) return show(await api('GET', '/api/warp'));
     if (sub === 'edit') {
       const on = onOff(args[0] || 'on');
-      await api('PATCH', '/api/settings', { warpEdit: on, ...(on ? { surfaceEdit: null } : {}) });
+      await api('PATCH', '/api/settings', { warpEdit: on, ...(on ? { surfaceEdit: null, shapeEdit: null } : {}) });
       return show(await api('GET', '/api/warp'));
     }
     if (sub === 'on' || sub === 'off') return show(await api('PATCH', '/api/warp', { enabled: sub === 'on' }));
