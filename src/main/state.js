@@ -658,6 +658,8 @@ class SceneStore extends EventEmitter {
       if (outline) next.outline = outline;
       if (corners === null) delete next.corners;
       else if (corners !== undefined) next.corners = corners;
+      // An anchor face is lit exactly inside its corners.
+      if (corners && !outline && next.source && next.source.anchor) next.outline = corners;
       return next;
     });
     const settings = this.state.settings.surfaceEdit === id && patch.id ? { ...this.state.settings, surfaceEdit: patch.id } : this.state.settings;

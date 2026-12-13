@@ -264,6 +264,11 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('PATCH', '/api/surfaces/:id', async (req, p) => store.patchSurface(p.id, await readJson(req)));
   route('DELETE', '/api/surfaces/:id', (req, p) => store.removeSurfaces([p.id]));
 
+  route('GET', '/api/anchors', () => cal.anchors());
+  route('POST', '/api/anchors', async (req) => cal.anchorAdd(await readJson(req)));
+  route('POST', '/api/anchors/edit', async (req) => cal.anchorEdit((await readJson(req)).id || null));
+  route('POST', '/api/anchors/solve', async (req) => cal.anchorSolve(await readJson(req)));
+  route('POST', '/api/anchors/camera', async (req) => cal.anchorCamera(await readJson(req)));
   route('POST', '/api/automap', async (req) => cal.automap(await readJson(req)));
   route('GET', '/api/automap', () => cal.automapProposal());
   route('GET', '/api/automap/image', (req, p, q) => png(cal.automapPicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0 })));

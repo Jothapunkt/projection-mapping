@@ -25,6 +25,7 @@ would be better: say so to the user instead. Don't change the mode yourself unle
 |---|---|---|
 | `max-effort` | The most accurate 3D model, needed for 3D effects; slow (an hour or more) | "Mode: max-effort" |
 | `fast-agent` | The 3D workflow with simple shapes, a fixed time and round budget, then hand over | "Mode: fast-agent" |
+| `anchor` | The user drags corners onto one measured flat face (shelf front): exact projector pose and scale; you map the rest relative to it | "Mode: anchor" |
 | `automap` | One-shot 3D model computed from one scan (poses, floor, walls, a box or cylinder per object); you only name and approve; a few minutes | "Mode: automap" |
 | `projector-space` | 2D mapping straight from one scan: surfaces as projector-pixel outlines, no 3D model; about a minute | "Mode: projector-space" |
 | `manual` | The user aligns by hand on the projector (corner pin / mesh warp); you only help | "Mode: manual" |
@@ -305,6 +306,47 @@ seconds; an agent loop costs an hour. Don't eyeball and nudge in a loop: every s
 Not allowed in this mode: more rounds than the budget, hand nudges in a loop (at most one
 `pm do ... --measure` per shape), `pm fit --profile` and `pm scanmesh` (they belong to max-effort),
 and looking at more than one or two images per round.
+
+## Mode: anchor
+
+The user pins the projector to one real flat face by hand: four corners dragged on the projector onto
+the face's real corners, plus its measured width and height. That gives the projector pose exactly,
+with true scale and a fixed world frame, instead of an estimate from the webcam. A second face at
+another angle (the side or the top of the same object) also fixes the projector's zoom (fov) and
+vertical lens shift. You then map everything else relative to that anchor. The anchor is a cuboid
+shape in the model, so it is mapped too.
+
+Best anchor: the largest flat rectangular face, roughly facing the projector, with sharp corners
+(shelf front, a box, a cabinet door). The front face stands on the floor unless given `--bottom`; the
+world origin is the middle of its lower front edge.
+
+1. `pm mode start`. `pm lens` (see "Mapping modes").
+2. Ask the user for the measured width and height of the anchor face (and the object's depth, if a
+   second face will be its side or top). Don't guess them: they set the scale of everything.
+3. `pm anchor add shelf --width 0.80 --height 1.80 --depth 0.30` (new cuboid `shelf`; `--bottom 0.4`
+   if it doesn't stand on the floor). For an object already in the model:
+   `pm anchor add <cuboid> --face front`. The face's corners appear on the projector as squares.
+4. Tell the user: "Drag the four squares onto the real corners of the face (click one, then arrow
+   keys for fine steps: Shift = 10 px, Alt = 0.2 px, Tab = next corner)." Wait until they say done.
+   If the side or top is visible to the projector, add it the same way:
+   `pm anchor add shelf --face right` (or `top`, `left`), and have them drag that one too.
+5. `pm anchor solve`. It prints the pose and the worst corner per anchor. Below ~2 px is good; a
+   bigger error means a corner is on the wrong spot or a measurement is off: `pm anchor edit <id>`,
+   let the user fix it, solve again. With one face it keeps the fov: if the projector's throw ratio
+   or zoom isn't set, add a second face.
+6. Check once: `pm pattern on` (the anchor shape's faces must sit exactly on the real object), then
+   `pm capture --max-width 1280` only if the user can't confirm it by eye.
+7. The rest of the scene, relative to the anchor (the projector pose is now fixed; don't change it):
+   - `pm scan`, then `pm anchor camera` (webcam pose from the scan and the anchor faces; needs the lens
+     calibration or `--camera-fov`). Then `pm automap` (it uses these poses), and
+     `pm automap apply obj1=Name ... --keep --drop <the anchor object's number>` (`--keep` keeps the
+     anchor; drop the automap object that is the anchor itself).
+   - Or model by hand relative to the anchor: positions in meters from the origin at the anchor's
+     lower front edge, then `pm reconstruct` / `pm fit` as in max-effort step 5.
+8. Faces/content, `pm pattern off`, `pm save`, `pm mode stop`; report the anchor, its corner errors and
+   what was mapped.
+
+If the projector moves, only step 4-5 again: `pm anchor edit <id>` and `pm anchor solve`.
 
 ## Mode: automap
 

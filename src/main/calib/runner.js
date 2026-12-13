@@ -820,6 +820,205 @@ function createCalibrator(store, io) {
     return pts;
   }
 
+  // ---------- anchor faces: projector pose from corners dragged onto a measured face ----------
+  const AN = require('./anchor');
+  const anchorList = () => store.get().surfaces.filter((s) => s.source && s.source.anchor);
+  const FACE_AXES = { front: ['x', 'y'], back: ['x', 'y'], left: ['z', 'y'], right: ['z', 'y'], top: ['x', 'z'], bottom: ['x', 'z'] };
+
+  function anchorInfo(su) {
+    const state = store.get();
+    const a = su.source.anchor;
+    const shape = state.shapes.find((s) => s.id === a.shape);
+    const corners = shape ? AN.faceCorners(state, shape, a.face) : null;
+    const size = corners ? AN.faceSize(corners) : null;
+    const r3 = (v) => Math.round(v * 1000) / 1000;
+    return { id: su.id, shape: a.shape, face: a.face, width: size && r3(size.width), height: size && r3(size.height), corners: su.corners, visible: su.visible, editing: state.settings.surfaceEdit === su.id, missingShape: !shape };
+  }
+
+  /**
+   * Add (or reset) an anchor face and show its corners on the projector for dragging.
+   * body: { shape (default 'anchor'), face ('front'), width, height (m, the face's measured size),
+   *   depth (new shape, default 0.02), bottom (new shape: lower edge above the floor, default 0),
+   *   x, z (new shape: center of the face across, its distance along z; default 0), name }
+   */
+  async function anchorAdd(body = {}) {
+    let state = store.get();
+    const shapeId = String(body.shape || 'anchor');
+    const face = String(body.face || 'front');
+    if (!AN.FACES.includes(face)) throw httpError(400, `Unknown face "${face}" (${AN.FACES.join(', ')})`);
+    const width = body.width !== undefined ? Number(body.width) : null;
+    const height = body.height !== undefined ? Number(body.height) : null;
+    if ((width !== null && !(width > 0)) || (height !== null && !(height > 0))) throw httpError(400, 'width and height are positive sizes in meters');
+    let shape = state.shapes.find((s) => s.id === shapeId);
+    if (!shape) {
+      if (face !== 'front') throw httpError(400, `No shape "${shapeId}". Create it with its front face first (face front, --width, --height, --depth), then add other faces.`);
+      if (!width || !height) throw httpError(400, `New anchor shape "${shapeId}" needs the measured width and height of its front face (m)`);
+      const depth = Number(body.depth) > 0 ? Number(body.depth) : 0.02;
+      const bottom = Number(body.bottom) || 0;
+      store.addShape({ id: shapeId, name: body.name || 'Anchor', type: 'cuboid', size: { x: width, y: height, z: depth }, position: { x: Number(body.x) || 0, y: bottom + height / 2, z: (Number(body.z) || 0) - depth / 2 } });
+    } else {
+      if (shape.type !== 'cuboid') throw httpError(400, `Anchor faces must be on a cuboid ("${shapeId}" is a ${shape.type})`);
+      const [wa, ha] = FACE_AXES[face];
+      const size = { ...shape.size };
+      if (width) size[wa] = width;
+      if (height) size[ha] = height;
+      if (body.depth && face === 'front') size.z = Number(body.depth);
+      if (JSON.stringify(size) !== JSON.stringify(shape.size)) store.patchShape(shapeId, { size });
+    }
+    state = store.get();
+    shape = state.shapes.find((s) => s.id === shapeId);
+    const corners = AN.faceCorners(state, shape, face);
+    const out = await io.outputSize();
+    const id = `${shapeId}-${face}`;
+    const uv = AN.initialCorners(state.projector, corners, out.width, out.height);
+    const fields = { name: body.name ? `${body.name} (${face})` : `Anchor ${shapeId} ${face}`, visible: true, outline: uv, corners: uv, source: { anchor: { shape: shapeId, face } } };
+    if (state.surfaces.some((s) => s.id === id)) store.patchSurface(id, fields);
+    else store.addSurfaces([{ id, ...fields, face: { kind: 'color', color: '#ffffff', brightness: 0.35 } }]);
+    store.patchSettings({ surfaceEdit: id });
+    return { ...anchorInfo(store.getSurface(id)), next: 'Drag the four square corners on the projector onto the real corners of the face (pm anchor edit off when done), then pm anchor solve.' };
+  }
+
+  function anchors() {
+    return anchorList().map(anchorInfo);
+  }
+
+  /** Show an anchor's corners on the projector for dragging (id), or stop (null: hides the anchors). */
+  function anchorEdit(id) {
+    if (!id) {
+      const st = store.get();
+      if (st.settings.surfaceEdit && anchorList().some((s) => s.id === st.settings.surfaceEdit)) store.patchSettings({ surfaceEdit: null });
+      return anchors();
+    }
+    const su = store.getSurface(id);
+    if (!su.source || !su.source.anchor) throw httpError(400, `"${id}" is not an anchor face`);
+    store.patchSurface(id, { visible: true });
+    store.patchSettings({ surfaceEdit: id });
+    return anchorInfo(store.getSurface(id));
+  }
+
+  /**
+   * Projector pose from the anchors' corners. One face: position and rotation (fov and lens shift
+   * stay); two or more faces at different angles: also fov and vertical lens shift.
+   * body: { fix: [...], apply (true), hide (true: hide the anchor surfaces afterwards) }
+   */
+  async function anchorSolve(body = {}) {
+    const list = anchorList();
+    if (!list.length) throw httpError(404, 'No anchor faces yet: pm anchor add ...');
+    const state = store.get();
+    const points = [];
+    for (const su of list) {
+      const a = su.source.anchor;
+      const shape = state.shapes.find((s) => s.id === a.shape);
+      if (!shape) throw httpError(422, `Anchor ${su.id}: shape "${a.shape}" no longer exists`);
+      if (!su.corners) throw httpError(422, `Anchor ${su.id} has no corners`);
+      AN.faceCorners(state, shape, a.face).forEach((w, k) => points.push({ world: w, u: su.corners[k][0], v: su.corners[k][1], anchor: su.id }));
+    }
+    const fix = body.fix ? [].concat(body.fix) : ['lensShift.x'];
+    const res = await solvePoints({ target: 'projector', points, fix, apply: body.apply !== false });
+    const perAnchor = {};
+    res.points.forEach((p, i) => {
+      const id = points[i].anchor;
+      perAnchor[id] = Math.max(perAnchor[id] || 0, p.errorPx);
+    });
+    if (res.applied && body.hide !== false) {
+      for (const su of list) if (su.visible) store.patchSurface(su.id, { visible: false });
+      if (anchorList().some((s) => s.id === store.get().settings.surfaceEdit)) store.patchSettings({ surfaceEdit: null });
+    }
+    const warnings = [];
+    if (list.length === 1) warnings.push('One face: fov and lens shift were kept as they are. Add a second face at another angle (pm anchor add <shape> --face top|left|right) to solve them too.');
+    if (res.error.max > 4) warnings.push(`A corner is ${res.error.max} px off the solved pose: check the dragged corners and the measured sizes.`);
+    return { ...res, anchors: list.length, maxErrorPxPerAnchor: perAnchor, warnings };
+  }
+
+  /**
+   * Webcam pose from the last scan, with the projector already solved from anchors: scan pixels on an
+   * anchor face are lit by known projector rays, which meet the face's plane at known world points.
+   * body: { cameraFov (when there is no lens calibration), apply (true) }
+   */
+  async function anchorCamera(body = {}) {
+    if (!scan) throw httpError(404, 'No scan yet. Run pm scan first.');
+    const list = anchorList();
+    if (!list.length) throw httpError(404, 'No anchor faces yet');
+    const state = store.get();
+    const camId = scan.camera;
+    const cc = store.cameraCalibration(camId);
+    const ideal = cc.lens ? LENS.idealCamera(cc.lens, scan.width, scan.height) : null;
+    const fov = Number(body.cameraFov) || (ideal && ideal.fov) || (cc.camera && cc.camera.fov);
+    if (!fov) throw httpError(400, 'The webcam field of view is unknown: run the lens calibration (pm lens) or give --camera-fov');
+    const proj = M.prepared({ ...state.projector, width: scan.projWidth, height: scan.projHeight });
+    const faces = list.map((su) => {
+      const a = su.source.anchor;
+      const shape = state.shapes.find((s) => s.id === a.shape);
+      const corners = AN.faceCorners(state, shape, a.face);
+      const quad = su.corners.map(([u, v]) => [u * scan.projWidth, v * scan.projHeight]);
+      return { plane: AN.facePlane(corners), quad };
+    });
+        const step = Math.max(2, Math.round(scan.width / 200));
+    const pts = [];
+    for (let y = 0; y < scan.height; y += step) {
+      for (let x = 0; x < scan.width; x += step) {
+        const k = y * scan.width + x;
+        const px = scan.px[k];
+        const py = scan.py[k];
+        if (Number.isNaN(px) || Number.isNaN(py)) continue;
+        // Shrink a little: corners dragged by hand are not exact at the edges.
+        const f = faces.find((fc) => insetOk(px, py, fc.quad));
+        if (!f) continue;
+        const w = AN.rayPlane(M.pixelRay(proj, px, py), f.plane);
+        if (w) pts.push({ world: w, u: (x + 0.5) / scan.width, v: (y + 0.5) / scan.height });
+      }
+    }
+    if (pts.length < 30) throw httpError(422, `Only ${pts.length} scan points on the anchor faces: is the anchor face lit and seen by the webcam?`);
+    // Starting pose from the scan's epipolar geometry, scaled by the anchor points.
+    const AM = require('./automap');
+    const corr = AM.correspondences(scan, { step });
+    const cam0 = { fov, lensShift: { x: 0, y: 0 }, width: scan.width, height: scan.height };
+    const rel = AM.relativePose(corr, cam0, proj, { refineProjector: false });
+    const Rp = M.rotationMatrix(state.projector.rotation);
+    const Rt = [rel.R[0], rel.R[3], rel.R[6], rel.R[1], rel.R[4], rel.R[7], rel.R[2], rel.R[5], rel.R[8]];
+    const Rwc = M.mat3Mul(Rp, Rt); // world <- webcam
+    const camInProj = M.mat3Vec(Rt, M.scale(rel.t, -1)); // webcam center in projector coordinates, unit baseline
+    const dirW = M.mat3Vec(Rp, camInProj);
+    // Scale: the webcam ray through each anchor point must pass through it.
+    const ratios = [];
+    for (const p of pts.slice(0, 400)) {
+      const ray = M.pixelRay(M.prepared({ ...cam0, position: { x: 0, y: 0, z: 0 }, rotation: M.eulerFromMatrix(Rwc) }), p.u * scan.width, p.v * scan.height);
+      // Camera center C = Cp + s dirW; the point P = C + d ray.dir: solve for s, d (least squares).
+      const r = M.sub(p.world, state.projector.position);
+      const a11 = M.dot(dirW, dirW);
+      const a12 = M.dot(dirW, ray.dir);
+      const a22 = M.dot(ray.dir, ray.dir);
+      const b1 = M.dot(dirW, r);
+      const b2 = M.dot(ray.dir, r);
+      const det = a11 * a22 - a12 * a12;
+      if (Math.abs(det) < 1e-12) continue;
+      const s = (b1 * a22 - a12 * b2) / det;
+      if (s > 0) ratios.push(s);
+    }
+    ratios.sort((a, b) => a - b);
+    const s = ratios.length ? ratios[ratios.length >> 1] : 1;
+    const start = { position: M.add(state.projector.position, M.scale(dirW, s)), rotation: M.eulerFromMatrix(Rwc), fov, lensShift: { x: 0, y: 0 } };
+    // solvePoints starts from the stored webcam pose: store the estimate (restored if not applying).
+    const previous = cc.camera;
+    store.patchCameraCalibration(camId, { camera: roundView({ ...start, width: scan.width, height: scan.height }) });
+    let res;
+    try {
+      res = await solvePoints({ target: 'webcam', camera: camId, points: pts.filter((_, i) => i % Math.max(1, Math.floor(pts.length / 600)) === 0), fov, apply: body.apply !== false });
+    } finally {
+      if (body.apply === false || !res) store.patchCameraCalibration(camId, { camera: previous || null });
+    }
+    const warnings = [];
+    if (res.error.median > 2) warnings.push(`The webcam pose fits the anchor points only to ${res.error.median} px (median): check the webcam fov and the anchor corners.`);
+    return { ...res, scanPoints: pts.length, warnings };
+  }
+
+  function insetOk(px, py, quad) {
+    // Inside the quad shrunk by 3% toward its center.
+    const c = quad.reduce((a, q) => [a[0] + q[0] / 4, a[1] + q[1] / 4], [0, 0]);
+    const inner = quad.map((q) => [c[0] + (q[0] - c[0]) * 0.94, c[1] + (q[1] - c[1]) * 0.94]);
+    return SF.insidePoly(px, py, inner);
+  }
+
   // ---------- pose from a list of known points ----------
   /**
    * body: { target: 'projector' | 'webcam', points: [{ world: {x,y,z} | point: '<landmark name>',
@@ -919,6 +1118,11 @@ function createCalibrator(store, io) {
     fit,
     scanMesh,
     solvePoints,
+    anchors,
+    anchorAdd,
+    anchorEdit,
+    anchorSolve,
+    anchorCamera,
     automap,
     automapPicture,
     automapApply,

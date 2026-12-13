@@ -23,6 +23,11 @@
       budget: true,
     },
     {
+      id: 'anchor',
+      label: 'Anchor face (drag + measure)',
+      summary: 'You drag four corners on the projector onto one real flat face (e.g. the front of a shelf) and type in its measured width and height: that gives the projector pose exactly, with true scale. A second face at another angle (side or top) also fixes the zoom. The agent then maps the rest relative to that anchor.',
+    },
+    {
       id: 'automap',
       label: 'Automap (one-shot 3D)',
       summary: 'One Gray-code scan builds the 3D model in code: webcam and projector poses from the scan itself, then floor, walls and objects are segmented and each object gets a fitted box or cylinder. The agent only names the objects and approves; a few minutes. Simple shapes only.',
