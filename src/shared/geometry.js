@@ -25,6 +25,8 @@
     lathe: ['side', 'top', 'bottom'],
     extrusion: ['front', 'back', 'side'],
     mesh: ['surface'],
+    polygon: ['front'],
+    curved: ['front'],
   };
   const SHAPE_TYPES = Object.keys(FACES);
 
@@ -295,6 +297,120 @@
     return B.done();
   }
 
+  /** A flat polygon ([[x, y], ...] in the shape's XY plane, z = 0), facing +Z. UVs = its bounding box. */
+  function polygonMesh(outline) {
+    let pts = outline.map(([x, y]) => [x, y]);
+    if (polygonArea(pts) < 0) pts = pts.reverse();
+    const B = new Builder(FACES.polygon);
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const ids = pts.map(([x, y]) => B.v(x, y, 0, (x - x0) / (x1 - x0 || 1), (y - y0) / (y1 - y0 || 1)));
+    for (const [a, b, c] of triangulate(pts)) B.t('front', ids[a], ids[b], ids[c]);
+    return B.done();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Curved plane: a rectangle bent by one control point. bend = how far the middle of the plane
+  // moved ({ x, y, z } meters in the shape's axes). Sideways (x) bows the left and right edges, up
+  // or down (y) bows the top and bottom edges, depth (z) bulges the plane toward the front like the
+  // front of a round column (bendAxis 'y', the default: bent around the vertical axis) or of a lying
+  // pipe (bendAxis 'x'). Each is a parabola through the corners and the moved middle.
+  // ---------------------------------------------------------------------------------------------
+  /** Offset of plane point (u, v) (0..1 from the bottom left) by the bend. */
+  function bendOffset(bend, u, v, axis = 'y') {
+    const pu = 4 * u * (1 - u);
+    const pv = 4 * v * (1 - v);
+    return [(bend.x || 0) * pv, (bend.y || 0) * pu, (bend.z || 0) * (axis === 'x' ? pv : pu)];
+  }
+
+  function curvedMesh(s) {
+    const n = Math.max(2, Math.round(s.segments || 24));
+    const [w, h] = [s.size.x, s.size.y];
+    const bend = s.bend || { x: 0, y: 0, z: 0 };
+    const B = new Builder(FACES.curved);
+    const idx = [];
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const [u, v] = [i / n, j / n];
+        const o = bendOffset(bend, u, v, s.bendAxis);
+        idx.push(B.v(-w / 2 + u * w + o[0], -h / 2 + v * h + o[1], o[2], u, v));
+      }
+    }
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const a = j * (n + 1) + i;
+      B.q('front', idx[a], idx[a + 1], idx[a + n + 2], idx[a + n + 1]);
+    }
+    return B.done();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 2D quads in the projector image (projector-space surfaces): corners TL, TR, BR, BL in image
+  // coordinates (0..1, y down). The content maps perspective-correctly (homography); an optional
+  // bend point (where the middle of the content goes) bows the edges like curvedMesh does in 3D.
+  // ---------------------------------------------------------------------------------------------
+  /** Homography of the unit square (u right, t down) onto the quad: (u, t) -> [x, y]. */
+  function quadMap(q) {
+    const [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = q;
+    const dx1 = x1 - x2;
+    const dx2 = x3 - x2;
+    const dy1 = y1 - y2;
+    const dy2 = y3 - y2;
+    const sx = x0 - x1 + x2 - x3;
+    const sy = y0 - y1 + y2 - y3;
+    let g = 0;
+    let h = 0;
+    if (Math.abs(sx) > 1e-12 || Math.abs(sy) > 1e-12) {
+      const den = dx1 * dy2 - dx2 * dy1 || 1e-12;
+      g = (sx * dy2 - dx2 * sy) / den;
+      h = (dx1 * sy - sx * dy1) / den;
+    }
+    const a = [x1 - x0 + g * x1, x3 - x0 + h * x3, x0];
+    const b = [y1 - y0 + g * y1, y3 - y0 + h * y3, y0];
+    return (u, t) => {
+      const w = g * u + h * t + 1;
+      return [(a[0] * u + a[1] * t + a[2]) / w, (b[0] * u + b[1] * t + b[2]) / w];
+    };
+  }
+
+  /**
+   * Point (u, t) of a curved quad: corners TL, TR, BR, BL and bend = where the middle goes (or null
+   * for a flat quad). Returns a function (u, t) -> [x, y].
+   */
+  function curvedQuad(corners, bend) {
+    const H = quadMap(corners);
+    if (!bend) return H;
+    const c = H(0.5, 0.5);
+    const l = H(0, 0.5);
+    const r = H(1, 0.5);
+    const tp = H(0.5, 0);
+    const bt = H(0.5, 1);
+    const eu = [r[0] - l[0], r[1] - l[1]];
+    const ev = [bt[0] - tp[0], bt[1] - tp[1]];
+    const d = [bend[0] - c[0], bend[1] - c[1]];
+    // d = a * eu + b * ev: a bows the left and right edges, b the top and bottom ones.
+    const det = eu[0] * ev[1] - eu[1] * ev[0];
+    const a = Math.abs(det) > 1e-12 ? (d[0] * ev[1] - d[1] * ev[0]) / det : 0;
+    const b = Math.abs(det) > 1e-12 ? (eu[0] * d[1] - eu[1] * d[0]) / det : 0;
+    return (u, t) => {
+      const p = H(u, t);
+      const pu = 4 * u * (1 - u);
+      const pt = 4 * t * (1 - t);
+      return [p[0] + a * eu[0] * pt + b * ev[0] * pu, p[1] + a * eu[1] * pt + b * ev[1] * pu];
+    };
+  }
+
+  /** Outline of a curved quad: n points per edge, clockwise from the top left. */
+  function curvedQuadOutline(corners, bend, n = 16) {
+    const P = curvedQuad(corners, bend);
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(P(i / n, 0));
+    for (let i = 0; i < n; i++) out.push(P(1, i / n));
+    for (let i = 0; i < n; i++) out.push(P(1 - i / n, 1));
+    for (let i = 0; i < n; i++) out.push(P(0, 1 - i / n));
+    return out;
+  }
+
   /** An imported model (see parseModel) scaled and anchored. Missing UVs are projected from the front. */
   function modelMesh(s, model) {
     if (!model) return null;
@@ -363,11 +479,20 @@
     return { min: lo, max: hi };
   }
 
+  /**
+   * The box the reshape cage is built on: the mesh's bounds, except for curved planes, whose cage is
+   * the flat rectangle (so its corners are the plane's corners, wherever the bend moves the middle).
+   */
+  function cageBounds(s, mesh) {
+    if (s.type === 'curved') return { min: [-s.size.x / 2, -s.size.y / 2, 0], max: [s.size.x / 2, s.size.y / 2, 0] };
+    return meshBounds(mesh);
+  }
+
   /** The undeformed cage: { min, max, corners: [[x, y, z] x 8] } in shape coordinates, or null. */
   function restCage(s, model = null) {
     const mesh = buildRaw(s, model);
     if (!mesh || !mesh.positions.length) return null;
-    const { min, max } = meshBounds(mesh);
+    const { min, max } = cageBounds(s, mesh);
     const corners = [];
     for (let k = 0; k < 8; k++) corners.push([k & 1 ? max[0] : min[0], k & 2 ? max[1] : min[1], k & 4 ? max[2] : min[2]]);
     return { min, max, corners };
@@ -391,8 +516,47 @@
     return out;
   }
 
-  function applyDeform(mesh, deform) {
-    const box = meshBounds(mesh);
+  /** Shape-local point p that deformPoint moves to q (inverse of deformPoint, by iteration). */
+  function undeformPoint(deform, box, q) {
+    let p = q.slice();
+    for (let it = 0; it < 30; it++) {
+      const d = deformPoint(deform, box, p);
+      const e = [q[0] - d[0], q[1] - d[1], q[2] - d[2]];
+      p = [p[0] + e[0], p[1] + e[1], p[2] + e[2]];
+      if (Math.hypot(...e) < 1e-9) break;
+    }
+    return p;
+  }
+
+  /**
+   * Editable points of a shape besides the reshape corners: a polygon's vertices ("v0", "v1", ...)
+   * and a curved plane's bend point ("bend"). rest: where the point is before the reshape (what the
+   * shape stores), local: where it is shown (after the reshape), both in shape coordinates.
+   */
+  function editPoints(s) {
+    const box = deformActive(s) ? restCage(s) : null;
+    const shown = (p) => (box ? deformPoint(s.deform, box, p) : p);
+    if (s.type === 'polygon') return s.outline.map(([x, y], i) => ({ name: `v${i}`, kind: 'vertex', index: i, rest: [x, y, 0], local: shown([x, y, 0]) }));
+    if (s.type === 'curved') {
+      const b = [s.bend.x, s.bend.y, s.bend.z];
+      return [{ name: 'bend', kind: 'bend', rest: b, local: shown(b) }];
+    }
+    return [];
+  }
+
+  /** Shape patch that puts edit point `pt` (from editPoints) where it is shown at `local`. */
+  function editPointPatch(s, pt, local) {
+    const p = deformActive(s) ? undeformPoint(s.deform, restCage(s), local) : local;
+    const r = (v) => Math.round(v * 1e6) / 1e6;
+    if (pt.kind === 'vertex') {
+      const outline = s.outline.map((q) => q.slice());
+      outline[pt.index] = [r(p[0]), r(p[1])];
+      return { outline };
+    }
+    return { bend: { x: r(p[0]), y: r(p[1]), z: r(p[2]) } };
+  }
+
+  function applyDeform(mesh, deform, box = meshBounds(mesh)) {
     const P = mesh.positions;
     for (let i = 0; i < P.length; i += 3) {
       const q = deformPoint(deform, box, [P[i], P[i + 1], P[i + 2]]);
@@ -409,7 +573,7 @@
    */
   function buildMesh(s, model = null) {
     const mesh = buildRaw(s, model);
-    if (mesh && mesh.positions.length && deformActive(s)) applyDeform(mesh, s.deform);
+    if (mesh && mesh.positions.length && deformActive(s)) applyDeform(mesh, s.deform, cageBounds(s, mesh));
     return mesh;
   }
 
@@ -435,6 +599,10 @@
         return extrusionMesh(s.outline, s.depth);
       case 'mesh':
         return modelMesh(s, model);
+      case 'polygon':
+        return polygonMesh(s.outline);
+      case 'curved':
+        return curvedMesh(s);
       default:
         return null;
     }
@@ -742,5 +910,5 @@
     return lines.join('\n') + '\n';
   }
 
-  return { FACES, SHAPE_TYPES, MODEL_EXTENSIONS, CORNER_NAMES, buildMesh, deformActive, deformPoint, restCage, meshBounds, faceAspect, shapeFaceAspect, parseModel, toOBJ, triangulate, polygonArea, boxMesh, latheMesh };
+  return { FACES, SHAPE_TYPES, MODEL_EXTENSIONS, CORNER_NAMES, buildMesh, deformActive, deformPoint, restCage, meshBounds, faceAspect, shapeFaceAspect, parseModel, toOBJ, triangulate, polygonArea, boxMesh, latheMesh, bendOffset, quadMap, curvedQuad, curvedQuadOutline, undeformPoint, editPoints, editPointPatch };
 });

@@ -3,6 +3,8 @@ import * as THREE from 'three';
 import { MediaCache, buildShapes, buildSurfaces, disposeGroup, applyProjector, hexToVec3 } from '../shared/scene.js';
 import * as RS from '../shared/reshape.js';
 
+const GEO = globalThis.PMGeometry; // curved quads (surfaces with a bend point)
+
 const canvas = document.getElementById('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // pass colors through untouched
@@ -135,12 +137,14 @@ function editTarget() {
   const sid = state.settings.surfaceEdit;
   const su = sid && (editSurface && editSurface.id === sid ? editSurface : (state.surfaces || []).find((x) => x.id === sid));
   if (su) {
-    const n = su.outline.length;
+    // A curved quad is edited by its content corners and bend point (its outline follows them).
+    const n = su.bend ? 0 : su.outline.length;
     return {
       kind: 'surface',
       su,
-      points: [...su.outline, ...(su.corners || [])],
-      isCorner: (k) => k >= n,
+      points: su.bend ? [...su.corners, su.bend] : [...su.outline, ...(su.corners || [])],
+      isCorner: (k) => k >= n && !(su.bend && k === 4),
+      isBend: (k) => !!su.bend && k === 4,
       // Surface points are in the image before the warp: show them where the warp puts them.
       toScreen: (p) => (W.active(state.warp) ? W.evaluate(state.warp, p[0], p[1]) : p),
       fromScreen: (p) => (W.active(state.warp) ? unwarp(state.warp, p) : p),
@@ -184,15 +188,17 @@ function shapeCage() {
   return cageCache;
 }
 
-function showDeform(deform) {
+// patch: { deform } (corners), { outline } (polygon vertices) or { bend } (curved plane).
+function showDeform(patch) {
+  if (!patch) return;
   const id = state.settings.shapeEdit;
-  editDeform = { id, deform };
-  state = RS.withDeform(state, id, deform);
+  editDeform = { id, patch };
+  state = RS.withPatch(state, id, patch);
   rebuildSoon();
   const now = performance.now();
   if (now - liveSent > 60) {
     liveSent = now;
-    window.pm.call('reshapeShape', id, deform, { live: true });
+    RS.sendPatch(window.pm.call, id, patch, { live: true });
   }
 }
 
@@ -279,7 +285,8 @@ function drawWarpUi() {
     const [x, y] = t.toScreen(pt);
     if (!Number.isFinite(x)) return;
     const corner = t.isCorner(k);
-    g.fillStyle = k === selectedPoint ? '#ffffff' : corner ? '#ff922b' : t.kind === 'shape' ? '#ffc400' : '#00e5ff';
+    const bendDot = (t.isBend && t.isBend(k)) || (t.kind === 'shape' && t.cage.dots[k]?.kind === 'bend');
+    g.fillStyle = k === selectedPoint ? '#ffffff' : bendDot ? '#ff4fd8' : corner ? '#ff922b' : t.kind === 'shape' ? '#ffc400' : '#00e5ff';
     g.beginPath();
     if (corner) g.rect(x * Wc - 6, y * Hc - 6, 12, 12);
     else g.arc(x * Wc, y * Hc, k === selectedPoint ? 8 : 6, 0, Math.PI * 2);
@@ -296,13 +303,13 @@ function drawWarpUi() {
     g.fillStyle = 'rgba(0,0,0,0.6)';
     g.fillRect(10, 56, 500, 20);
     g.fillStyle = '#fff';
-    g.fillText(`Reshape ${t.cage.id}: drag a corner (${t.cage.dots[selectedPoint]?.name || ''} selected) or use the arrow keys`, 18, 28);
-    g.fillText('Shift = 10 px, Alt = 0.2 px, Tab = next point, R = reset point, Esc = done', 18, 46);
-    g.fillText('PageUp / PageDown = 5 mm away from / toward the projector', 18, 68);
+    g.fillText(`Reshape ${t.cage.id}: drag a ${t.cage.polygon ? 'vertex' : 'corner'} (${t.cage.dots[selectedPoint]?.name || ''} selected) or use the arrow keys`, 18, 28);
+    g.fillText(`Shift = 10 px, Alt = 0.2 px, Tab = next point, ${t.cage.polygon ? 'Ins/Del = add/remove vertex' : 'R = reset point'}, Esc = done`, 18, 46);
+    g.fillText(t.cage.polygon ? 'Vertices stay in the polygon\'s plane' : 'PageUp / PageDown = 5 mm away from / toward the projector', 18, 68);
     return;
   }
-  g.fillText(t.kind === 'warp' ? `Touch-up ${w.cols}x${w.rows}: drag a point, or click it and use the arrow keys` : `Surface ${t.su.id}: outline (round), content corners (square)`, 18, 28);
-  g.fillText(`Shift = 10 px, Alt = 0.2 px, Tab = next point,${t.kind === 'warp' ? ' R = reset,' : ''} Esc = done`, 18, 46);
+  g.fillText(t.kind === 'warp' ? `Touch-up ${w.cols}x${w.rows}: drag a point, or click it and use the arrow keys` : t.su.bend ? `Curved surface ${t.su.id}: corners (square), bend point (pink)` : `Surface ${t.su.id}: outline (round), content corners (square)`, 18, 28);
+  g.fillText(`Shift = 10 px, Alt = 0.2 px, Tab = next point,${t.kind === 'warp' ? ' R = reset,' : t.kind === 'surface' && !t.su.bend ? ' Ins/Del = add/remove point,' : ''} Esc = done`, 18, 46);
 }
 
 function nearestPoint(x, y) {
@@ -340,9 +347,21 @@ function movePoint(k, x, y, { absolute = false } = {}) {
     editWarp = w;
   } else {
     const su = JSON.parse(JSON.stringify(t.su));
-    const n = su.outline.length;
-    if (k < n) su.outline[k] = p;
-    else su.corners[k - n] = p;
+    if (su.bend) {
+      // Moving a corner drags the bend point along, so the curve keeps its shape.
+      if (k === 4) su.bend = p;
+      else {
+        const before = GEO.curvedQuad(su.corners, null)(0.5, 0.5);
+        su.corners[k] = p;
+        const after = GEO.curvedQuad(su.corners, null)(0.5, 0.5);
+        su.bend = [su.bend[0] + after[0] - before[0], su.bend[1] + after[1] - before[1]];
+      }
+      su.outline = GEO.curvedQuadOutline(su.corners, su.bend);
+    } else {
+      const n = su.outline.length;
+      if (k < n) su.outline[k] = p;
+      else su.corners[k - n] = p;
+    }
     editSurface = su;
   }
   drawWarpUi();
@@ -362,8 +381,8 @@ function rebuildSoon() {
 
 async function commitEdit() {
   if (editDeform) {
-    const { id, deform } = editDeform;
-    await window.pm.call('reshapeShape', id, deform);
+    const { id, patch } = editDeform;
+    await RS.sendPatch(window.pm.call, id, patch);
     editDeform = null;
   }
   if (editWarp) {
@@ -373,7 +392,7 @@ async function commitEdit() {
   }
   if (editSurface) {
     const su = editSurface;
-    await window.pm.call('patchSurface', su.id, { outline: su.outline, ...(su.corners ? { corners: su.corners } : {}) });
+    await window.pm.call('patchSurface', su.id, su.bend ? { corners: su.corners, bend: su.bend } : { outline: su.outline, ...(su.corners ? { corners: su.corners } : {}) });
     editSurface = null;
   }
 }
@@ -416,6 +435,27 @@ window.addEventListener('keydown', (e) => {
     }, 400);
     return;
   }
+  if (e.key === 'Insert' || e.key === '+' || e.key === 'Delete' || e.key === 'Backspace') {
+    const add = e.key === 'Insert' || e.key === '+';
+    e.preventDefault();
+    if (t.kind === 'shape') {
+      showDeform(add ? RS.insertVertex(t.cage, selectedPoint) : RS.removeVertex(t.cage, selectedPoint));
+      commitEdit();
+    } else if (t.kind === 'surface' && !t.su.bend && selectedPoint < t.su.outline.length) {
+      const o = t.su.outline.map((p) => p.slice());
+      if (add) {
+        const a = o[selectedPoint];
+        const b = o[(selectedPoint + 1) % o.length];
+        o.splice(selectedPoint + 1, 0, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+        selectedPoint++;
+      } else if (o.length > 3) o.splice(selectedPoint, 1);
+      else return;
+      editSurface = { ...JSON.parse(JSON.stringify(t.su)), outline: o };
+      rebuildSoon();
+      commitEdit();
+    }
+    return drawWarpUi();
+  }
   if (t.kind === 'warp' && (e.key === 'r' || e.key === 'R')) {
     const w = shownWarp();
     return window.pm.call('setWarp', { ...W.identity(w.cols, w.rows) });
@@ -443,7 +483,7 @@ window.pm.onState((s) => {
     editWarp = null;
     editSurface = null;
     editDeform = null;
-  } else if (editDeform && s.settings.shapeEdit === editDeform.id) state = RS.withDeform(s, editDeform.id, editDeform.deform);
+  } else if (editDeform && s.settings.shapeEdit === editDeform.id) state = RS.withPatch(s, editDeform.id, editDeform.patch);
   const t = editTarget();
   if (t && selectedPoint >= t.points.length) selectedPoint = 0;
   drawWarpUi();

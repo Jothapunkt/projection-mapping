@@ -58,6 +58,8 @@
           <option value="wedge">Wedge (ramp)</option>
           <option value="lathe">Lathe (vase, bowl, bottle)</option>
           <option value="extrusion">Extruded outline</option>
+          <option value="polygon">Polygon (flat, any outline)</option>
+          <option value="curved">Curved plane (one bend point)</option>
           <option value="mesh">3D model (OBJ / STL / PLY / GLB)</option>
         </select>
       </div>
@@ -98,7 +100,12 @@
       <div id="inspector"><p class="muted">Select or add a shape.</p></div>
     </section>
     <section>
-      <h2>Projector-space surfaces</h2>
+      <h2>2D surfaces (projector space)</h2>
+      <div class="row" title="Drawn straight on the projector image: no 3D model or projector pose needed. Drag the points on the projector.">
+        <button id="addQuad">+ Plane</button>
+        <button id="addPoly">+ Polygon</button>
+        <button id="addCurved">+ Curved</button>
+      </div>
       <div id="surfaceList"></div>
     </section>
     <section>

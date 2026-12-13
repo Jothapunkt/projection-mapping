@@ -33,6 +33,11 @@
       summary: 'One Gray-code scan builds the 3D model in code: webcam and projector poses from the scan itself, then floor, walls and objects are segmented and each object gets a fitted box or cylinder. The agent only names the objects and approves; a few minutes. Simple shapes only.',
     },
     {
+      id: 'simple-2d',
+      label: 'Simple 2D (planes, polygons, curves)',
+      summary: 'The agent picks the faces that suit projection best (flat or gently curved, large, light, facing the projector) and draws a plane, curved plane or polygon on each, straight in projector pixels, judged by eye on the webcam. Everything else stays black. No 3D model, no projector pose; minutes. Not for effects that need depth.',
+    },
+    {
       id: 'projector-space',
       label: 'Projector space (2D, fast)',
       summary: 'One Gray-code scan, then the surfaces are found in the camera image and carried over to projector pixels: a pixel-exact outline per surface, content mapped onto it. No 3D model, no pose solving; about a minute. Not for effects that need depth (shadows, parallax).',

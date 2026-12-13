@@ -83,6 +83,15 @@ function landmarkPoints(state) {
         out.push({ name: `${s.id}:front-${i}`, shape: s.id, world: toWorld(s, { x, y, z: s.depth / 2 }) });
         out.push({ name: `${s.id}:back-${i}`, shape: s.id, world: toWorld(s, { x, y, z: -s.depth / 2 }) });
       });
+    } else if (s.type === 'polygon') {
+      // Vertices: "<id>:v<i>" (i = index in the outline).
+      s.outline.forEach(([x, y], i) => out.push({ name: `${s.id}:v${i}`, shape: s.id, world: toWorld(s, { x, y, z: 0 }) }));
+    } else if (s.type === 'curved') {
+      // The four corners (the bend leaves them in place) and the bent middle: "<id>:bend".
+      for (const y of [1, -1]) for (const x of [-1, 1]) {
+        out.push({ name: `${s.id}:${y > 0 ? 'top' : 'bottom'}-${x > 0 ? 'right' : 'left'}`, shape: s.id, world: toWorld(s, { x: (x * s.size.x) / 2, y: (y * s.size.y) / 2, z: 0 }) });
+      }
+      out.push({ name: `${s.id}:bend`, shape: s.id, world: toWorld(s, s.bend) });
     } else if (s.type === 'mesh') {
       // Extreme vertices along the shape's own axes: "<id>:<min|max>-<x|y|z>".
       const m = MC.shapeMesh(s);

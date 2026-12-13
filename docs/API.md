@@ -7,7 +7,9 @@ started with `--token`, send `Authorization: Bearer <token>` or `?token=<token>`
 ## Mapping mode
 
 How the scene is mapped: `max-effort` (full 3D model, default), `fast-agent` (the 3D workflow with a
-time and round budget), `projector-space` (2D surfaces from a scan, see "Projector-space surfaces") or
+time and round budget), `anchor`, `automap`, `simple-2d` (planes, curved planes and polygons drawn on
+the faces that suit projection, see "Drawing 2D surfaces"), `projector-space` (2D surfaces from a scan,
+see "Projector-space surfaces") or
 `manual` (corner pin / mesh warp by hand, see "Touch-up"). Stored in the scene as `mapping: { mode, budget: { minutes, rounds } }`,
 so it is saved with workspaces. Agents read it before a run and follow AGENTS.md, "Mode: <id>".
 
@@ -58,8 +60,11 @@ new object afterwards like `/api/fit`.
 
 2D regions of the projector image with their own content, drawn over the 3D shapes (and under the
 touch-up warp). Stored as `surfaces: [{ id, name, visible, outline: [[x, y], ...], corners?:
-[TL, TR, BR, BL], face: {face content}, mask?, source? }]`, coordinates 0..1 across and down the
-output. `corners` place the content (homography); without them it fills the outline's bounding box.
+[TL, TR, BR, BL], bend?: [x, y], face: {face content}, mask?, source? }]`, coordinates 0..1 across
+and down the output. `corners` place the content (homography); without them it fills the outline's
+bounding box. `bend` (needs `corners`) makes a curved plane: where the middle of the content goes; the
+edges bow through it (a sideways bend bows the left and right edges, an up/down bend the top and
+bottom ones) and the outline is computed from the corners and the bend (`bend: null` flattens it).
 Parts of the outline outside the corners repeat the content, dimmed. `source` is how the surface was
 found (camera centroid, bbox in camera pixels, area %, `planarRmsPx`). `settings.surfaceEdit` (a surface
 id) shows its outline and corners on the projector for dragging.
@@ -76,6 +81,18 @@ id) shows its outline and corners on the projector for dragging.
 | POST | `/api/surfaces/merge` | `{ ids: [first, ...] }` | the first takes the union; the others are removed (one undo step) |
 
 Detection, merging and `at` use the last scan and detection of this app session.
+
+### Drawing 2D surfaces
+
+For mode `simple-2d` (and anywhere else): draw planes, curved planes and polygons by hand.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/api/surfaces/draw` | `{ id?, kind: "quad" \| "curved" \| "polygon", points: [[x, y], ...], bend?: [x, y], units: "px" (projector pixels, default) \| "uv" (0..1) \| "camera" (webcam pixels through the last scan, with `imageWidth`), name?, face?, mask? }` | the surface. quad / curved: 4 points TL, TR, BR, BL (outline = content corners); curved without `bend` starts flat |
+| POST | `/api/surfaces/:id/move` | `{ moves: [{ point: 3 \| "p3" (outline) \| "tl" \| "tr" \| "br" \| "bl" (corners) \| "bend" \| "all", dx, dy (projector px) \| x, y (projector px, absolute) }] }` | the surface; one undo step. Moving a plane's corner moves the outline point on it; a curved surface's bend follows its corners |
+
+On the projector (`settings.surfaceEdit`): round points = outline, squares = content corners, pink =
+bend point; Insert / Delete add and remove an outline point after / at the selected one.
 
 ## Touch-up (output warp)
 
@@ -117,6 +134,13 @@ follows a drag live; one drag is one undo step. Not saved with the workspace (th
 | POST | `/api/shapes/:id/reshape` | `{ edit?: bool, moves?: [{ corner, dx, dy, dz }` (meters, shape axes) `\| { corner, px, py }` (projector pixels, depth kept) `\| { corner, x, y, z }` (world position) `\| { corner, reset: true }], reset?: true, deform?: {...} \| null }`; `corner` = index, name, part of a name (`top` = 4 corners) or `all` | the cage; one undo step |
 
 `PATCH /api/shapes/:id` with `{ deform: {...} }` or `{ deform: null }` works too.
+
+Polygons and curved planes have edit points besides the corners: a polygon's vertices `v0, v1, ...`
+(shown instead of the corners; a drag or a `px`/`py` move keeps them in the polygon's plane; Insert /
+Delete add or remove one) and a curved plane's `bend` point (pink, with its 4 corners). The cage then
+also has `points: [{ name, kind: "vertex" | "bend", local, world, projector }]` (local = the stored
+value before the reshape), and `moves` take these names as `corner`; they change `outline` / `bend`
+instead of `deform`.
 
 ## Scene
 

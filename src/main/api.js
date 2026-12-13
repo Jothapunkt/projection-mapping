@@ -261,6 +261,91 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('GET', '/api/surfaces/image', (req, p, q) => png(cal.surfacePicture({ maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0 })));
   route('POST', '/api/surfaces/at', async (req) => cal.surfaceAt(await readJson(req)));
   route('POST', '/api/surfaces/merge', async (req) => cal.mergeSurfaces(await readJson(req)));
+  // Draw 2D surfaces by hand (mode simple-2d): planes, polygons and curved planes in projector
+  // pixels, image fractions or webcam pixels (through the last scan). See docs/API.md, "Drawing 2D surfaces".
+  const GEO = require('../shared/geometry');
+  const outputSize = () => services.outputSize().catch(() => ({ width: 1920, height: 1080 }));
+  async function toImage(points, units, body) {
+    if (units === 'uv') return points.map(([x, y]) => [x, y]);
+    if (units === 'camera') {
+      const r = cal.scanLookup({ points: points.map(([x, y]) => ({ x, y })), imageWidth: body.imageWidth, imageHeight: body.imageHeight });
+      return r.points.map((q) => {
+        if (!q.projector) throw httpError(422, `Webcam pixel ${q.x},${q.y} was not decoded in the scan: pick a point on a lit surface, or use projector pixels`);
+        return [q.projector.u, q.projector.v];
+      });
+    }
+    const { width, height } = await outputSize();
+    return points.map(([x, y]) => [x / width, y / height]);
+  }
+  const pointArg = (p) => (Array.isArray(p) ? [Number(p[0]), Number(p[1])] : [Number(p.x), Number(p.y)]);
+  route('POST', '/api/surfaces/draw', async (req) => {
+    const b = await readJson(req);
+    const kind = b.kind || (b.bend ? 'curved' : (b.points || []).length === 4 ? 'quad' : 'polygon');
+    if (!['quad', 'polygon', 'curved'].includes(kind)) throw httpError(400, 'kind must be quad, polygon or curved');
+    const units = b.units || 'px';
+    const pts = await toImage((b.points || []).map(pointArg), units, b);
+    if (pts.length < 3 || ((kind === 'quad' || kind === 'curved') && pts.length !== 4)) throw httpError(400, `${kind} needs ${kind === 'polygon' ? 'at least 3' : '4'} points (top-left, top-right, bottom-right, bottom-left for a quad)`);
+    const su = { outline: pts };
+    if (b.id) su.id = String(b.id);
+    if (b.name) su.name = String(b.name);
+    if (b.face) su.face = b.face;
+    if (b.mask) su.mask = true;
+    if (kind !== 'polygon') su.corners = pts;
+    if (kind === 'curved') su.bend = b.bend ? (await toImage([pointArg(b.bend)], units, b))[0] : GEO.quadMap(pts)(0.5, 0.5);
+    if (b.id && store.get().surfaces.some((x) => x.id === b.id)) throw httpError(409, `Surface "${b.id}" already exists`);
+    const list = store.addSurfaces([su]);
+    return list[list.length - 1];
+  });
+  // Move a surface's points: [{ point: 3 | "p3" (outline) | "tl" "tr" "br" "bl" (content corners) |
+  // "bend", dx, dy (projector px) | x, y (projector px, absolute) }]. A curved surface's bend point
+  // follows its corners.
+  route('POST', '/api/surfaces/:id/move', async (req, p) => {
+    const b = await readJson(req);
+    const su = store.getSurface(p.id);
+    const { width, height } = await outputSize();
+    const out = { outline: su.outline.map((q) => q.slice()), corners: su.corners ? su.corners.map((q) => q.slice()) : null, bend: su.bend ? su.bend.slice() : null };
+    const CORNERS = { tl: 0, tr: 1, br: 2, bl: 3 };
+    for (const m of [].concat(b.moves || [])) {
+      const name = String(m.point ?? '');
+      const target = (cur) => [m.x !== undefined ? Number(m.x) / width : cur[0] + (Number(m.dx) || 0) / width, m.y !== undefined ? Number(m.y) / height : cur[1] + (Number(m.dy) || 0) / height];
+      if (name === 'bend') {
+        if (!out.corners) throw httpError(400, `Surface "${p.id}" has no content corners to bend`);
+        out.bend = target(out.bend || GEO.quadMap(out.corners)(0.5, 0.5));
+      } else if (name in CORNERS || name === 'all') {
+        if (!out.corners && name !== 'all') throw httpError(400, `Surface "${p.id}" has no content corners (use outline points p0, p1, ...)`);
+        if (name === 'all') {
+          // The whole surface: every point by dx, dy.
+          const d = [(Number(m.dx) || 0) / width, (Number(m.dy) || 0) / height];
+          const sh = (q) => [q[0] + d[0], q[1] + d[1]];
+          out.outline = out.outline.map(sh);
+          if (out.corners) out.corners = out.corners.map(sh);
+          if (out.bend) out.bend = sh(out.bend);
+          continue;
+        }
+        const k = CORNERS[name];
+        const before = out.bend ? GEO.quadMap(out.corners)(0.5, 0.5) : null;
+        const was = out.corners[k];
+        out.corners[k] = target(was);
+        if (out.bend) {
+          const after = GEO.quadMap(out.corners)(0.5, 0.5);
+          out.bend = [out.bend[0] + after[0] - before[0], out.bend[1] + after[1] - before[1]];
+        } else if (!b.cornersOnly) {
+          // A plane's outline is its corners: move the matching outline point with it.
+          const i = out.outline.findIndex((q) => Math.abs(q[0] - was[0]) < 1e-6 && Math.abs(q[1] - was[1]) < 1e-6);
+          if (i >= 0) out.outline[i] = out.corners[k];
+        }
+      } else {
+        const i = Number(/^p?(\d+)$/.exec(name)?.[1] ?? NaN);
+        if (!(i >= 0 && i < out.outline.length)) throw httpError(400, `Unknown point "${name}": use p0..p${out.outline.length - 1}, tl, tr, br, bl, bend or all`);
+        if (su.bend) throw httpError(400, `Surface "${p.id}" is curved: move its corners (tl, tr, br, bl) and bend instead of outline points`);
+        out.outline[i] = target(out.outline[i]);
+      }
+    }
+    const patch = { outline: out.outline };
+    if (out.corners) patch.corners = out.corners;
+    if (out.bend) patch.bend = out.bend;
+    return store.patchSurface(p.id, patch);
+  });
   route('GET', '/api/surfaces/:id', (req, p) => store.getSurface(p.id));
   route('PATCH', '/api/surfaces/:id', async (req, p) => store.patchSurface(p.id, await readJson(req)));
   route('DELETE', '/api/surfaces/:id', (req, p) => store.removeSurfaces([p.id]));
@@ -330,7 +415,15 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     const b = await readJson(req);
     if (b.edit !== undefined) store.patchSettings({ shapeEdit: b.edit ? p.id : null, ...(b.edit ? { warpEdit: false, surfaceEdit: null } : {}) });
     if (b.reset) store.reshapeShape(p.id, null);
-    else if (b.moves) store.reshapeShape(p.id, RS.moveCorners(store.get(), p.id, b.moves, await services.outputSize().catch(() => null)));
+    else if (b.moves) {
+      // Corner moves reshape; polygon vertex ("v2") and bend point moves change the shape itself.
+      const size = await services.outputSize().catch(() => null);
+      const moves = [].concat(b.moves);
+      const pointMoves = moves.filter(RS.isPointMove);
+      const cornerMoves = moves.filter((m) => !RS.isPointMove(m));
+      if (cornerMoves.length) store.reshapeShape(p.id, RS.moveCorners(store.get(), p.id, cornerMoves, size));
+      if (pointMoves.length) store.patchShape(p.id, RS.movePoints(store.get(), p.id, pointMoves, size));
+    }
     else if (b.deform !== undefined) store.reshapeShape(p.id, b.deform);
     return cage(p.id);
   });
