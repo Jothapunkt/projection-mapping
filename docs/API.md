@@ -583,7 +583,8 @@ with `resolution` pixels on its long side, so faces of any shape get an undistor
 - `GET /api/html/:id` reports the page size actually used. Widgets: clock, starfield, aquarium,
   lavalamp, ticker, fireworks; Christmas: advent (one more candle each Advent Sunday, the 4th on the
   Sunday before Dec 25, all four through Jan 6), snowflakes, countdown, fireplace, tree, fairylights,
-  greeting.
+  lightframe (bulbs all around the face's edge), lightstrip and icicles (fill a long, thin face along
+  its longer side; `edge` picks another side), greeting.
 - Every option can also change live without a reload: `POST /api/html/:id/message` with
   `{ "options": { ... } }` (not saved in the source).
 

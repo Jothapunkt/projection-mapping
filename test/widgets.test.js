@@ -41,7 +41,7 @@ test('Advent candles: one more each Sunday, all four through Epiphany', () => {
 
 test('every widget has a script that defines it, and valid defaults', () => {
   const dir = path.join(__dirname, '..', 'src', 'widgets');
-  assert.ok(W.WIDGETS.length >= 13);
+  assert.ok(W.WIDGETS.length >= 16);
   for (const w of W.WIDGETS) {
     const js = fs.readFileSync(path.join(dir, `${w.id}.js`), 'utf8');
     assert.match(js, new RegExp(`PMWidget\\.define\\('${w.id}'`), w.id);
@@ -50,7 +50,7 @@ test('every widget has a script that defines it, and valid defaults', () => {
     assert.deepStrictEqual(W.options(w.id, {}), defaults);
   }
   for (const id of ['clock', 'advent', 'snowflakes']) assert.ok(W.get(id));
-  assert.strictEqual(W.WIDGETS.filter((w) => w.category === 'christmas').length, 7);
+  assert.strictEqual(W.WIDGETS.filter((w) => w.category === 'christmas').length, 10);
 });
 
 test('options are coerced and checked', () => {
