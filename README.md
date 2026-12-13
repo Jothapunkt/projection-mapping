@@ -251,7 +251,8 @@ A wide page can wrap around an object with face regions (`region=x,y,w,h`). Deta
 
 **Prebuilt widgets** are ready-made animated pages that size themselves to the face: clock, advent
 candles (lit by date), falling snowflakes, Christmas countdown, fireplace, Christmas tree, fairy
-lights, greeting, starfield, aquarium, lava lamp, scrolling text and fireworks. Pick "Prebuilt widget"
+lights (hanging arcs, a frame around the face, or a strip for long thin faces), icicles, greeting,
+starfield, aquarium, lava lamp, scrolling text and fireworks. Pick "Prebuilt widget"
 as a face's content in the config window, or:
 
 ```sh
