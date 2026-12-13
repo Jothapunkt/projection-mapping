@@ -8,11 +8,12 @@
 //   grabFrame({ maxWidth }) -> Promise<{ width, height, data }>   raw RGBA webcam frame
 //   webcamSize() -> Promise<{ width, height }>
 //   lockExposure(bool) -> Promise                          optional, best effort
+//   setExposure(factor, camera) -> Promise<{ factor }>     optional: raise exposure/gain (1 = back)
 // }
 
 const D = require('./dots');
 const { calibrate, findDots, snapLandmarks } = require('./solve');
-const { landmarkPoints, projectLandmarks } = require('./model');
+const { landmarkPoints, projectLandmarks, raycast } = require('./model');
 const { drawOverlay, drawModel } = require('./overlay');
 const X = require('./reconstruct');
 const G3 = require('../../shared/geometry');
@@ -28,6 +29,49 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function quality(rms) {
   if (rms === null || rms === undefined) return 'failed';
   return rms <= 1.5 ? 'good' : rms <= 4 ? 'ok' : 'poor';
+}
+
+/** Shape id hit by the projector ray through output pixel (x, y), with the current projector pose. */
+function shapeAtDot(state, proj, d) {
+  const ray = M.pixelRay(proj, d.x, d.y);
+  const hit = raycast(state, ray.origin, ray.dir, { floor: false });
+  return hit && hit.shape ? hit.shape : null;
+}
+
+/** Ids of the shapes in `focus` (true = every visible shape; or a list of shape / group ids). */
+function focusShapes(state, focus) {
+  if (focus === true || focus === 'shapes' || focus === 'all') return null;
+  const want = new Set([].concat(focus).flatMap((f) => String(f).split(',')).map((x) => x.trim()).filter(Boolean));
+  const ids = new Set();
+  for (const s of state.shapes) if (want.has(s.id) || (s.group && want.has(s.group))) ids.add(s.id);
+  const unknown = [...want].filter((w) => !state.shapes.some((s) => s.id === w || s.group === w));
+  if (unknown.length) throw httpError(400, `Unknown shape or group: ${unknown.join(', ')}`);
+  return ids;
+}
+
+/**
+ * Dot layout that concentrates the dots on the modeled shapes (as the current projector pose sees
+ * them): a denser grid on the shapes, plus the normal grid everywhere else so the wall and floor
+ * still take part. focus: true (all visible shapes) or shape / group ids.
+ */
+function focusLayout(state, cfg, width, height, focus) {
+  const only = focusShapes(state, focus);
+  const proj = M.prepared({ ...state.projector, width, height });
+  const on = (d) => {
+    const id = shapeAtDot(state, proj, d);
+    return !!id && (!only || only.has(id));
+  };
+  const base = D.dotLayout(cfg, width, height);
+  const baseOn = base.dots.filter(on).length;
+  if (!baseOn) throw httpError(422, 'With the current projector pose no dot lands on the focused shapes. Check the projector pose (pm projector) or calibrate without --focus first.');
+  // Aim for about as many dots on the shapes as the whole grid has (at most 4x denser, 120 columns).
+  const factor = Math.max(1, Math.min(4, Math.sqrt((0.8 * base.dots.length) / baseOn), 120 / base.cols));
+  const dense = D.dotLayout({ ...cfg, cols: Math.round(base.cols * factor), rows: Math.round(base.rows * factor) }, width, height);
+  const denseOn = dense.dots.filter(on);
+  const far = (d) => denseOn.every((q) => Math.hypot(q.x - d.x, q.y - d.y) > 0.75 * dense.dx);
+  const off = base.dots.filter((d) => !on(d) && far(d));
+  const dots = [...denseOn, ...off].map((d, i) => ({ ...d, id: i }));
+  return { ...dense, dots, focus: { shapes: only ? [...only] : 'all', onShapes: denseOn.length, elsewhere: off.length, density: Math.round(factor * 100) / 100 } };
 }
 
 function createCalibrator(store, io) {
@@ -86,8 +130,47 @@ function createCalibrator(store, io) {
   }
 
   /**
+   * Dark surfaces (a black board) reflect little light, so their dots are often lost in the noise.
+   * After the normal capture, the dots that land on modeled shapes (current projector pose) but were
+   * decoded by no camera are projected again on their own, with the camera's exposure raised (where
+   * the camera allows it) and more frames averaged. calibrate() merges them as frames.passes.
+   * Returns a summary, or null when no second pass was needed.
+   */
+  async function boostDark(state, layout, cams, framesByCam, opts) {
+    const proj = M.prepared({ ...state.projector, width: layout.width, height: layout.height });
+    const onShape = layout.dots.filter((d) => shapeAtDot(state, proj, d));
+    if (!onShape.length) return null;
+    const decoded = new Set();
+    for (const c of cams) {
+      const f = framesByCam[c];
+      if (!f || !f.all) continue;
+      for (const b of findDots(f, layout, opts).blobs) if (b.id >= 0) decoded.add(b.id);
+    }
+    const missing = onShape.filter((d) => !decoded.has(d.id));
+    if (missing.length < 6 || missing.length < 0.15 * onShape.length) return null;
+    const sub = D.subsetLayout(layout, missing.map((d) => d.id));
+    const factor = Math.max(1, Number(opts.boostGain) || 4);
+    const exposure = {};
+    for (const c of cams) {
+      if (!io.setExposure) break;
+      const r = await io.setExposure(factor, c).catch(() => null);
+      if (r && r.factor > 1) exposure[c] = Math.round(r.factor * 100) / 100;
+    }
+    const average = Math.max(4, (opts.average || 1) * 4);
+    let pass;
+    try {
+      pass = await captureSequence(sub, cams, { settleMs: Math.round(opts.settleMs * (Object.keys(exposure).length ? 1.5 : 1)), average, maxWidth: opts.maxWidth });
+    } finally {
+      for (const c of Object.keys(exposure)) await io.setExposure(1, c).catch(() => {});
+    }
+    for (const [c, frames] of Object.entries(pass.frames)) if (framesByCam[c]) (framesByCam[c].passes ||= []).push({ layout: sub, frames, minLit: 2 });
+    return { dots: missing.length, onShapes: onShape.length, average, exposure };
+  }
+
+  /**
    * opts: { apply (default true), dots: {cols, rows, size, color, background}, settleMs, average,
-   *         floor, fix: ['fov','lensShift',...], snap (px | false), maxWidth }
+   *         floor, fix: ['fov','lensShift',...], snap (px | false), maxWidth,
+   *         focus (true | shape/group ids: denser dots on those shapes), boost (default true), boostGain }
    */
   async function run(opts = {}) {
     if (running) throw httpError(409, 'A calibration is already running');
@@ -104,11 +187,15 @@ function createCalibrator(store, io) {
     const cal = state.calibration;
     let captured;
     let layout;
+    let boost = null;
     try {
       const size = await io.outputSize();
-      layout = D.dotLayout({ ...cal.dots, ...(opts.dots || {}) }, size.width, size.height);
+      const cfg = { ...cal.dots, ...(opts.dots || {}) };
+      layout = opts.focus ? focusLayout(state, cfg, size.width, size.height, opts.focus) : D.dotLayout(cfg, size.width, size.height);
       if (io.lockExposure) await io.lockExposure(true).catch(() => {});
-      captured = await captureSequence(layout, cams, { settleMs: opts.settleMs ?? cal.settleMs, average: opts.average, maxWidth: opts.maxWidth });
+      const settleMs = opts.settleMs ?? cal.settleMs;
+      captured = await captureSequence(layout, cams, { settleMs, average: opts.average, maxWidth: opts.maxWidth });
+      if (opts.boost !== false) boost = await boostDark(state, layout, cams, captured.frames, { ...opts, settleMs, size });
     } finally {
       await io.showPattern(null).catch(() => {});
       if (io.lockExposure) await io.lockExposure(false).catch(() => {});
@@ -141,6 +228,8 @@ function createCalibrator(store, io) {
     if (state.warp && state.warp.enabled && require('../../shared/warp').active(state.warp)) {
       summary.warnings.push('An output warp (touch-up) is active. Calibrations measure the unwarped projector, so after applying this the warp corrects twice: reset it (pm warp reset) and touch up again if needed.');
     }
+    if (layout.focus) summary.focus = layout.focus;
+    if (boost) summary.boost = boost;
     for (const id of skipped) summary.warnings.push(`Camera "${id}" skipped: it needs 6 landmarks first ("pm landmarks set ... --camera ${id}").`);
     for (const [id, msg] of Object.entries(captured.failed)) summary.warnings.push(`Camera "${id}" could not be read: ${msg}`);
     const apply = opts.apply !== false;
@@ -184,6 +273,35 @@ function createCalibrator(store, io) {
     return o ? { x: o.u * frame.width, y: o.v * frame.height } : undefined;
   }
 
+  /**
+   * Webcam pixel coordinates sent by a caller are in the camera's full frame (what pm webcam saves
+   * without --max-width, and the labels of pm landmarks overlay --grid), unless body.imageWidth says
+   * they were read off an image of another width. Returns { f (multiply to get pixels of an image
+   * targetWidth wide), image: { width, height, assumed } } and rejects points outside that image, so
+   * a wrong scale fails loudly instead of silently giving wrong positions.
+   * frame: the full frame size if known (else the target is taken as the full frame).
+   */
+  function pixelScale(body, frame, targetWidth, targetHeight, pts = []) {
+    const full = frame || { width: targetWidth, height: targetHeight };
+    const W = Number(body.imageWidth) || full.width;
+    const H = Number(body.imageHeight) || Math.round((W * full.height) / full.width);
+    const image = { width: W, height: H, assumed: !body.imageWidth };
+    const tol = 0.02;
+    const bad = pts.find((p) => p && (p.x < -tol * W || p.y < -tol * H || p.x > W * (1 + tol) || p.y > H * (1 + tol)));
+    if (bad) {
+      throw httpError(400, `Pixel ${bad.x},${bad.y} is outside the ${W}x${H} image the coordinates are read in (${image.assumed ? 'default: the full webcam frame' : 'from imageWidth'}). If you read it off another image, pass its width (--image-width W, or --image-width <the image file>).`);
+    }
+    return { f: targetWidth / W, image };
+  }
+
+  async function frameSize(camera) {
+    try {
+      return await io.webcamSize(camera || 'main');
+    } catch {
+      return null;
+    }
+  }
+
   function toPixels(landmarks, frame) {
     return landmarks.map((l) => ({ point: l.point, x: l.u * frame.width, y: l.v * frame.height }));
   }
@@ -225,6 +343,7 @@ function createCalibrator(store, io) {
       if (!W) W = s.width;
       if (!H) H = Math.round((W * s.height) / s.width);
     }
+    if (needPx) pixelScale({ imageWidth: W, imageHeight: H }, null, W, H, list.filter((l) => l && l.u === undefined));
     const parsed = list.map((l) => {
       if (!l || typeof l.point !== 'string') throw httpError(400, 'Each landmark needs a "point" name (see GET /api/calibration/points)');
       if (!names.has(l.point)) throw httpError(400, `Unknown point "${l.point}". GET /api/calibration/points lists them.`);
@@ -395,6 +514,9 @@ function createCalibrator(store, io) {
     }
     scan = G.decodeScan(captured, plan, size.width, size.height, { minContrast: opts.minContrast ?? 0.15 });
     scan.camera = camera;
+    // The scan is decoded at a reduced width (maxWidth); pixel coordinates in and out of the API are
+    // full-frame pixels, so remember the full frame size.
+    scan.frame = (await frameSize(camera)) || { width: scan.width, height: scan.height };
     let valid = 0;
     for (let i = 0; i < scan.px.length; i++) if (!Number.isNaN(scan.px[i]) && !Number.isNaN(scan.py[i])) valid++;
     scan.white = captured.white;
@@ -405,6 +527,8 @@ function createCalibrator(store, io) {
       ok: true,
       frames: plan.frames.length,
       webcam: { width: scan.width, height: scan.height },
+      // Pixel coordinates for lookup, surfaces and scanmesh: this frame (unless imageWidth is given).
+      frame: scan.frame,
       projector: { width: size.width, height: size.height },
       decodedPixels: valid,
       decodedFraction,
@@ -425,13 +549,14 @@ function createCalibrator(store, io) {
    */
   function scanLookup(body = {}) {
     if (!scan) throw httpError(404, 'No scan yet. Run POST /api/scan (pm scan) first.');
-    const f = body.imageWidth ? scan.width / Number(body.imageWidth) : 1;
+    const { f, image } = pixelScale(body, scan.frame, scan.width, scan.height, body.points || []);
     const r1 = (x) => Math.round(x * 10) / 10;
     const r4 = (x) => Math.round(x * 1e4) / 1e4;
-    return (body.points || []).map((p) => {
-      const hit = G.lookup(scan, p.x * f, p.y * f, body.radius ?? 2);
+    const points = (body.points || []).map((p) => {
+      const hit = G.lookup(scan, p.x * f, p.y * f, (body.radius ?? 2) * Math.max(1, f));
       return { ...p, projector: hit ? { x: r1(hit.x), y: r1(hit.y), u: r4(hit.u), v: r4(hit.v), samples: hit.samples, precisionPx: hit.precisionPx } : null };
     });
+    return { image, points };
   }
 
   function scanPicture({ maxWidth = 0 } = {}) {
@@ -447,6 +572,12 @@ function createCalibrator(store, io) {
   let regionCount = 0;
   const regionOf = (su) => (surfaceSeg && su && su.source && surfaceSeg.regions.get(su.source.region)) || null;
 
+  // Scan pixels -> full-frame pixels (for what we report).
+  const toFrame = (arr) => {
+    const k = scan.frame ? scan.frame.width / scan.width : 1;
+    return arr.map((x) => Math.round(x * k));
+  };
+
   function toSurface(r, extra = {}) {
     const key = `r${++regionCount}`;
     if (surfaceSeg) surfaceSeg.regions.set(key, r);
@@ -457,7 +588,7 @@ function createCalibrator(store, io) {
       ...extra,
       outline: r.outline.map(uv),
       ...(r.corners ? { corners: r.corners.map(uv) } : {}),
-      source: { region: key, camera: scan.camera, centroid: r.camera.centroid, bbox: r.camera.bbox, areaPct: r.camera.areaPct, planarRmsPx: r.planarRmsPx },
+      source: { region: key, camera: scan.camera, centroid: toFrame(r.camera.centroid), bbox: toFrame(r.camera.bbox), areaPct: r.camera.areaPct, planarRmsPx: r.planarRmsPx },
     };
   }
 
@@ -499,7 +630,7 @@ function createCalibrator(store, io) {
   /** New surface from a polygon in the camera image. body: { id, polygon: [[x, y], ...], imageWidth } */
   function surfaceFromPolygon(body = {}) {
     if (!scan) throw httpError(404, 'No scan yet. Run POST /api/scan (pm scan) first.');
-    const f = body.imageWidth ? scan.width / Number(body.imageWidth) : 1;
+    const { f } = pixelScale(body, scan.frame, scan.width, scan.height, (body.polygon || []).map((p) => ({ x: p[0], y: p[1] })));
     const poly = (body.polygon || []).map((p) => [p[0] * f, p[1] * f]);
     if (poly.length < 3) throw httpError(400, 'polygon needs at least 3 points [[x, y], ...] in camera pixels');
     if (!surfaceSeg) surfaceSeg = { grid: SF.segment(scan, { maxSurfaces: 0 }).grid, regions: new Map() };
@@ -513,7 +644,7 @@ function createCalibrator(store, io) {
   /** Detected surface under a camera pixel. body: { x, y, imageWidth } */
   function surfaceAt(body = {}) {
     const seg = needSeg();
-    const f = body.imageWidth ? scan.width / Number(body.imageWidth) : 1;
+    const { f } = pixelScale(body, scan.frame, scan.width, scan.height, [body]);
     const gx = Math.floor((body.x * f) / seg.grid.step);
     const gy = Math.floor((body.y * f) / seg.grid.step);
     const cell = gy * seg.grid.gw + gx;
@@ -633,8 +764,9 @@ function createCalibrator(store, io) {
     const state = store.get();
     let idx;
     if (body.crop) {
-      const f = body.imageWidth ? c.width / Number(body.imageWidth) : 1;
       const r = body.crop;
+      const frame = scan && scan.width === c.width ? scan.frame : null;
+      const { f } = pixelScale(body, frame, c.width, c.height, [{ x: r.x, y: r.y }, { x: r.x + r.width, y: r.y + r.height }]);
       idx = X.pointsInRect(c, { x: r.x * f, y: r.y * f, width: r.width * f, height: r.height * f });
     } else if (body.shape) {
       store.getShape(body.shape);
@@ -1033,6 +1165,7 @@ function createCalibrator(store, io) {
     const size = target === 'projector' ? await io.outputSize() : await io.webcamSize(camId);
     const W = Number(body.imageWidth) || size.width;
     const H = Number(body.imageHeight) || (body.imageWidth ? Math.round((W * size.height) / size.width) : size.height);
+    if (target === 'webcam') pixelScale({ imageWidth: W, imageHeight: H }, null, W, H, (body.points || []).filter((p) => p.u === undefined));
     const P3 = [];
     const P2 = [];
     for (const p of body.points || []) {
@@ -1144,4 +1277,4 @@ function createCalibrator(store, io) {
   };
 }
 
-module.exports = { createCalibrator };
+module.exports = { createCalibrator, focusLayout };

@@ -28,6 +28,11 @@ function dotLayout(cfg, width, height) {
   return { width, height, cols, rows, x0, y0, dx, dy, radius, dots, color: c.color, background: c.background };
 }
 
+/** The same layout with only some dots (by id), numbered again from 0; dot.src = the id in `layout`. */
+function subsetLayout(layout, ids) {
+  return { ...layout, dots: ids.map((id, i) => ({ ...layout.dots[id], id: i, src: id })) };
+}
+
 function bitCount(n) {
   return Math.max(1, Math.ceil(Math.log2(Math.max(2, n))));
 }
@@ -159,4 +164,4 @@ function decodeBlobs(blobs, allSig, pairs, dotCount, { minConfidence = 0.2 } = {
   return out;
 }
 
-module.exports = { DEFAULT_DOTS, hexRgb, dotLayout, bitCount, frameSequence, frameSpec, signal, ratio, detectBlobs, decodeBlobs };
+module.exports = { DEFAULT_DOTS, hexRgb, dotLayout, subsetLayout, bitCount, frameSequence, frameSpec, signal, ratio, detectBlobs, decodeBlobs };

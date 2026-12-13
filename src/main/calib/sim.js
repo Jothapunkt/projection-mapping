@@ -12,7 +12,7 @@ const { stripeOn } = require('./graycode');
  * camera (true webcam view incl. width/height), wallZ (optional back wall), ambient, noise, supersample }.
  * Returns { render(spec) -> RGBA frame }, spec as produced by dots.frameSpec (or null = projector dark).
  */
-function createSimulation({ state, projector, camera, wallZ = -0.6, ambient = 12, noise = 2, supersample = 2, seed = 1 }) {
+function createSimulation({ state, projector, camera, wallZ = -0.6, ambient = 12, noise = 2, supersample = 2, seed = 1, albedo: albedos = {} }) {
   const cam = M.prepared(camera);
   const proj = M.prepared(projector);
   const W = camera.width;
@@ -33,7 +33,7 @@ function createSimulation({ state, projector, camera, wallZ = -0.6, ambient = 12
           const ray = M.pixelRay(cam, x + (sx + 0.5) / ss, y + (sy + 0.5) / ss);
           const hit = raycast(state, ray.origin, ray.dir, opts);
           if (!hit) continue;
-          const albedo = hit.surface === 'floor' ? 0.55 : hit.surface === 'wall' ? 0.65 : 0.8;
+          const albedo = hit.surface === 'floor' ? 0.55 : hit.surface === 'wall' ? 0.65 : albedos[hit.shape] ?? 0.8;
           const toProj = M.norm(M.sub(proj.position, hit.point));
           const cos = M.dot(hit.normal, toProj);
           gain[k] = albedo * Math.max(0.15, cos) * 0.9;
@@ -50,7 +50,8 @@ function createSimulation({ state, projector, camera, wallZ = -0.6, ambient = 12
   let s = seed >>> 0;
   const rand = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
 
-  function render(spec) {
+  /** opts.exposure: camera exposure factor (light and ambient scale with it; the noise does not). */
+  function render(spec, { exposure = 1 } = {}) {
     const out = new Uint8ClampedArray(W * H * 4);
     const bg = spec ? hexRgb(spec.background) : [0, 0, 0];
     const fg = spec ? hexRgb(spec.color) : [0, 0, 0];
@@ -91,9 +92,10 @@ function createSimulation({ state, projector, camera, wallZ = -0.6, ambient = 12
         b += c[2] * gain[k];
       }
       const d = ss * ss;
-      out[p * 4] = r / d + ambient + (rand() - 0.5) * 2 * noise;
-      out[p * 4 + 1] = g / d + ambient + (rand() - 0.5) * 2 * noise;
-      out[p * 4 + 2] = b / d + ambient + (rand() - 0.5) * 2 * noise;
+      // Quantized like a real 8-bit camera: faint light below one step is lost.
+      out[p * 4] = Math.round((r / d + ambient) * exposure + (rand() - 0.5) * 2 * noise);
+      out[p * 4 + 1] = Math.round((g / d + ambient) * exposure + (rand() - 0.5) * 2 * noise);
+      out[p * 4 + 2] = Math.round((b / d + ambient) * exposure + (rand() - 0.5) * 2 * noise);
       out[p * 4 + 3] = 255;
     }
     return { width: W, height: H, data: out };

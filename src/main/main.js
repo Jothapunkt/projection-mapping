@@ -438,6 +438,7 @@ function broadcast(channel, payload) {
 // ---------- calibration ----------
 let patternSpec = null; // dot frame currently drawn over the output (null = the scene)
 const sims = new Map(); // camera id -> simulation
+const simExposure = new Map(); // camera id -> exposure factor (setExposure)
 let simTruthProjector = null;
 
 function simulation(id = 'main') {
@@ -466,7 +467,9 @@ function simulation(id = 'main') {
   // PM_SIM_SCENE: a JSON file with the "real" shapes the simulated camera sees (default: the model),
   // to test measuring and fitting shapes that are modeled wrong.
   const real = process.env.PM_SIM_SCENE ? { ...st, shapes: require('./state').normalizeState({ shapes: JSON.parse(fs.readFileSync(process.env.PM_SIM_SCENE, 'utf8')).shapes }).shapes } : st;
-  const sim = { ...createSimulation({ state: real, projector: simTruthProjector, camera }), truth: { projector: simTruthProjector, camera } };
+  // PM_SIM_ALBEDO: {"board": 0.04} makes shapes darker (default 0.8), to test dark surfaces.
+  const albedo = JSON.parse(process.env.PM_SIM_ALBEDO || 'null') || undefined;
+  const sim = { ...createSimulation({ state: real, projector: simTruthProjector, camera, albedo }), truth: { projector: simTruthProjector, camera } };
   sims.set(id, sim);
   return sim;
 }
@@ -475,7 +478,7 @@ const WHITE = { width: 1, height: 1, background: '#ffffff', color: '#ffffff', ra
 function simFrame(id = 'main') {
   const s = simulation(id);
   const st = store.get();
-  return s.render(patternSpec || (st.settings.blackout ? null : WHITE));
+  return s.render(patternSpec || (st.settings.blackout ? null : WHITE), { exposure: simExposure.get(id) || 1 });
 }
 
 // ---------- extra cameras: other webcams (incl. virtual ones like DroidCam / Iris) and URL streams ----------
@@ -576,6 +579,15 @@ const calibrator = createCalibrator(store, {
   grabFrame,
   webcamSize: (camera) => cameraSize(camera),
   lockExposure: (lock) => (OPTS.simCamera ? Promise.resolve() : requestRenderer(configWin, 'webcam:lock', { lock })),
+  // Raise the exposure (or gain) for dark surfaces; 1 = back to what it was. Main webcam only.
+  setExposure: async (factor, camera = 'main') => {
+    if (OPTS.simCamera) {
+      simExposure.set(camera, factor);
+      return { factor };
+    }
+    if (cameraSource(camera).kind !== 'main') return { factor: 1, reason: 'only the main webcam' };
+    return requestRenderer(configWin, 'webcam:exposure', { factor });
+  },
   // Meshes measured from a scan are saved as models in the media folder.
   saveModel: (name, buffer) => media.save(name, buffer, { overwrite: true }),
 });

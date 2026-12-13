@@ -1156,7 +1156,45 @@ async function lockWebcam({ lock, sticky = false }) {
   return { locked: false };
 }
 
+// Raise the exposure for a second pass over dark surfaces (factor > 1), or restore it (factor 1).
+// Uses exposure time where the camera allows manual exposure, else exposure compensation or gain.
+let savedExposure = null;
+async function setExposure({ factor = 1 }) {
+  const track = stream && stream.getVideoTracks()[0];
+  if (!track || !track.getCapabilities) return { factor: 1, reason: 'no camera controls' };
+  const caps = track.getCapabilities();
+  const set = track.getSettings();
+  if (factor <= 1) {
+    if (savedExposure) await track.applyConstraints({ advanced: [savedExposure] }).catch(() => {});
+    savedExposure = null;
+    return { factor: 1 };
+  }
+  const tryKey = async (key, extra = {}) => {
+    const range = caps[key];
+    if (!range || set[key] === undefined) return null;
+    const base = set[key];
+    let next;
+    if (key === 'exposureCompensation') next = range.max; // in EV steps
+    else next = Math.min(range.max, Math.max(base, range.min || 0) * factor);
+    if (!(next > base)) return null;
+    savedExposure ||= { [key]: base, ...(extra.exposureMode ? { exposureMode: set.exposureMode } : {}) };
+    try {
+      await track.applyConstraints({ advanced: [{ ...extra, [key]: next }] });
+    } catch {
+      savedExposure = null;
+      return null;
+    }
+    return { factor: key === 'exposureCompensation' ? 2 ** (next - base) : next / Math.max(1e-6, base), method: key };
+  };
+  const manual = caps.exposureMode?.includes('manual');
+  return (manual && (await tryKey('exposureTime', { exposureMode: 'manual' })))
+    || (await tryKey('gain'))
+    || (await tryKey('exposureCompensation'))
+    || { factor: 1, reason: 'this camera offers no exposure or gain control here' };
+}
+
 pm.onRequest(async (channel, payload) => {
+  if (channel === 'webcam:exposure') return setExposure(payload);
   if (channel === 'webcam:frame') return grabWebcam(payload);
   if (channel === 'webcam:raw') return grabWebcamRaw(payload);
   if (channel === 'image:decode') {

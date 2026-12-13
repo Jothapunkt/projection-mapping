@@ -159,9 +159,19 @@ Skip this if `pm landmarks` already lists 6 or more and the camera hasn't moved.
    shapes and depths. `pm landmarks points` lists the names: `<id>:<top|bottom>-<front|back>-<left|right>`
    for cuboids (front = the shape's +Z side), `<id>:<top|bottom>-<center|front|back|left|right>` for
    cylinders.
-3. `pm landmarks set box1:top-front-left=412,233 box1:top-front-right=530,240 ...`. Add
-   `--image-width W` if you read the pixels from a smaller image. Being a few pixels off is fine: each
-   point snaps to the real image corner.
+3. `pm landmarks set box1:top-front-left=412,233 box1:top-front-right=530,240 ...`.
+   **Pixel convention:** every command that takes webcam pixels (`landmarks set`, `lookup`,
+   `surfaces at/add`, `scanmesh --crop`, `solve webcam`) reads them as **full-frame pixels** (the
+   grid labels of `pm landmarks overlay --grid`, or `pm webcam` without `--max-width`). If you read
+   them off a scaled image, pass `--image-width W` or simply `--image-width <that image file>`.
+   Points outside the image are rejected, so a wrong scale fails instead of silently landing elsewhere.
+   `pm webcam --max-width N` prints the saved size as a reminder. A crop shifts the origin: add the
+   crop's x,y.
+4. Snapping: at calibration each landmark may snap to a nearby image corner (found with the projector
+   dark and with it white). A snap is only kept if it makes the landmarks fit one camera pose better;
+   the printed `snap` line says how many were kept/rejected and the rms before/after. If a snap still
+   looks wrong in the `--debug` image, use `--no-snap`. Precise clicks beat snapping: in a real run,
+   unguarded snapping latched onto edges of projected light and made the webcam pose 3x worse.
 
 ### 4. Choose the dot color and calibrate
 
@@ -180,7 +190,26 @@ Judge the printed result:
 | surface `beforeRmsPx` | similar for all surfaces | the surface that is much worse than the others is the one that's off |
 | `webcam` rms (webcam px) | ≤ ~2 | the landmark with the biggest `errorPx` is wrong: fix it or `pm landmarks rm <name>` |
 | `dots ... decoded` | most of the projected dots | try `--settle 800`, bigger dots `--size 0.35`, fewer dots `--cols 16 --rows 9`, another color, or lock the webcam exposure |
-| `dots ... on the model` | 40 or more | more dots (`--cols 32 --rows 18`), more shapes and floor in the projection |
+| `dots ... on the model` | 40 or more | `--focus` (denser dots on the shapes), more dots (`--cols 32 --rows 18`), more shapes and floor in the projection |
+| few dots on one dark shape | most of its dots decoded | the `boost` pass handles this by default (see below); if it still has few, `--focus <id>` and `--boost-gain 8` |
+
+**Dark surfaces and focus.** A black board reflects little light, so its dots get lost in the camera
+noise and most of the fit comes from the wall. Two things help, both cheap:
+
+- `--focus` (all shapes) or `--focus board,books` projects a denser grid only where the model has
+  those shapes (using the current projector pose, so it needs an earlier rough calibration), plus the
+  normal grid elsewhere. Expect 2-4x the dots on the shapes.
+- The boost pass (on by default): dots on modeled shapes that no camera decoded are projected again,
+  alone, with the webcam exposure raised (x4, `--boost-gain N`; manual exposure time, gain or exposure
+  compensation, whichever the camera offers) and 4 frames averaged. The `boost` line shows what it did;
+  `dots ... (N from the dark-surface pass)` how many it added. `--no-boost` skips it (saves ~30%).
+
+Combine them for dark objects: `pm calibrate --focus`.
+
+**Warnings.** A per-surface warning ("only N of M dots agree") means a shape is modeled wrong only when
+the surface has many dots. Floor dots in front of objects are often lit at a grazing angle; those are
+left out of the fit (incidence over ~78°), and the floor warning only appears with 12+ floor dots
+mostly in disagreement. If it does, the shapes may not stand on y = 0, or use `--no-floor`.
 
 `pm undo` reverts an applied calibration (projector and webcam pose together).
 
@@ -489,6 +518,13 @@ mesh warp of VJ software. It fixes what is left after any mode in seconds.
   2 m), not the webcam. A 1080p webcam is enough. Crops beat higher resolution, because images reach
   agents downscaled.
 - In a dark room with dark surfaces, use difference images (`--diff`) and longer `--settle`.
+- **Top surfaces need a camera above them.** A webcam lower than the top of a board can't see the
+  depth of the objects standing on it; their positions then only come from guesses or an earlier
+  mapping. Recommend a second camera looking down from above (a phone works: `pm phone`) whenever
+  items stand on top of something, and add it with `pm cameras add`. It also pins down the main webcam
+  pose better than more landmarks on one camera do.
+- **Know the limits of eyeballed placement.** Shapes placed from blurry, angled webcam crops are
+  typically 1-2 cm off. Say so in the result, and measure (`pm scan` + `pm fit`) where it matters.
 
 ## Lens calibration (once per webcam, all modes)
 
@@ -585,6 +621,7 @@ Start the app with `--sim-camera`: a simulated webcam sees the modeled scene lit
 projector (current pose + `PM_SIM_OFFSET`). Any extra camera you add is simulated too, from a
 second preset position. `pm raw GET /api/sim` returns the truth, and
 `pm calibrate` should recover it to a few millimeters. See CLAUDE.md, "Development".
+`PM_SIM_ALBEDO='{"box1":0.015}'` makes shapes dark (default 0.8) to try `--focus` and the boost pass.
 `PM_SIM_SCENE=real.json` (`{ "shapes": [...] }`) makes the simulated camera see other shapes than the
 model, to practice measuring: `pm scan`, `pm reconstruct`, `pm fit` should bring the model to the
 shapes in the file. The simulated cameras are placed around the middle of the shapes, so they move when
