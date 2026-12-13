@@ -237,8 +237,9 @@ How it works:
    dot is found in the webcam image and identified by its on/off pattern. This is independent of surface
    color, and dots on walls or unmodeled objects are fine.
 2. **Webcam pose.** Once per webcam position, mark at least 6 model corners in the webcam image
-   (*landmarks*, e.g. `box1:top-front-left`). Use corners from at least two faces. Clicks don't have to
-   be exact: each one is snapped to the nearest image corner with sub-pixel precision.
+   (*landmarks*, e.g. `box1:top-front-left`). Use corners from at least two faces. Each click may
+   snap to a nearby image corner (sub-pixel), found with the projector dark and white; a snap is kept
+   only if it lowers the rms of the webcam solve, so corners of projected light are not taken.
 3. **Solve.** Every dot seen on a modeled surface (or the floor y = 0) becomes a 3D point ↔ projector
    pixel pair. The projector is solved with RANSAC + Levenberg-Marquardt. Then the webcam and the projector
    are refined together, using all dots (also those on walls) and the landmarks.
@@ -257,7 +258,10 @@ How it works:
 | GET | `/api/calibration/debug` | | PNG of the last run: dots (green = used, orange = rejected, blue = not on the model, red = not decoded), landmarks, wireframe |
 
 Landmark `x`/`y` are pixels in an image `imageWidth` × `imageHeight` wide (default: the full webcam
-frame; height defaults to the webcam aspect ratio). Point names: cuboid corners
+frame; height defaults to the webcam aspect ratio). The same convention holds for every endpoint that
+takes webcam pixels (`/api/scan/lookup`, `/api/surfaces` polygons, `/api/surfaces/at`,
+`/api/reconstruct/mesh` crops, `/api/solve` target `webcam`): full-frame pixels unless `imageWidth`
+says otherwise. Points outside that image are rejected with 400. Point names: cuboid corners
 `<id>:<top|bottom>-<front|back>-<left|right>` (front = the shape's +Z side, left = −X; for rounded
 boxes these are the corners of the box before rounding), cylinders and cones
 `<id>:<top|bottom>-<center|front|back|left|right>`, spheres `<id>:<top|bottom|front|back|left|right>`,
@@ -272,7 +276,10 @@ Run options (all optional): `apply` (default `true`; `false` = measure only), `d
 `settleMs` (wait after each frame, default 400), `average` (frames averaged per pattern), `fix`
 (e.g. `["fov", "lensShift"]` keeps those), `floor` (default `true`: use dots on the floor y = 0),
 `snap` (`false` or a radius in px), `maxWidth` (webcam frame width used, default 1280), `fovRange`
-(`[min, max]` vertical fov in degrees; default from `projector.throwRatio`).
+(`[min, max]` vertical fov in degrees; default from `projector.throwRatio`), `focus` (`true` or
+shape/group ids: a denser dot grid where the current projector pose sees those shapes, the normal grid
+elsewhere), `boost` (default `true`: dots on modeled shapes that no camera decoded are projected again
+alone with the exposure raised and 4x averaging), `boostGain` (exposure factor, default 4).
 
 Set `projector.throwRatio` (`{ "min": 1.96, "max": 2.15 }`, distance ÷ image width, from the spec
 sheet) and optionally `projector.model`, so the solver keeps the fov within what the lens can do.
@@ -287,14 +294,19 @@ Result (abridged):
   "error": { "rms": 0.16, "median": 0.08, "max": 0.98, "unit": "projector px", "inliers": 104, "matched": 127 },
   "before": { "rms": 73.4, ... },
   "perSurface": { "box1:front": { "dots": 12, "inliers": 12, "rmsPx": 0.06, "beforeRmsPx": 70.1 }, "floor": {...} },
-  "camera": { "position": {...}, "fov": 44.8, "error": { "rms": 1.5, "unit": "webcam px" }, "landmarks": [{ "point", "x", "y", "snappedPx", "errorPx" }] },
-  "dots": { "projected": 336, "detected": 335, "decoded": 307, "onModel": 127 },
+  "camera": { "position": {...}, "fov": 44.8, "error": { "rms": 1.5, "unit": "webcam px" }, "landmarks": [{ "point", "x", "y", "snappedPx", "errorPx" }],
+              "snap": { "rmsClicked": 1.51, "rms": 1.23, "kept": ["..."], "rejected": ["..."], "none": ["..."] } },
+  "dots": { "projected": 336, "detected": 335, "decoded": 307, "onModel": 127, "boosted": 12 },
+  "focus": { "shapes": "all", "onShapes": 309, "elsewhere": 283, "density": 2.44 },
+  "boost": { "dots": 16, "onShapes": 35, "average": 4, "exposure": { "main": 4 } },
   "warnings": [], "seconds": { "capture": 9.8, "total": 10.0 }
 }
 ```
 
-`quality` is `good` (≤ 1.5 px rms), `ok` (≤ 4 px) or `poor`. A surface with many rejected dots
-gets a warning: that shape is probably modeled in the wrong place or size. Applying stores the
+`quality` is `good` (≤ 1.5 px rms), `ok` (≤ 4 px) or `poor`. A shape surface with 8+ dots of which
+most (4+) are rejected gets a warning: that shape is probably modeled in the wrong place or size. The
+floor needs 12+ dots, mostly rejected. Dots lit at a grazing angle (over ~78° from the surface normal,
+for the camera or the projector) are not used. Applying stores the
 projector and the webcam pose as one undo step.
 
 ### Lens calibration
@@ -365,8 +377,8 @@ Items: `{ type: "rect", u0, u1, v0, v1, color, fill, width }`, `{ type: "line", 
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/api/scan` | `{ skip, settleMs, maxWidth, checkLatency (true), report }` | `{ frames, decodedFraction, latencyMs, settleMs, lateFrames, exposureDriftPct, quality? (report: per frame { name, grabs, waitedMs, changedPct, expectedPct, crispPct, blurry }), warnings, seconds, ... }`; 422 with the reason when frames can't be captured |
-| POST | `/api/scan/lookup` | `{ points: [{ x, y }], imageWidth, radius }` | each point with `projector: { x, y, u, v, samples, precisionPx }` or `null` |
+| POST | `/api/scan` | `{ skip, settleMs, maxWidth, checkLatency (true), report }` | `{ frames, webcam (decoded size), frame (full frame: what pixel coordinates refer to), decodedFraction, latencyMs, settleMs, lateFrames, exposureDriftPct, quality? (report: per frame { name, grabs, waitedMs, changedPct, expectedPct, crispPct, blurry }), warnings, seconds, ... }`; 422 with the reason when frames can't be captured |
+| POST | `/api/scan/lookup` | `{ points: [{ x, y }], imageWidth, imageHeight, radius }` (full-frame pixels by default) | `{ image: { width, height, assumed }, points: [each point with projector: { x, y, u, v, samples, precisionPx } or null] }` |
 | GET | `/api/scan/image` | `maxWidth` | PNG: red = projector x, green = projector y, black = not decoded |
 
 Projects black, white and Gray-code stripes (column and row codes, each with its inverse, ~40 frames)

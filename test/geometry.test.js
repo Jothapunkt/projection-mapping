@@ -241,5 +241,5 @@ test('end to end: calibration works on a scene of curved shapes', () => {
   const res = calibrate({ state, frames, layout, landmarks, options: { snap: false } });
   assert.ok(res.error.rms < 1.5, `rms ${res.error.rms}`);
   for (const s of ['ball:surface', 'vase:side']) assert.ok(res.perSurface[s] && res.perSurface[s].inliers > 0, `dots on ${s}: ${JSON.stringify(res.perSurface)}`);
-  assert.ok(M.len(M.sub(res.projector.position, truth.position)) < 0.05);
+  assert.ok(M.len(M.sub(res.projector.position, truth.position)) < 0.05, `projector off by ${M.len(M.sub(res.projector.position, truth.position))} m`);
 });

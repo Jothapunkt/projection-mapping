@@ -159,7 +159,14 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
       --fix fov,lensShift,...        Keep these projector values, solve the rest
       --fov-range MIN,MAX            Allowed vertical fov (default: from projector.throwRatio if set)
       --no-floor                     Don't use dots on the floor (y = 0)
-      --snap PX | --no-snap          Snap landmarks to image corners within PX (default 1.2% of width)
+      --snap PX | --no-snap          Snap landmarks to image corners within PX (default 1.2% of width),
+                                     found with the projector dark; a snap is kept only if it lowers
+                                     the landmark rms (see "snap" per camera in --json)
+      --focus [id,id]                Denser dots on the modeled shapes (all, or these shapes/groups),
+                                     normal grid elsewhere. Needs a roughly right projector pose
+      --no-boost | --boost-gain N    Dots on shapes that no camera decoded (dark surfaces) are shown
+                                     again with exposure x N (default 4, if the camera allows) and 4x
+                                     averaging; --no-boost skips that second pass
       --debug [file]                 Save the debug image (dots, landmarks, model wireframe; one per camera)
       --cameras main,cam2            Use only these cameras (default: every camera with 6+ landmarks)
   measure [options]                  Same as calibrate --dry-run: how far off is the current mapping?
@@ -167,8 +174,11 @@ Automatic calibration (projects coded dots, finds them in the webcam, solves the
   dots suggest [--apply]             Pick the dot color that conflicts least with the scene (greenscreen-style)
   landmarks                          List landmarks (model corners marked in the webcam image)
   landmarks points                   List usable model points (+ predicted webcam pixels once solved)
-  landmarks set <point>=<x>,<y> ... [--image-width W]
-                                     Mark points, pixel coordinates in an image W wide (default: full frame)
+  landmarks set <point>=<x>,<y> ... [--image-width W|FILE]
+                                     Mark points. Webcam pixels everywhere (landmarks, lookup, surfaces,
+                                     scanmesh) are full-frame pixels unless --image-width gives the width
+                                     of the image they were read off (or that image file); points outside
+                                     the image are rejected
   landmarks rm <point ...|all>
   landmarks overlay [file] [--grid 100] [--max-width N] [--crop x,y,w,h] [--snap]
                                      Webcam frame with landmarks, solved model wireframe, pixel grid
@@ -202,7 +212,7 @@ Projector image tools
                                      Measures the webcam latency first (sets the wait unless --settle),
                                      grabs late frames again, fails with a reason; --report: per frame
   scan image [file]                  Save the scan as an image (red = projector x, green = projector y)
-  lookup <x>,<y> ... [--image-width W] [--radius PX]
+  lookup <x>,<y> ... [--image-width W|FILE] [--radius PX]
                                      Projector pixel and u/v for webcam pixels (needs a scan)
   solve <projector|webcam> --points <file.json> [--fov DEG] [--fov-range MIN,MAX] [--fix ...] [--dry-run]
                                      Pose from known 3D points and their image positions. File: [{ "world": {x,y,z}
@@ -269,7 +279,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface'];
+const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -673,7 +683,13 @@ const commands = {
     }
     const ext = opts.png ? 'png' : 'jpg';
     const file = sub || path.join('captures', `webcam-${stamp()}.${ext}`);
-    out(await saveImage('/api/webcam', file, ext, imgQuery(opts.png ? { format: 'png' } : {})));
+    const saved = await saveImage('/api/webcam', file, ext, imgQuery(opts.png ? { format: 'png' } : {}));
+    out(saved);
+    // Pixel coordinates read off a scaled or cropped image are not full-frame pixels: say so.
+    const sz = readImageSize(fs.readFileSync(saved));
+    if (sz && (opts['max-width'] || opts.crop)) {
+      out(`(${sz.width}x${sz.height}${opts.crop ? `, cropped at ${opts.crop}: add the crop's x,y to pixels read off it` : ''}${opts['max-width'] ? `; scaled: pass --image-width ${sz.width} or --image-width ${saved} with pixels read off it` : ''})`);
+    }
   },
   capture: async ([dir = 'captures']) => {
     const s = stamp();
@@ -735,9 +751,8 @@ const commands = {
       });
       const body = { landmarks };
       if (opts.camera) body.camera = opts.camera;
-      if (opts['image-width']) body.imageWidth = +opts['image-width'];
-      if (opts['image-height']) body.imageHeight = +opts['image-height'];
-      const list = await api('POST', '/api/calibration/landmarks', body);
+      Object.assign(body, imageSize());
+            const list = await api('POST', '/api/calibration/landmarks', body);
       return out(`${list.length} landmarks set${list.length < 6 ? ' (need at least 6)' : ''}.`);
     }
     if (sub === 'rm') {
@@ -1101,11 +1116,11 @@ const commands = {
     }
     if (sub === 'at') {
       const [x, y] = pt(args[0]);
-      return out(await api('POST', '/api/surfaces/at', { x, y, ...(opts['image-width'] ? { imageWidth: +opts['image-width'] } : {}) }));
+      return out(await api('POST', '/api/surfaces/at', { x, y, ...imageSize() }));
     }
     if (sub === 'add') {
       const [id, ...pts] = args;
-      const r = await api('POST', '/api/surfaces', { id, polygon: pts.map(pt), ...(opts['image-width'] ? { imageWidth: +opts['image-width'] } : {}) });
+      const r = await api('POST', '/api/surfaces', { id, polygon: pts.map(pt), ...imageSize() });
       return out(`Added ${r.id}: ${r.points} outline points${r.corners ? ', content corners from the 4 points' : ''}.`);
     }
     if (sub === 'rename') return out(`Renamed to ${(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { id: args[1] })).id}.`);
@@ -1320,7 +1335,7 @@ const commands = {
       const [x, y, width, height] = String(opts.crop).split(',').map(Number);
       body.crop = { x, y, width, height };
     }
-    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    Object.assign(body, imageSize());
     if (opts.keep) body.hide = false;
     if (opts.smooth) body.smooth = +opts.smooth;
     if (opts.jump) body.jump = +opts.jump;
@@ -1342,10 +1357,12 @@ const commands = {
       return { x: +m[1], y: +m[2] };
     });
     const body = { points };
-    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    Object.assign(body, imageSize());
     if (opts.radius) body.radius = +opts.radius;
-    const r = await api('POST', '/api/scan/lookup', body);
-    if (opts.json) return out(r);
+    const res = await api('POST', '/api/scan/lookup', body);
+    if (opts.json) return out(res);
+    const r = res.points;
+    out(`Webcam pixels in a ${res.image.width}x${res.image.height} image${res.image.assumed ? ' (the full webcam frame; --image-width for another image)' : ''}:`);
     out(r.map((p) => `${p.x},${p.y} -> ${p.projector ? `projector ${p.projector.x},${p.projector.y}  u ${p.projector.u} v ${p.projector.v}  (±${p.projector.precisionPx / 2} px)` : 'not lit by the projector / not decoded'}`).join('\n'));
   },
   solve: async ([target]) => {
@@ -1355,7 +1372,7 @@ const commands = {
     if (opts.fov) body.fov = +opts.fov;
     if (opts['fov-range']) body.fovRange = String(opts['fov-range']).split(',').map(Number);
     if (opts.fix) body.fix = String(opts.fix).split(',');
-    if (opts['image-width']) body.imageWidth = +opts['image-width'];
+    Object.assign(body, imageSize());
     if (opts['dry-run']) body.apply = false;
     if (opts.camera) body.camera = opts.camera;
     const r = await api('POST', '/api/solve', body);
@@ -1445,6 +1462,32 @@ async function runBatch(ops) {
   if (r.calibration) printCalibration(r.calibration);
 }
 
+/** Size of the image pixel coordinates were read off: --image-width W [--image-height H], or
+ *  --image-width <file.png|jpg> (read from the file). Nothing given = the full webcam frame. */
+function imageSize() {
+  const v = opts['image-width'];
+  if (v === undefined || v === true) return {};
+  if (/^\d+(\.\d+)?$/.test(String(v))) return { imageWidth: +v, ...(opts['image-height'] ? { imageHeight: +opts['image-height'] } : {}) };
+  if (!fs.existsSync(v)) throw new Error(`--image-width: "${v}" is neither a number nor an image file`);
+  const sz = readImageSize(fs.readFileSync(v));
+  if (!sz) throw new Error(`--image-width: could not read the size of "${v}" (PNG or JPEG expected)`);
+  return { imageWidth: sz.width, imageHeight: sz.height };
+}
+
+function readImageSize(b) {
+  if (b.length > 24 && b.readUInt32BE(0) === 0x89504e47) return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    for (let i = 2; i + 9 < b.length; ) {
+      if (b[i] !== 0xff) return null;
+      const m = b[i + 1];
+      const len = b.readUInt16BE(i + 2);
+      if (m >= 0xc0 && m <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(m)) return { width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
 function dotOptions() {
   const d = {};
   for (const k of ['cols', 'rows', 'size', 'margin']) if (opts[k] !== undefined) d[k] = +opts[k];
@@ -1464,6 +1507,9 @@ function calibOptions() {
   if (opts.cameras) body.cameras = String(opts.cameras).split(',');
   if (opts['no-snap']) body.snap = false;
   else if (opts.snap) body.snap = opts.snap === true ? true : +opts.snap;
+  if (opts.focus) body.focus = opts.focus === true ? true : String(opts.focus).split(',');
+  if (opts['no-boost']) body.boost = false;
+  if (opts['boost-gain']) body.boostGain = +opts['boost-gain'];
   return body;
 }
 
@@ -1506,7 +1552,11 @@ function printCalibration(r) {
       const w = cam.landmarks.reduce((a, l) => (l.errorPx > (a?.errorPx ?? -1) ? l : a), null);
       return `  ${(cam.id === 'main' ? 'webcam' : cam.id).padEnd(10)} ${cam.error.rms} px rms over ${cam.landmarks.length} landmarks${w ? ` (worst ${w.point} ${w.errorPx} px)` : ''}, ${cam.dots.decoded} dots decoded, ${cam.dots.onModel} on the model`;
     }),
-    `  dots       ${r.dots.projected} projected; all cameras: ${r.dots.detected} found, ${r.dots.decoded} decoded, ${r.dots.onModel} on the model`,
+    `  dots       ${r.dots.projected} projected; all cameras: ${r.dots.detected} found, ${r.dots.decoded} decoded, ${r.dots.onModel} on the model${r.dots.boosted ? ` (${r.dots.boosted} from the dark-surface pass)` : ''}`,
+    ...(r.focus ? [`  focus      ${r.focus.onShapes} dots on ${r.focus.shapes === 'all' ? 'the shapes' : r.focus.shapes.join(', ')} (${r.focus.density}x denser), ${r.focus.elsewhere} elsewhere`] : []),
+    ...(r.boost ? [`  boost      ${r.boost.dots} of ${r.boost.onShapes} dots on shapes shown again: ${Object.keys(r.boost.exposure).length ? `exposure x${Object.values(r.boost.exposure).join('/')}, ` : 'no exposure control, '}${r.boost.average} frames averaged`] : []),
+    ...(r.cameras || []).filter((cam) => cam.snap && (cam.snap.kept.length || cam.snap.rejected.length)).map((cam) =>
+      `  snap       ${cam.id}: kept ${cam.snap.kept.length} (rms ${cam.snap.rmsClicked} -> ${cam.snap.rms} px), rejected ${cam.snap.rejected.length}${cam.snap.rejected.length ? ` (${cam.snap.rejected.slice(0, 4).join(', ')}${cam.snap.rejected.length > 4 ? ', ...' : ''})` : ''}`),
     ...r.warnings.map((w) => `  ! ${w}`),
   ];
   if (r.debugImage) lines.push(`  debug      ${r.debugImage}`);

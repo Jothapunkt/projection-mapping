@@ -28,7 +28,7 @@ function findDots(frames, layout, opts = {}) {
   const { width, height } = frames.all;
   const whiteSig = signal(frames.white, frames.black, layout.color);
   const allSig = signal(frames.all, frames.black, layout.color);
-  const { blobs, threshold } = detectBlobs(ratio(allSig, whiteSig), width, height, { threshold: opts.threshold, maxArea: (width * height) / Math.max(8, layout.dots.length / 2) });
+  const { blobs, threshold } = detectBlobs(ratio(allSig, whiteSig, opts.minLit), width, height, { threshold: opts.threshold, maxArea: (width * height) / Math.max(8, layout.dots.length / 2) });
   const pairs = frames.bits.map((p) => ({ on: signal(p.on, frames.black, layout.color), off: signal(p.off, frames.black, layout.color) }));
   const decoded = decodeBlobs(blobs, allSig, pairs, layout.dots.length, { minConfidence: opts.minConfidence ?? 0.2 });
   return { blobs: decoded, threshold };
@@ -94,6 +94,22 @@ function prepareView(state, layout, v, options, warnings) {
   const { width: cw, height: ch } = frames.all;
   const label = v.id === 'main' ? 'webcam' : `camera "${v.id}"`;
   const dots = findDots(frames, layout, options);
+  // Extra passes (dark surfaces, captured again with more exposure / averaging): their dots map back
+  // to the main layout by dot.src. Dots already decoded in the main pass keep that decode.
+  const have = new Set(dots.blobs.filter((b) => b.id >= 0).map((b) => b.id));
+  let boosted = 0;
+  for (const p of frames.passes || []) {
+    const pd = findDots(p.frames, p.layout, { ...options, threshold: undefined, minLit: p.minLit ?? 2 });
+    for (const b of pd.blobs) {
+      if (b.id < 0) continue;
+      const id = p.layout.dots[b.id].src;
+      if (id === undefined || have.has(id)) continue;
+      have.add(id);
+      dots.blobs.push({ ...b, id, boosted: true });
+      boosted++;
+    }
+  }
+  dots.boosted = boosted;
   const decoded = dots.blobs.filter((b) => b.id >= 0);
   if (decoded.length < 6) {
     throw Object.assign(
@@ -104,11 +120,23 @@ function prepareView(state, layout, v, options, warnings) {
       { status: 422, details: { camera: v.id, dots: summarizeDots(dots, layout) } }
     );
   }
-  let lms = (v.landmarks || []).map((l) => ({ point: l.point, x: l.u * cw, y: l.v * ch }));
-  // Snap clicked landmarks to the nearest image corner (default radius: 1.2% of the image width).
+  const clicked = (v.landmarks || []).map((l) => ({ point: l.point, x: l.u * cw, y: l.v * ch }));
+  const camOpts = { previous: v.previous, fov: v.fov || null };
+  let lms = clicked;
+  let snapReport = null;
+  // Snap clicked landmarks to the nearest image corner (default radius: 1.2% of the image width),
+  // looked for with the projector dark and with it white. With the projector on, the edges of the
+  // projected light (shadows, the image border, bright patches) make corners that are not the
+  // object's, so a snap is kept only if it makes the landmarks agree better with each other (lower
+  // rms of the webcam solve).
   const snap = options.snap === false ? 0 : options.snap === true || options.snap === undefined ? 0.012 * cw : Number(options.snap);
-  if (snap > 0) lms = snapLandmarks(frames.white, lms, snap);
-  const camera = solveCamera(state, lms, cw, ch, { previous: v.previous, fov: v.fov || null });
+  if (snap > 0 && clicked.length) {
+    const r = guardedSnap(state, [frames.black, frames.white], clicked, snap, cw, ch, camOpts);
+    lms = r.landmarks;
+    snapReport = r.report;
+  }
+  const camera = solveCamera(state, lms, cw, ch, camOpts);
+  if (snapReport) camera.snap = snapReport;
   if (camera.unknown.length) warnings.push(`${label}: unknown landmark names ignored: ${camera.unknown.join(', ')}`);
   if (camera.stats.rms > 0.01 * Math.hypot(cw, ch)) {
     warnings.push(`${label}: landmarks fit poorly (rms ${camera.stats.rms} px). Check the landmark with the largest errorPx, or the shape sizes.`);
@@ -125,7 +153,10 @@ function prepareView(state, layout, v, options, warnings) {
     if (!hit) continue;
     const dotRadius = layout.radius * pixelAngle * M.len(M.sub(hit.point, state.projector.position));
     if (hit.edgeDistance < (options.edgeMargin ?? 0.003) + 1.5 * dotRadius) continue;
-    if (Math.abs(M.dot(hit.normal, ray.dir)) < 0.2) continue; // grazing
+    if (Math.abs(M.dot(hit.normal, ray.dir)) < 0.2) continue; // grazing for the camera
+    // Grazing projector light stretches a dot into a long smear whose center is not the dot's
+    // center (typical for floor dots in front of an object): leave those out (incidence > ~78°).
+    if (Math.abs(M.dot(hit.normal, M.norm(M.sub(state.projector.position, hit.point)))) < 0.2) continue;
     const d = layout.dots[b.id];
     pairs.push({ id: b.id, view: v.id, cam: { x: b.x, y: b.y }, world: hit.point, proj: { x: d.x, y: d.y }, surface: hit.surface });
   }
@@ -232,7 +263,14 @@ function calibrate({ state, frames, layout, landmarks, views, options = {} }) {
     s.beforeRmsPx = rmsOf(s.before); // with the projector as it was: shows which shape is off
     delete s.errs;
     delete s.before;
-    if (s.dots >= 5 && s.inliers < 0.7 * s.dots) {
+    // Warn only when a surface clearly disagrees: enough dots, several outliers, and most of its
+    // dots off. A handful of outliers on a few dots is normal (dots on edges, grazing light).
+    const out = s.dots - s.inliers;
+    if (name === 'floor') {
+      if (s.dots >= 12 && out >= 6 && s.inliers < 0.5 * s.dots) {
+        warnings.push(`floor: only ${s.inliers} of ${s.dots} floor dots agree with the solution. If the floor matters for this mapping, check that the shapes stand on y = 0; otherwise use --no-floor.`);
+      }
+    } else if (s.dots >= 8 && out >= 4 && s.inliers < 0.6 * s.dots) {
       warnings.push(`${name}: only ${s.inliers} of ${s.dots} dots agree with the solution. That shape is probably modeled in the wrong place, rotation or size.`);
     }
   }
@@ -394,6 +432,53 @@ function snapLandmarks(img, lms, radius) {
   });
 }
 
+/**
+ * Snap landmarks, but keep a snap only where it improves how well the landmarks fit one camera pose.
+ * img: the frame to look for corners in (projector dark). Returns { landmarks, report } where report
+ * = { rmsClicked, rms, kept: [names], rejected: [names], none: [names] }.
+ */
+function guardedSnap(state, imgs, clicked, radius, width, height, camOpts) {
+  // Corner candidates per landmark: from each image (dark projector first), nearest first.
+  const sets = [].concat(imgs).filter(Boolean).map((im) => snapLandmarks(im, clicked, radius));
+  const fit = (list) => {
+    try {
+      return solveCamera(state, list, width, height, camOpts).rms;
+    } catch {
+      return Infinity;
+    }
+  };
+  const base = fit(clicked);
+  const report = { rmsClicked: r3(base), rms: r3(base), kept: [], rejected: [], none: [] };
+  if (!Number.isFinite(base)) return { landmarks: clicked, report };
+  let current = clicked.slice();
+  let rms = base;
+  const moved = new Array(clicked.length).fill(0);
+  // Try the snaps one landmark at a time, smallest move first; keep one only if the rms of the
+  // webcam solve drops by 2% or more (a corner of projected light makes the landmarks disagree).
+  const order = clicked
+    .map((l, i) => ({ i, cands: sets.map((set) => set[i]).filter((c) => c.snappedPx > 0.05) }))
+    .filter((x) => x.cands.length)
+    .sort((a, b) => Math.min(...a.cands.map((c) => c.snappedPx)) - Math.min(...b.cands.map((c) => c.snappedPx)));
+  for (const { i, cands } of order) {
+    let best = null;
+    for (const c of cands) {
+      const trial = current.slice();
+      trial[i] = { point: c.point, x: c.x, y: c.y };
+      const r = fit(trial);
+      if (r < rms * 0.98 && (!best || r < best.r)) best = { r, trial, c };
+    }
+    if (best) {
+      current = best.trial;
+      rms = best.r;
+      moved[i] = best.c.snappedPx;
+      report.kept.push(clicked[i].point);
+    } else report.rejected.push(clicked[i].point);
+  }
+  for (let i = 0; i < clicked.length; i++) if (!order.some((x) => x.i === i)) report.none.push(clicked[i].point);
+  report.rms = r3(rms);
+  return { landmarks: current.map((l, i) => ({ ...l, snappedPx: moved[i] })), report };
+}
+
 function jointRefine({ state, prepared, pairs, inliers, view, free, fovRange }) {
   const named = new Map(landmarkPoints(state).map((l) => [l.name, l.world]));
   const K = prepared.length;
@@ -501,6 +586,7 @@ function sumDots(prepared, layout) {
     decoded: each.reduce((a, d) => a + d.decoded, 0),
     threshold: each[0].threshold,
     onModel: each.reduce((a, d) => a + d.onModel, 0),
+    boosted: each.reduce((a, d) => a + (d.boosted || 0), 0),
   };
 }
 
@@ -511,6 +597,7 @@ function summarizeDots(dots, layout, onModel) {
     decoded: dots.blobs.filter((b) => b.id >= 0).length,
     threshold: r3(dots.threshold),
   };
+  if (dots.boosted) out.boosted = dots.boosted;
   if (onModel !== undefined) out.onModel = onModel;
   return out;
 }
@@ -522,7 +609,8 @@ function cameraSummary(camera) {
     height: camera.view.height,
     error: { ...camera.stats, unit: 'webcam px' },
     landmarks: camera.landmarks,
+    ...(camera.snap ? { snap: camera.snap } : {}),
   };
 }
 
-module.exports = { calibrate, findDots, solveCamera, snapLandmarks, roundView, fovRangeFromThrowRatio };
+module.exports = { calibrate, findDots, solveCamera, snapLandmarks, guardedSnap, roundView, fovRangeFromThrowRatio };
