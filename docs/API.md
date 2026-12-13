@@ -469,7 +469,7 @@ to `project.json` as before; the workspace is the named copy you save and open o
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | GET | `/api/workspace` | | `{ path, name, dirty, recent }` (`path` null = untitled) |
-| POST | `/api/workspace/save` | `{ "path"?: "C:/shows/shelf.pmws", "copyMedia"?: true }` | status + `{ saved, media, warnings }` |
+| POST | `/api/workspace/save` | `{ "path"?: "C:/shows/shelf.pmws", "copyMedia"?: true }` | status + `{ saved, media, photos, warnings }` |
 | POST | `/api/workspace/open` | `{ "path": "..." }` or `{ "recent": 1 }` | status + `{ opened, imported, renamed, warnings }` |
 | POST | `/api/workspace/new` | `{ "keepProjector"?: true }` | status (no shapes; projector and calibration kept by default) |
 | GET / DELETE | `/api/workspace/recent` | | `[{ path, name, exists }]`, most recent first (max 10) / clears it |
@@ -490,9 +490,44 @@ File format:
 {
   "format": "projection-mapping-workspace", "version": 1, "savedAt": "2026-12-12T18:30:00.000Z",
   "scene": { "projector": {...}, "settings": {...}, "calibration": {...}, "shapes": [...] },
-  "media": [{ "name": "fire.gif", "path": "shelf-media/fire.gif", "absolute": "C:/shows/shelf-media/fire.gif", "bytes": 81234 }]
+  "media": [{ "name": "fire.gif", "path": "shelf-media/fire.gif", "absolute": "C:/shows/shelf-media/fire.gif", "bytes": 81234 }],
+  "photos": [{ "name": "photo-20261213-141502-a1b2c3.jpg", "path": "shelf-photos/photo-20261213-141502-a1b2c3.jpg", "bytes": 912345 }]
 }
 ```
+
+## Reference photos
+
+Pictures the user takes for the agent with the phone camera page (Photo button), linked to what they
+show, e.g. a measuring tape held against the anchor face. They are part of the scene (`state.photos`,
+undoable) and travel with the workspace. The image files are kept in `<data>/photos/`.
+
+Photo: `{ id: "p1", file, shape?, face?, surface?, note, reading, camera, takenAt, width, height }`.
+Responses add `linkedTo` (in words, with the shape's size for cuboids) and `image` (its URL).
+`note` is the user's text, `reading` is what an agent read from it (store it so nobody reads it twice).
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/photos?shape=&face=&surface=` | | photos, oldest first (filters optional) |
+| GET | `/api/photos/targets` | | what a photo can be linked to: `{ default, anchors, shapes, surfaces }` |
+| POST | `/api/photos` | raw JPEG/PNG/WebP with `?shape=&face=&surface=&note=&camera=` | the new photo |
+| POST | `/api/photos` | `{ "data": "<base64>" \| "path": "C:/x.jpg", shape?, face?, surface?, note? }` | the new photo |
+| POST | `/api/photos` | `{ "camera": "phone:<name>" \| "main" \| "<camera id>", shape?, face?, surface?, note? }` | takes a frame with that camera |
+| GET | `/api/photos/:id` | | the photo |
+| GET | `/api/photos/:id/image?maxWidth=&crop=x,y,w,h&format=jpeg\|png` | | the image (original file without options) |
+| PATCH | `/api/photos/:id` | `{ note?, reading?, shape?, face?, surface? }` (null removes a link part) | the photo |
+| DELETE | `/api/photos/:id[,id...]` | | `{ removed }` (the file stays, so undo works) |
+
+Without `shape` and `surface` a new photo is linked to `/api/photos/targets`' `default`: the anchor
+face shown for dragging (`settings.surfaceEdit`), else the shape being reshaped (`settings.shapeEdit`).
+An empty `shape=` means "not linked". The config window shows thumbnails at `/photos/<id>?maxWidth=240`
+(no token, like `/media/`).
+
+The phone page uses its own endpoints on the phone server (`https://<pc>:7778/cam/<key>/targets` and
+`.../photo`, same body as the raw upload above, `camera=<phone name>`).
+
+Workspaces: saving copies the photos into `<name>-photos/` next to the file and lists them as
+`"photos": [{ "name", "path", "bytes" }]`; opening imports them (under a new name if a different file
+has the same name, reported in `photosRenamed`).
 
 ## HTML on faces
 

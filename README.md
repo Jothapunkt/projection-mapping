@@ -106,8 +106,9 @@ use **File** in the config window (or the buttons at the top left):
 
 A workspace (`.pmws`) contains the shapes, projector settings, calibration (landmarks, webcam pose,
 projector model) and output settings, plus references to the media files, stored relative to the
-workspace file. The window title shows the workspace name and `•` for unsaved changes; opening another
-workspace asks first. From the CLI: `pm save show.pmws`, `pm open show.pmws`, `pm recent`,
+workspace file, and the reference photos (always copied to `<name>-photos/` next to it). The window
+title shows the workspace name and `•` for unsaved changes; opening another workspace asks first.
+From the CLI: `pm save show.pmws`, `pm open show.pmws`, `pm recent`,
 `pm open 1` (most recent). `pm save --copy-media` puts the media next to the file, for moving a show to
 another PC. Details in [docs/API.md](docs/API.md#workspaces).
 
@@ -198,6 +199,13 @@ stops the camera in background tabs. Mount the phone in landscape and don't rota
 swaps the image size. The key in the URL and the certificate are stored in `<data>/phone-camera.json`.
 Delete that file to make new ones.
 
+**Reference photos for the agent.** The phone page has a **Photo** button (and **…** to pick a picture
+from the phone's camera app or gallery). Take a picture of something the agent would otherwise ask you
+to type in, e.g. a measuring tape held against the anchor face, choose what it shows (it defaults to
+the anchor face you're dragging), add a note if you like and tap **Save to workspace**. Photos appear
+in the config window under **Reference photos**, are saved with the workspace (copied to
+`<name>-photos/` next to the `.pmws` file), and agents read them with `pm photos`.
+
 More cameras help a lot when one webcam sees the scene from a poor angle. Add a second webcam or your
 phone (virtual webcam app like DroidCam/Iris, or an MJPEG/snapshot URL from an IP camera app) under
 **Auto calibration → Cameras** or with `pm cameras add`, mark its landmarks the same way, and
@@ -260,6 +268,7 @@ src/main/media.js       Media library (images, GIFs, videos, 3D models, HTML fil
 src/main/html.js        HTML sources: offscreen pages, frames to the windows, message/eval/input
 src/shared/geometry.js  Shape meshes and OBJ/STL/PLY/GLB parsers, shared by main and renderer
 src/main/workspace.js   Workspace files: save / open / recent list
+src/main/photos.js      Reference photos (phone Photo button): library, links to shapes/faces
 src/main/api.js         HTTP API
 src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera,
                         Gray-code scan, 3D reconstruction and shape fitting (reconstruct.js)

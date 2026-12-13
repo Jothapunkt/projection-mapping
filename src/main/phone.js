@@ -105,6 +105,12 @@ function phonePage() {
   #name{width:7.5em}
   #status{flex-basis:100%;font-size:13px;color:#bbb}
   .hide{display:none!important}
+  #shot{position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;flex-direction:column;gap:10px;padding:12px 12px calc(12px + env(safe-area-inset-bottom));box-sizing:border-box;overflow:auto}
+  #shot img{flex:1;min-height:0;width:100%;object-fit:contain}
+  #shot .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  #shot select,#shot textarea{flex:1;min-width:0}
+  #shot textarea{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #555;background:#222;color:#eee;height:3.2em}
+  #flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
 </style></head><body>
 <video id="v" autoplay muted playsinline></video>
 <div id="ui">
@@ -122,8 +128,18 @@ function phonePage() {
     <option value="balanced">Balanced</option>
   </select>
   <button id="go" class="go">Start</button>
+  <button id="snap" title="Take a reference photo for the agent, e.g. a measuring tape held against a face">Photo</button>
+  <button id="pick" title="Use a photo from the camera app or the gallery">…</button>
+  <input id="file" type="file" accept="image/*" class="hide">
   <button id="ui-hide" title="Hide the controls; tap the screen to show them">Hide</button>
   <div id="status">Hold the phone in landscape and keep it still. Tap Start.</div>
+</div>
+<div id="flash"></div>
+<div id="shot" class="hide">
+  <img id="shot-img" alt="">
+  <div class="row"><span>Shows</span><select id="shot-target"></select></div>
+  <div class="row"><textarea id="shot-note" placeholder="Note for the agent, e.g. tape along the top edge, left corner at 0"></textarea></div>
+  <div class="row"><button id="shot-save" class="go">Save to workspace</button><button id="shot-retake">Retake</button><button id="shot-cancel">Cancel</button><span id="shot-status" style="font-size:13px;color:#bbb"></span></div>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -247,6 +263,117 @@ async function start() {
   }
 }
 $('go').onclick = start;
+
+// ---------- reference photos: a still picture saved with the workspace for the agent ----------
+const BASE = OFFER_URL.slice(0, -'/offer'.length);
+let shotBlob = null, shotTaken = null, shotFrom = 'camera';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Full-resolution still where the browser can (Chrome on Android), else the current video frame.
+async function grabStill() {
+  if (!stream || stream.getVideoTracks()[0].readyState === 'ended') {
+    status('Opening camera…');
+    await openCamera();
+    await sleep(800); // let exposure and focus settle
+  }
+  const track = stream.getVideoTracks()[0];
+  if (typeof ImageCapture === 'function') {
+    try {
+      const blob = await new ImageCapture(track).takePhoto();
+      if (blob && blob.size) return blob;
+    } catch {}
+  }
+  const v = $('v');
+  if (!v.videoWidth) await new Promise((r) => v.addEventListener('loadeddata', r, { once: true }));
+  return toJpeg(v, v.videoWidth, v.videoHeight);
+}
+
+function toJpeg(source, w, h, max = 4096) {
+  const k = Math.min(1, max / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * k);
+  c.height = Math.round(h * k);
+  c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+  return new Promise((r, j) => c.toBlob((b) => (b ? r(b) : j(new Error('Could not encode the photo'))), 'image/jpeg', 0.92));
+}
+
+async function loadTargets() {
+  const sel = $('shot-target');
+  const opt = (value, label) => { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; };
+  const opts = [opt('', 'Nothing in particular')];
+  let def = '';
+  try {
+    const t = await (await fetch(BASE + '/targets')).json();
+    const key = (x) => JSON.stringify({ shape: x.shape || '', face: x.face || '', surface: x.surface || '' });
+    for (const a of t.anchors || []) opts.push(opt(key(a), /^anchor/i.test(a.name) ? a.name : 'Anchor: ' + a.name));
+    for (const sh of t.shapes || []) {
+      opts.push(opt(key({ shape: sh.id }), sh.name + ' (whole ' + sh.type + ')'));
+      for (const f of sh.faces) opts.push(opt(key({ shape: sh.id, face: f }), sh.name + ' · ' + f));
+    }
+    for (const su of t.surfaces || []) opts.push(opt(key({ surface: su.id }), 'Surface: ' + su.name));
+    if (t.default && (t.default.shape || t.default.surface)) def = key(t.default);
+  } catch {}
+  const keep = sel.value;
+  sel.replaceChildren(...opts);
+  // The app's pick (the anchor face being dragged, ...) first; else what was chosen last time.
+  sel.value = def && opts.some((o) => o.value === def) ? def : opts.some((o) => o.value === keep) ? keep : '';
+}
+
+function showShot(blob, from) {
+  shotBlob = blob;
+  shotFrom = from;
+  shotTaken = new Date().toISOString();
+  const img = $('shot-img');
+  if (img.src) URL.revokeObjectURL(img.src);
+  img.src = URL.createObjectURL(blob);
+  $('shot-status').textContent = Math.round(blob.size / 1024) + ' KB';
+  $('shot').classList.remove('hide');
+  loadTargets();
+}
+
+$('snap').onclick = async (e) => {
+  e.stopPropagation();
+  try {
+    $('flash').style.opacity = 1;
+    setTimeout(() => ($('flash').style.opacity = 0), 120);
+    showShot(await grabStill(), 'camera');
+  } catch (err) { status('Photo failed: ' + err.message); }
+};
+$('pick').onclick = (e) => { e.stopPropagation(); $('file').click(); };
+$('file').onchange = async () => {
+  const f = $('file').files[0];
+  $('file').value = '';
+  if (!f) return;
+  try {
+    // Re-encode (HEIC from iPhones, huge originals) as a JPEG of at most 4096 px.
+    const bmp = await createImageBitmap(f);
+    showShot(await toJpeg(bmp, bmp.width, bmp.height), 'file');
+  } catch (err) { status('Could not read that picture: ' + err.message); }
+};
+$('shot-retake').onclick = () => { $('shot').classList.add('hide'); if (shotFrom === 'file') $('file').click(); else $('snap').click(); };
+$('shot-cancel').onclick = () => $('shot').classList.add('hide');
+$('shot-save').onclick = async () => {
+  if (!shotBlob) return;
+  const q = new URLSearchParams({ camera: phoneName, note: $('shot-note').value.trim(), takenAt: shotTaken });
+  const t = $('shot-target').value ? JSON.parse($('shot-target').value) : {};
+  q.set('shape', t.shape || '');
+  if (t.face) q.set('face', t.face);
+  if (t.surface) q.set('surface', t.surface);
+  $('shot-save').disabled = true;
+  $('shot-status').textContent = 'Saving…';
+  try {
+    const res = await fetch(BASE + '/photo?' + q, { method: 'POST', headers: { 'Content-Type': shotBlob.type || 'image/jpeg' }, body: shotBlob });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status);
+    $('shot').classList.add('hide');
+    $('shot-note').value = '';
+    status('Saved photo ' + body.id + (body.linkedTo ? ' (' + body.linkedTo + ')' : '') + '. Save the workspace in the app to keep it.');
+  } catch (err) {
+    $('shot-status').textContent = 'Not saved: ' + err.message;
+  } finally {
+    $('shot-save').disabled = false;
+  }
+};
 for (const id of ['cam', 'res', 'fps', 'pref']) $(id).onchange = () => { if (running) start(); };
 $('ui-hide').onclick = (e) => { e.stopPropagation(); $('ui').classList.add('hide'); };
 $('v').onclick = () => $('ui').classList.remove('hide');
@@ -268,10 +395,12 @@ function phoneId(v) {
 }
 
 /**
- * opts: { dataDir, port, host, onOffer({ sdp, info }) -> Promise<{ sdp }> }
+ * opts: { dataDir, port, host, onOffer({ sdp, info }) -> Promise<{ sdp }>,
+ *   onPhoto(buffer, { camera, shape, face, surface, note, takenAt }) -> photo (reference photos),
+ *   photoTargets() -> { default, anchors, shapes, surfaces } (what a photo can be linked to) }
  * Returns { urls, port, token, close() }.
  */
-async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', publicHost = null, onOffer }) {
+async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', publicHost = null, onOffer, onPhoto = null, photoTargets = null }) {
   const file = path.join(dataDir, 'phone-camera.json');
   let saved = null;
   try {
@@ -297,6 +426,25 @@ async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', public
     const p = url.pathname.replace(/\/$/, '');
     try {
       if (req.method === 'GET' && p === base) return reply(200, page, 'text/html; charset=utf-8');
+      if (req.method === 'GET' && p === `${base}/targets`) {
+        if (!photoTargets) return reply(404, { error: 'Photos are not available' });
+        return reply(200, photoTargets());
+      }
+      if (req.method === 'POST' && p === `${base}/photo`) {
+        // Raw image bytes; what it shows comes in the query (camera, shape, face, surface, note).
+        if (!onPhoto) return reply(404, { error: 'Photos are not available' });
+        const chunks = [];
+        let size = 0;
+        for await (const c of req) {
+          size += c.length;
+          if (size > 40 * 1024 * 1024) return reply(413, { error: 'Photo too large (max 40 MB)' });
+          chunks.push(c);
+        }
+        const q = url.searchParams;
+        const body = { camera: `phone:${phoneId(q.get('camera'))}` };
+        for (const k of ['shape', 'face', 'surface', 'note', 'takenAt']) if (q.has(k)) body[k] = q.get(k);
+        return reply(200, await onPhoto(Buffer.concat(chunks), body));
+      }
       if (req.method === 'POST' && p === `${base}/offer`) {
         const chunks = [];
         let size = 0;

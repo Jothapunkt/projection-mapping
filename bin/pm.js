@@ -98,6 +98,16 @@ Projector and output
   output <monitor|displayId> [--windowed]
                                      Move the output window to monitor 1, 2, 3 ... (or a display id), fullscreen by default
 
+Reference photos (taken with the phone page's Photo button, saved with the workspace)
+  photos [--shape S] [--face F] [--json]   List photos: what each shows, the user's note, your reading
+  photos get <id> [file] [--max-width N] [--crop x,y,w,h]   Save the image (default captures/photo-<id>.jpg)
+  photos take [--camera phone:<name>|main|<id>] [--shape S --face F | --surface ID] [--note "..."]
+                                     Take one with an app camera (no --shape/--surface: linked to the
+                                     anchor face being dragged, or the shape being reshaped)
+  photos add <file> [--shape S --face F | --surface ID] [--note "..."]   Add an image file
+  photos reading <id> "<text>"       Store what you read from it (e.g. "front width 0.812 m"), so no one reads it twice
+  photos note <id> "<text>" | photos link <id> <shape[.face] | surface:ID | none> | photos rm <id ...>
+
 Media
   media                              List media files
   media add <file> [file ...]        Upload images, GIFs or videos
@@ -269,7 +279,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'focus', 'boost-gain'];
+const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -594,6 +604,7 @@ const commands = {
     const r = await api('POST', '/api/workspace/save', { path: file ? path.resolve(file) : undefined, copyMedia: !!opts['copy-media'] });
     if (opts.json) return out(r);
     out(`Saved ${r.saved}${r.media.length ? ` (${r.media.length} media file${r.media.length > 1 ? 's' : ''} referenced)` : ''}`);
+    if (r.photos && r.photos.length) out(`  ${r.photos.length} reference photo${r.photos.length > 1 ? 's' : ''} copied next to it`);
     for (const w of r.warnings) out(`  warning: ${w}`);
   },
   open: async ([file]) => {
@@ -763,6 +774,82 @@ const commands = {
     }
     throw new Error('Usage: landmarks [points | set <point>=<x>,<y> ... | rm <point...|all> | overlay [file]]');
   },
+  photos: async ([sub, ...args]) => {
+    const show = (x) => {
+      const size = x.width ? ` ${x.width}x${x.height}` : '';
+      const lines = [`${x.id.padEnd(5)} ${x.linkedTo || '(not linked)'}  ${x.takenAt.replace('T', ' ').slice(0, 16)}${x.camera ? ` ${x.camera}` : ''}${size}`];
+      if (x.note) lines.push(`      note: ${x.note}`);
+      if (x.reading) lines.push(`      reading: ${x.reading}`);
+      return lines.join('\n');
+    };
+    const link = () => {
+      const b = {};
+      if (opts.shape) b.shape = opts.shape;
+      if (opts.face) b.face = opts.face;
+      if (opts.surface) b.surface = opts.surface;
+      if (typeof opts.note === 'string') b.note = opts.note;
+      return b;
+    };
+    const enc = (id) => {
+      if (!id) throw new Error(`Usage: pm photos ${sub} <id> ... (see pm help)`);
+      return encodeURIComponent(id);
+    };
+    switch (sub || 'list') {
+      case 'list':
+      case 'ls': {
+        const q = new URLSearchParams();
+        for (const k of ['shape', 'face', 'surface']) if (opts[k]) q.set(k, opts[k]);
+        const list = await api('GET', `/api/photos${q.toString() ? `?${q}` : ''}`);
+        if (opts.json) return out(list);
+        if (!list.length) return out('No reference photos. The user takes them with the Photo button on the phone camera page (pm phone).');
+        return out(list.map(show).join('\n'));
+      }
+      case 'get': {
+        const [id, file] = args;
+        const x = await api('GET', `/api/photos/${enc(id)}`);
+        const ext = opts['max-width'] || opts.crop ? '.jpg' : path.extname(x.file) || '.jpg';
+        const q = new URLSearchParams();
+        if (opts['max-width']) q.set('maxWidth', opts['max-width']);
+        if (opts.crop) q.set('crop', opts.crop);
+        const saved = await saveImage(`/api/photos/${enc(id)}/image`, file || path.join('captures', `photo-${id}${ext}`), ext, q.toString() ? `?${q}` : '');
+        return out(`${saved}\n${show(x)}`);
+      }
+      case 'take': {
+        const x = await api('POST', '/api/photos', { camera: opts.camera || 'main', ...link() });
+        return out(opts.json ? x : `Took ${show(x)}`);
+      }
+      case 'add': {
+        const [file] = args;
+        if (!file) throw new Error('Usage: pm photos add <file> [--shape S --face F] [--note "..."]');
+        const q = new URLSearchParams({ camera: 'file', ...link() });
+        const x = await api('POST', `/api/photos?${q}`, fs.readFileSync(file), { contentType: 'application/octet-stream' });
+        return out(opts.json ? x : `Added ${show(x)}`);
+      }
+      case 'note':
+      case 'reading': {
+        const [id, ...text] = args;
+        return out(show(await api('PATCH', `/api/photos/${enc(id)}`, { [sub]: text.join(' ') })));
+      }
+      case 'link': {
+        const [id, what] = args;
+        if (!what) throw new Error('Usage: pm photos link <id> <shape[.face] | surface:ID | none>');
+        let body;
+        if (what === 'none') body = { shape: null, face: null, surface: null };
+        else if (what.startsWith('surface:')) body = { shape: null, face: null, surface: what.slice(8) };
+        else {
+          const [shape, face] = what.split('.');
+          body = { shape, face: face || null, surface: null };
+        }
+        return out(show(await api('PATCH', `/api/photos/${enc(id)}`, body)));
+      }
+      case 'rm':
+        if (!args.length) throw new Error('Usage: pm photos rm <id ...>');
+        return out(await api('DELETE', `/api/photos/${args.map(encodeURIComponent).join(',')}`));
+      default:
+        throw new Error('Usage: pm photos [list|get|take|add|note|reading|link|rm] (see pm help)');
+    }
+  },
+  photo: (a) => commands.photos(a),
   phone: async () => {
     const p = await api('GET', '/api/phone');
     if (!p.enabled) return out(`Phone camera is off${p.error ? `: ${p.error}` : ''} (start the app with --phone-port <port>).`);
