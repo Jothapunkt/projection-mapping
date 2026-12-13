@@ -64,6 +64,10 @@ they need.
   edge radius) rather than bounding boxes, and keep refining until the numbers say the object fits
   (step 5). Only stop at a simpler model if the user asks for it or the object is too small to matter
   (smaller than ~2 projector pixels of difference), and say so.
+- **Check the reference photos before you ask the user for a measurement.** Run `pm photos` at the
+  start of every run. The user takes them with the phone page's **Photo** button, e.g. a measuring
+  tape held against the anchor face, and each is linked to a shape/face (see "Reference photos").
+  Read the numbers from them instead of asking; ask only for what no photo shows.
 - **Work in batches.** Put many changes into one `pm batch <file>` or `pm do "..." "..."` call. That's
   one round trip and one undo step. Add `--measure` to measure in the same call.
 - **Pick a dot color that doesn't clash with the scene,** like a key color for a greenscreen. Run
@@ -321,8 +325,11 @@ Best anchor: the largest flat rectangular face, roughly facing the projector, wi
 world origin is the middle of its lower front edge.
 
 1. `pm mode start`. `pm lens` (see "Mapping modes").
-2. Ask the user for the measured width and height of the anchor face (and the object's depth, if a
-   second face will be its side or top). Don't guess them: they set the scale of everything.
+2. The measured width and height of the anchor face (and the object's depth, if a second face will
+   be its side or top): first `pm photos` (and `pm photos get <id>` for each one that shows a tape on
+   that object). Only what no photo shows, ask the user for, and suggest they take a photo of it
+   ("drag the anchor, then tap Photo on the phone page while holding a tape against the face"). Don't
+   guess them: they set the scale of everything.
 3. `pm anchor add shelf --width 0.80 --height 1.80 --depth 0.30` (new cuboid `shelf`; `--bottom 0.4`
    if it doesn't stand on the floor). For an object already in the model:
    `pm anchor add <cuboid> --face front`. The face's corners appear on the projector as squares.
@@ -555,6 +562,34 @@ pm calibrate                                        # uses every camera with 6+ 
 - Don't trust a single camera's `measure` alone when the scene is mostly flat: it can fit the dots well
   (low rms) with a wrong pose. Compare the projector pose against the run that used all cameras.
 - `--debug` writes one debug image per camera (`calibration-<time>-<id>.png`).
+
+## Reference photos (all modes)
+
+The user can take pictures with the phone camera page (the **Photo** button next to Start, or **…**
+for a picture from the phone's camera app/gallery). Each photo is saved with the workspace (copied to
+`<workspace>-photos/` on save) and linked to what it shows: an anchor face, a shape's face, a whole
+shape or a projector-space surface. The default link is the anchor face being dragged (or the shape
+being reshaped), so "drag the anchor, take a photo with a tape on it" needs no typing. The user can add
+a note on the phone or in the config window ("Reference photos" panel).
+
+```sh
+pm photos                          # p1  Shelf (shelf.front, cuboid 0.8×1.8×0.3 m), anchor a1 ... + note/reading
+pm photos --shape shelf            # only that shape's photos (--face front narrows further)
+pm photos get p1 --max-width 1600  # saves captures/photo-p1.jpg; then look at the image
+pm photos get p1 --crop 1200,800,900,600   # a close-up of the tape (pixels of the full photo)
+pm photos reading p1 "front 0.812 x 1.795 m (tape along top and left edge)"
+```
+
+- Read measurements from them instead of asking. A tape is read where it crosses the corners or
+  edges of the face; zoom in with `--crop` rather than guessing from a small image. Read in the unit
+  printed on the tape and convert to meters.
+- Always store what you read with `pm photos reading <id> "..."`: the next run (or another agent)
+  then uses the number without reading the photo again. Say in your report which values came from
+  which photo.
+- If a photo is unreadable (blurry, tape not on the edge, corner hidden), say which value is missing
+  and ask for a new photo of it rather than for typing it in.
+- Without the phone, you can take one with any app camera: `pm photos take --camera phone:<name>
+  --shape shelf --face front --note "..."` (`--camera main` = the webcam).
 
 ## Content: HTML on faces
 
