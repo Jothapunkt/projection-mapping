@@ -2,6 +2,7 @@
 // manage media and run the webcam used for the feedback loop.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { MediaCache, buildShapes, disposeGroup, applyProjector, facesFor, faceNames } from '../shared/scene.js';
 import * as RS from '../shared/reshape.js';
 
@@ -12,6 +13,7 @@ let mediaList = await pm.listMedia();
 let displayList = await pm.displays();
 let selectedId = state.shapes[0]?.id || null;
 let view = 'orbit';
+const DEG = Math.PI / 180;
 
 const $ = (id) => document.getElementById(id);
 document.getElementById('apiInfo').textContent = `API: ${info.apiBase}/api`;
@@ -185,7 +187,63 @@ function renderProjectorPanel() {
           const s = selected();
           pm.lookAt(s ? s.position : { x: 0, y: 0, z: 0 });
         },
-      }, 'Aim at selected shape'))
+      }, 'Aim at selected shape')),
+    projectorMoveControls()
+  );
+}
+
+// Easy projector moves: a drag handle in the 3D view (move / rotate) and nudge buttons with a step.
+let projGizmo = localStorage.getItem('projGizmo') || null; // 'translate' | 'rotate' | null
+let nudgeStep = JSON.parse(localStorage.getItem('projNudge') || '{"m":0.01,"deg":0.5}');
+function setProjGizmo(mode) {
+  projGizmo = mode;
+  if (mode) localStorage.setItem('projGizmo', mode);
+  else localStorage.removeItem('projGizmo');
+  if (mode && view !== 'orbit') showView('orbit');
+  renderProjectorPanel();
+}
+function nudgeProjector(kind, axis, sign) {
+  const p = state.projector;
+  const r4 = (v) => Math.round(v * 1e4) / 1e4;
+  if (kind === 'rot') return pm.call('patchProjector', { rotation: { [axis]: Math.round((p.rotation[axis] + sign * nudgeStep.deg) * 1000) / 1000 } });
+  let d = { x: 0, y: 0, z: 0 };
+  if (axis === 'fwd') {
+    // Along the projector's view direction (it looks down its own -Z).
+    const v = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(p.rotation.x * DEG, p.rotation.y * DEG, p.rotation.z * DEG, 'YXZ'));
+    d = { x: v.x, y: v.y, z: v.z };
+  } else d[axis] = 1;
+  return pm.call('patchProjector', { position: { x: r4(p.position.x + sign * nudgeStep.m * d.x), y: r4(p.position.y + sign * nudgeStep.m * d.y), z: r4(p.position.z + sign * nudgeStep.m * d.z) } });
+}
+function projectorMoveControls() {
+  const btn = (label, title, fn) => h('button', { class: 'small', title, onclick: fn }, label);
+  const setStep = (patch) => {
+    nudgeStep = { ...nudgeStep, ...patch };
+    localStorage.setItem('projNudge', JSON.stringify(nudgeStep));
+  };
+  const stepSel = (opts, key, unit) => {
+    const el = h('select', { title: 'Step per click' }, opts.map((v) => h('option', { value: v }, `${key === 'm' ? (v < 0.01 ? `${v * 1000} mm` : `${v * 100} cm`) : `${v}°`}`)));
+    el.value = String(nudgeStep[key]);
+    el.addEventListener('change', () => setStep({ [key]: parseFloat(el.value) }));
+    return el;
+  };
+  return h('div', { class: 'face' },
+    h('div', { class: 'face-title' }, 'Move the projector'),
+    h('div', { class: 'row' },
+      h('button', { class: projGizmo === 'translate' ? 'active' : '', title: 'Arrows on the projector in the 3D view: drag one to move it along that axis (W)', onclick: () => setProjGizmo(projGizmo === 'translate' ? null : 'translate') }, 'Drag to move'),
+      h('button', { class: projGizmo === 'rotate' ? 'active' : '', title: 'Rings on the projector in the 3D view: drag one to turn it (E)', onclick: () => setProjGizmo(projGizmo === 'rotate' ? null : 'rotate') }, 'Drag to turn')),
+    field('Move', stepSel([0.001, 0.005, 0.01, 0.05, 0.1], 'm')),
+    h('div', { class: 'row' },
+      btn('← X', 'Left (−X)', () => nudgeProjector('pos', 'x', -1)), btn('X →', 'Right (+X)', () => nudgeProjector('pos', 'x', 1)),
+      btn('↓ Y', 'Down', () => nudgeProjector('pos', 'y', -1)), btn('Y ↑', 'Up', () => nudgeProjector('pos', 'y', 1)),
+      btn('Z −', 'Away from the viewer (−Z)', () => nudgeProjector('pos', 'z', -1)), btn('Z +', 'Toward the viewer (+Z)', () => nudgeProjector('pos', 'z', 1))),
+    h('div', { class: 'row' },
+      btn('Closer', 'Along its view direction, toward the objects', () => nudgeProjector('pos', 'fwd', 1)), btn('Farther', 'Along its view direction, away from the objects', () => nudgeProjector('pos', 'fwd', -1))),
+    field('Turn', stepSel([0.1, 0.25, 0.5, 1, 5], 'deg')),
+    h('div', { class: 'row' },
+      btn('Tilt ↓', 'Pitch down', () => nudgeProjector('rot', 'x', -1)), btn('Tilt ↑', 'Pitch up', () => nudgeProjector('rot', 'x', 1)),
+      btn('Pan ←', 'Yaw left', () => nudgeProjector('rot', 'y', 1)), btn('Pan →', 'Yaw right', () => nudgeProjector('rot', 'y', -1)),
+      btn('Roll ↺', 'Roll counter-clockwise', () => nudgeProjector('rot', 'z', 1)), btn('Roll ↻', 'Roll clockwise', () => nudgeProjector('rot', 'z', -1))),
+    h('div', { class: 'muted small' }, 'Every click is one undo step (Ctrl+Z).')
   );
 }
 
@@ -553,6 +611,92 @@ const projHelper = new THREE.CameraHelper(frustumCam);
 const projBody = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.06, 0.1), new THREE.MeshBasicMaterial({ color: 0xdddddd, wireframe: true }));
 helpers.add(projHelper, projBody);
 
+// Projector drag handle: a stand-in object at the projector's pose, moved by TransformControls.
+const projProxy = new THREE.Object3D();
+projProxy.rotation.order = 'YXZ';
+scene.add(projProxy);
+const projGizmoCtl = new TransformControls(orbitCam, canvas);
+projGizmoCtl.setSize(0.8);
+helpers.add(projGizmoCtl.getHelper());
+let projDragSent = 0;
+let projDragPatch = null;
+projGizmoCtl.addEventListener('dragging-changed', (e) => {
+  controls.enabled = !e.value && view === 'orbit';
+  if (e.value) downAt = null;
+  if (!e.value && projDragPatch) {
+    const patch = projDragPatch;
+    projDragPatch = null;
+    pm.call('patchProjector', patch);
+  }
+});
+projGizmoCtl.addEventListener('objectChange', () => {
+  const r = (v, k) => Math.round(v * k) / k;
+  const e = projProxy.rotation;
+  const patch = {
+    position: { x: r(projProxy.position.x, 1e4), y: r(projProxy.position.y, 1e4), z: r(projProxy.position.z, 1e4) },
+    rotation: { x: r(e.x / DEG, 1e3), y: r(e.y / DEG, 1e3), z: r(e.z / DEG, 1e3) },
+  };
+  projDragPatch = patch;
+  state = { ...state, projector: { ...state.projector, ...patch } };
+  const now = performance.now();
+  if (now - projDragSent > 60) {
+    projDragSent = now;
+    pm.call('patchProjector', patch, { live: true });
+  }
+});
+function syncProjGizmo() {
+  const on = projGizmo && view === 'orbit';
+  if (on && !projGizmoCtl.object) projGizmoCtl.attach(projProxy);
+  if (!on && projGizmoCtl.object) projGizmoCtl.detach();
+  if (on) projGizmoCtl.setMode(projGizmo);
+  if (!projGizmoCtl.dragging) {
+    const p = state.projector;
+    projProxy.position.set(p.position.x, p.position.y, p.position.z);
+    projProxy.rotation.set(p.rotation.x * DEG, p.rotation.y * DEG, p.rotation.z * DEG, 'YXZ');
+  }
+}
+window.addEventListener('keydown', (e) => {
+  if (!projGizmo || view !== 'orbit' || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  if (e.key === 'w' || e.key === 'W') setProjGizmo('translate');
+  if (e.key === 'e' || e.key === 'E') setProjGizmo('rotate');
+});
+
+// Estimated webcam poses (from calibration): a small frustum and a label per camera.
+const cameraMarks = new THREE.Group();
+helpers.add(cameraMarks);
+let cameraMarksKey = '';
+let cameraLabels = [];
+function cameraPoses() {
+  const c = state.calibration;
+  const out = [];
+  if (c.camera) out.push({ id: 'main', name: 'Webcam', pose: c.camera, lens: c.lens });
+  for (const cam of c.cameras || []) if (cam.camera) out.push({ id: cam.id, name: cam.name || cam.id, pose: cam.camera, lens: cam.lens });
+  return out;
+}
+function syncCameraMarks() {
+  const poses = cameraPoses();
+  const key = JSON.stringify(poses.map((p) => [p.id, p.name, p.pose, p.lens && [p.lens.width, p.lens.height]]));
+  if (key === cameraMarksKey) return;
+  cameraMarksKey = key;
+  cameraMarks.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) o.material.dispose();
+  });
+  cameraMarks.clear();
+  cameraLabels = [];
+  for (const c of poses) {
+    const cam = new THREE.PerspectiveCamera();
+    applyProjector(cam, { ...c.pose, near: 0.01, far: 0.25 }, c.lens ? c.lens.width / c.lens.height : 16 / 9);
+    const helper = new THREE.CameraHelper(cam);
+    helper.setColors(new THREE.Color(0x40c057), new THREE.Color(0x40c057), new THREE.Color(0x8ce99a), new THREE.Color(0x40c057), new THREE.Color(0x2f9e44));
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.04, 0.04), new THREE.MeshBasicMaterial({ color: 0x40c057, wireframe: true }));
+    body.position.copy(cam.position);
+    body.quaternion.copy(cam.quaternion);
+    cameraMarks.add(cam, helper, body);
+    cameraLabels.push({ text: `${c.name} (estimated)`, at: cam.position.clone() });
+  }
+}
+
 let shapes = null;
 let selectionBox = null;
 function rebuildScene() {
@@ -628,6 +772,7 @@ function drawReshape() {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
   reshapePts = [];
+  if (viewRect && view === 'orbit') drawViewLabels(g, viewRect);
   if (!cage || !viewRect) return;
   const r = viewRect;
   const now = performance.now();
@@ -642,6 +787,25 @@ function drawReshape() {
     return [r.x + ((v.x + 1) / 2) * r.w, r.y + ((1 - v.y) / 2) * r.h];
   };
   reshapePts = RS.drawCage(g, cage, at, { selected: reshapeDot, hidden: reshapeHidden, label: `${cage.id} · ` });
+}
+
+/** Names next to the projector and the estimated webcams in the 3D view. */
+function drawViewLabels(g, r) {
+  const items = [{ text: 'Projector', at: projCam.position, color: '#dddddd' }, ...cameraLabels.map((l) => ({ ...l, color: '#8ce99a' }))];
+  g.save();
+  g.font = '12px sans-serif';
+  g.lineWidth = 3;
+  g.strokeStyle = 'rgba(0,0,0,0.8)';
+  for (const it of items) {
+    const v = it.at.clone().project(r.camera);
+    if (v.z > 1 || v.z < -1) continue;
+    const x = r.x + ((v.x + 1) / 2) * r.w + 10;
+    const y = r.y + ((1 - v.y) / 2) * r.h - 10;
+    g.fillStyle = it.color;
+    g.strokeText(it.text, x, y);
+    g.fillText(it.text, x, y);
+  }
+  g.restore();
 }
 
 function showReshape(deform) {
@@ -736,6 +900,8 @@ function renderPreview() {
   projHelper.update();
   projBody.position.copy(projCam.position);
   projBody.quaternion.copy(projCam.quaternion);
+  syncProjGizmo();
+  syncCameraMarks();
   media.update(performance.now());
 
   renderer.setViewport(0, 0, w, h);
