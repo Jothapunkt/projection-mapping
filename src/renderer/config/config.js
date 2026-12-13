@@ -371,6 +371,52 @@ $('addHtml').onclick = async () => {
   }
 };
 
+// Reference photos (src/main/photos.js): thumbnails, what each shows, the note for the agent.
+let photoKey = '';
+function renderPhotos() {
+  const list = state.photos || [];
+  const key = JSON.stringify([list, state.shapes.map((x) => [x.id, x.name, Object.keys(x.faces)]), (state.surfaces || []).map((x) => [x.id, x.name])]);
+  if (key === photoKey) return;
+  photoKey = key;
+  const linkKey = (p) => JSON.stringify([p.shape || '', p.face || '', p.surface || '']);
+  const options = [['["","",""]', 'Not linked']];
+  for (const su of (state.surfaces || []).filter((x) => x.source?.anchor)) options.push([JSON.stringify([su.source.anchor.shape, su.source.anchor.face, su.id]), /^anchor/i.test(su.name || '') ? su.name : `Anchor ${su.name || su.id}`]);
+  for (const sh of state.shapes) {
+    options.push([JSON.stringify([sh.id, '', '']), `${sh.name || sh.id} (whole)`]);
+    for (const f of Object.keys(sh.faces)) options.push([JSON.stringify([sh.id, f, '']), `${sh.name || sh.id} · ${f}`]);
+  }
+  for (const su of (state.surfaces || []).filter((x) => !x.source?.anchor)) options.push([JSON.stringify(['', '', su.id]), `Surface ${su.name || su.id}`]);
+  $('photoList').replaceChildren(...list.map((p) => {
+    const url = `${info.apiBase}/photos/${encodeURIComponent(p.id)}`;
+    const cur = linkKey(p);
+    const sel = h('select', { class: 'small', style: 'width:100%', onchange: (e) => {
+      const [shape, face, surface] = JSON.parse(e.target.value);
+      pm.call('patchPhoto', p.id, { shape: shape || null, face: face || null, surface: surface || null }).catch((err) => ($('viewHint').textContent = err.message));
+    } }, ...(options.some(([v]) => v === cur) ? options : [...options, [cur, `${p.shape || ''}${p.face ? `.${p.face}` : ''}${p.surface ? ` ${p.surface}` : ''} (missing)`]]).map(([v, l]) => h('option', { value: v }, l)));
+    sel.value = cur;
+    const note = h('textarea', { class: 'small', rows: 2, style: 'width:100%; box-sizing:border-box; font:inherit', placeholder: 'Note for the agent', onchange: (e) => pm.call('patchPhoto', p.id, { note: e.target.value }) });
+    note.value = p.note || '';
+    return h('div', { class: 'row', style: 'align-items:flex-start; gap:6px' },
+      h('img', { src: `${url}?maxWidth=240`, style: 'width:90px; height:68px; object-fit:cover; border-radius:4px; cursor:zoom-in; flex:none', title: 'Show large', onclick: () => showPhoto(url) }),
+      h('div', { style: 'flex:1; min-width:0; display:flex; flex-direction:column; gap:3px' },
+        h('div', { class: 'small' }, h('b', {}, p.id), h('span', { class: 'muted' }, ` ${p.takenAt.replace('T', ' ').slice(0, 16)} · ${p.camera || ''}`)),
+        sel, note,
+        p.reading ? h('div', { class: 'small muted', title: 'What the agent read from it' }, `Agent: ${p.reading}`) : null),
+      h('button', { class: 'small danger', title: 'Remove (undo brings it back)', onclick: () => pm.call('removePhotos', [p.id]) }, '×'));
+  }));
+  if (!list.length) $('photoList').replaceChildren(h('p', { class: 'muted small' }, 'No photos yet.'));
+}
+
+function showPhoto(url) {
+  const box = h('div', { style: 'position:fixed; inset:0; background:rgba(0,0,0,.88); z-index:1000; display:flex; align-items:center; justify-content:center; cursor:zoom-out' },
+    h('img', { src: `${url}?maxWidth=2400`, style: 'max-width:96vw; max-height:96vh; object-fit:contain' }));
+  const close = () => (box.remove(), removeEventListener('keydown', esc));
+  const esc = (e) => e.key === 'Escape' && close();
+  box.onclick = close;
+  addEventListener('keydown', esc);
+  document.body.append(box);
+}
+
 // Rebuild panels only when their structure changes; otherwise just refresh values.
 let structureKey = '';
 function render() {
@@ -384,6 +430,7 @@ function render() {
     state.mapping.mode, (state.surfaces || []).map((x) => [x.id, x.face.kind]), state.settings.surfaceEdit, state.settings.shapeEdit, !!s?.deform, !!state.calibration.lens, state.calibration.cameras.map((c) => !!c.lens),
   ]);
   renderShapeList();
+  renderPhotos();
   if (key !== structureKey) {
     structureKey = key;
     bindings = [];

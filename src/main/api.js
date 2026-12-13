@@ -361,6 +361,33 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
     return q.get('format') === 'jpeg' ? { type: 'image/jpeg', buffer: img.toJPEG(85) } : png(img.toPNG());
   });
 
+  // Reference photos (src/main/photos.js): pictures from the phone, linked to a shape/face
+  const photoQuery = (q) => ({ shape: q.get('shape') || null, face: q.get('face') || null, surface: q.get('surface') || null });
+  const photoImageOpts = (q) => ({
+    maxWidth: q.has('maxWidth') ? parseInt(q.get('maxWidth'), 10) : 0,
+    crop: parseCrop(q),
+    format: q.get('format') === 'png' ? 'png' : q.has('maxWidth') || q.has('crop') || q.get('format') === 'jpeg' ? 'jpeg' : 'original',
+    quality: q.has('quality') ? parseInt(q.get('quality'), 10) : 88,
+  });
+  route('GET', '/api/photos', (req, p, q) => services.photos.list(photoQuery(q)));
+  route('GET', '/api/photos/targets', () => services.photos.targets());
+  route('POST', '/api/photos', async (req, p, q) => {
+    const type = req.headers['content-type'] || '';
+    if (type.startsWith('application/json')) {
+      const body = await readJson(req);
+      if (body.path) return services.photos.add(fs.readFileSync(String(body.path)), body);
+      if (body.data) return services.photos.add(Buffer.from(String(body.data), 'base64'), body);
+      return services.photos.take(body); // { camera: "phone:<name>" | "main" | <camera id>, ... }
+    }
+    const body = {};
+    for (const k of ['shape', 'face', 'surface', 'note', 'camera', 'takenAt', 'target']) if (q.has(k)) body[k] = q.get(k);
+    return services.photos.add(await readBody(req), body);
+  });
+  route('GET', '/api/photos/:id', (req, p) => services.photos.get(p.id));
+  route('GET', '/api/photos/:id/image', (req, p, q) => services.photos.image(p.id, photoImageOpts(q)));
+  route('PATCH', '/api/photos/:id', async (req, p) => services.photos.patch(p.id, await readJson(req)));
+  route('DELETE', '/api/photos/:id', (req, p) => services.photos.remove(p.id.split(',')));
+
   // Media library
   route('GET', '/api/media', () => media.list());
   // 3D models (mesh shapes) and the geometry of any shape
@@ -409,6 +436,12 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
         const { file, type } = media.resolve(decodeURIComponent(url.pathname.slice(7)));
         // HTML files are served as text: a page on the API's origin could otherwise drive the API.
         return send(res, 200, fs.readFileSync(file), type === 'text/html' ? 'text/plain; charset=utf-8' : type);
+      }
+
+      // Photo thumbnails for the config window (same reasoning as media): /photos/<id>?maxWidth=320
+      if (req.method === 'GET' && url.pathname.startsWith('/photos/') && services.photos) {
+        const r = services.photos.image(decodeURIComponent(url.pathname.slice(8)), photoImageOpts(url.searchParams));
+        return send(res, 200, r.buffer, r.type);
       }
 
       if (token) {

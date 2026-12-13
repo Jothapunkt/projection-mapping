@@ -168,6 +168,36 @@ function htmlUsage(state) {
   return used;
 }
 
+// ---------- reference photos (src/main/photos.js): pictures for the agent, linked to a shape/face ----------
+const PHOTO_ID = /^[\w.-]{1,64}$/;
+const PHOTO_FILE = /^[\w.-]{1,96}$/;
+const shortText = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+
+/**
+ * One reference photo: file (in the photo library), what it shows (shape + face and/or surface, all
+ * optional), the user's note, what an agent read from it (reading), and where it came from.
+ */
+function normalizePhoto(p) {
+  p = isObj(p) ? p : {};
+  const out = { id: String(p.id || ''), file: String(p.file || '') };
+  for (const k of ['shape', 'face', 'surface']) if (typeof p[k] === 'string' && p[k]) out[k] = p[k].slice(0, 64);
+  out.note = shortText(p.note, 2000);
+  out.reading = shortText(p.reading, 2000);
+  out.camera = shortText(p.camera, 64);
+  out.takenAt = typeof p.takenAt === 'string' && !Number.isNaN(Date.parse(p.takenAt)) ? p.takenAt : new Date(0).toISOString();
+  for (const k of ['width', 'height']) if (Number.isFinite(p[k]) && p[k] > 0) out[k] = Math.round(p[k]);
+  return out;
+}
+
+function photoList(list) {
+  const out = [];
+  for (const p of Array.isArray(list) ? list : []) {
+    const n = normalizePhoto(p);
+    if (PHOTO_ID.test(n.id) && PHOTO_FILE.test(n.file) && !out.some((x) => x.id === n.id)) out.push(n);
+  }
+  return out;
+}
+
 // ---------- projector-space surfaces: 2D regions of the projector image (projector-space mode) ----------
 const SURFACE_ID = /^[\w.-]{1,64}$/;
 
@@ -477,6 +507,8 @@ function normalizeState(s) {
     groups,
     shapes,
     html: htmlSourceList(s.html),
+    // Reference photos for the agent (measuring tape on a face, ...), see src/main/photos.js.
+    photos: photoList(s.photos),
   };
 }
 
@@ -688,6 +720,62 @@ class SceneStore extends EventEmitter {
     ids = ids && [].concat(ids).length ? [].concat(ids) : this.state.surfaces.map((x) => x.id);
     ids.forEach((x) => this.getSurface(x));
     this._commit({ ...this.state, surfaces: this.state.surfaces.filter((x) => !ids.includes(x.id)) });
+    return { removed: ids };
+  }
+
+  // ---------- reference photos ----------
+  getPhoto(id) {
+    const p = this.state.photos.find((x) => x.id === id);
+    if (!p) throw httpError(404, `No photo "${id}" (photos: ${this.state.photos.map((x) => x.id).join(', ') || 'none'})`);
+    return clone(p);
+  }
+
+  checkPhotoLink(fields) {
+    // An anchor surface alone: link its shape and face too.
+    const su = fields.surface && !fields.shape && this.state.surfaces.find((x) => x.id === fields.surface);
+    if (su && su.source && su.source.anchor) Object.assign(fields, { shape: su.source.anchor.shape, face: su.source.anchor.face });
+    if (fields.shape) {
+      const sh = this.state.shapes.find((x) => x.id === fields.shape);
+      if (!sh) throw httpError(404, `No shape "${fields.shape}"`);
+      if (fields.face && !sh.faces[fields.face]) throw httpError(400, `Shape "${sh.id}" has no face "${fields.face}" (${Object.keys(sh.faces).join(', ')})`);
+    } else if (fields.face) throw httpError(400, 'A face needs its shape');
+    if (fields.surface && !this.state.surfaces.some((x) => x.id === fields.surface)) throw httpError(404, `No surface "${fields.surface}"`);
+  }
+
+  /** Add a photo whose file is already in the photo library. Gets the next free id p1, p2, ... */
+  addPhoto(fields) {
+    if (!isObj(fields) || !fields.file) throw httpError(400, 'A photo needs its file');
+    this.checkPhotoLink(fields);
+    // Count up from the highest id, so a removed photo's id is not handed to the next one.
+    const n = this.state.photos.reduce((m, x) => Math.max(m, /^p(\d+)$/.test(x.id) ? Number(x.id.slice(1)) : 0), 0) + 1;
+    const id = `p${n}`;
+    this._commit({ ...this.state, photos: [...this.state.photos, { takenAt: new Date().toISOString(), ...fields, id }] });
+    return this.getPhoto(id);
+  }
+
+  /** Change a photo's note, reading or link. shape/face/surface null (or "") removes that part of the link. */
+  patchPhoto(id, patch) {
+    const cur = this.getPhoto(id);
+    if (!isObj(patch)) throw httpError(400, 'Body must be a JSON object');
+    const next = { ...cur };
+    for (const k of ['note', 'reading']) if (patch[k] !== undefined) next[k] = String(patch[k] ?? '');
+    for (const k of ['shape', 'face', 'surface']) {
+      if (patch[k] === undefined) continue;
+      if (patch[k] === null || patch[k] === '') delete next[k];
+      else next[k] = String(patch[k]);
+    }
+    if (patch.shape !== undefined && patch.face === undefined && next.shape !== cur.shape) delete next.face;
+    this.checkPhotoLink(next);
+    this._commit({ ...this.state, photos: this.state.photos.map((x) => (x.id === id ? next : x)) });
+    return this.getPhoto(id);
+  }
+
+  /** Remove photos from the scene (the image files stay in the library, so undo brings them back). */
+  removePhotos(ids) {
+    ids = [].concat(ids || []);
+    if (!ids.length) throw httpError(400, 'Name the photos to remove');
+    ids.forEach((x) => this.getPhoto(x));
+    this._commit({ ...this.state, photos: this.state.photos.filter((x) => !ids.includes(x.id)) });
     return { removed: ids };
   }
 
@@ -1106,6 +1194,7 @@ module.exports = {
   shelfOps,
   normalizeShape,
   normalizeHtmlSource,
+  normalizePhoto,
   htmlUsage,
   defaultState,
   deepMerge,

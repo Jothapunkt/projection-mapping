@@ -7,6 +7,8 @@
 // used file is stored with a path relative to the workspace file (absolute only when that's not
 // possible, e.g. another drive on Windows). With copyMedia the files are copied next to the workspace
 // first, so the folder can be moved or shared as a whole.
+// Reference photos (src/main/photos.js) always travel with the workspace: they are copied into
+// "<workspace>-photos/" next to the file on every save.
 
 const fs = require('fs');
 const path = require('path');
@@ -69,10 +71,11 @@ class WorkspaceManager extends EventEmitter {
    * store: SceneStore, media: MediaLibrary,
    * file: where the recent list and the current workspace path are kept (null = in memory only).
    */
-  constructor({ store, media, file = null }) {
+  constructor({ store, media, photos = null, file = null }) {
     super();
     this.store = store;
     this.media = media;
+    this.photos = photos; // PhotoLibrary (null: photos are not copied)
     this.file = file;
     this.current = null; // absolute path of the open workspace file
     this.recentList = [];
@@ -135,8 +138,8 @@ class WorkspaceManager extends EventEmitter {
     } catch (err) {
       throw httpError(err.code === 'ENOENT' ? 404 : 400, err.code === 'ENOENT' ? `No file ${file}` : `${file} is not valid JSON: ${err.message}`);
     }
-    if (j && j.format === FORMAT) return { scene: j.scene || {}, media: Array.isArray(j.media) ? j.media : [], legacy: false };
-    if (j && (Array.isArray(j.shapes) || j.projector)) return { scene: j, media: [], legacy: true };
+    if (j && j.format === FORMAT) return { scene: j.scene || {}, media: Array.isArray(j.media) ? j.media : [], photoFiles: Array.isArray(j.photos) ? j.photos : [], legacy: false };
+    if (j && (Array.isArray(j.shapes) || j.projector)) return { scene: j, media: [], photoFiles: [], legacy: true };
     throw httpError(400, `${file} is not a projection mapping workspace`);
   }
 
@@ -200,7 +203,27 @@ class WorkspaceManager extends EventEmitter {
       });
     }
 
-    const doc = { format: FORMAT, version: 1, savedAt: new Date().toISOString(), scene, media };
+    // Reference photos: always copied next to the workspace.
+    const photos = [];
+    if (this.photos && scene.photos.length) {
+      const photoDir = path.join(dir, `${path.basename(file, path.extname(file))}-photos`);
+      for (const name of [...new Set(scene.photos.map((p) => p.file))].sort()) {
+        let src;
+        try {
+          src = this.photos.resolve(name).file;
+        } catch {
+          warnings.push(`Photo file "${name}" is missing from the photo library`);
+          photos.push({ name, missing: true });
+          continue;
+        }
+        fs.mkdirSync(photoDir, { recursive: true });
+        const dst = path.join(photoDir, name);
+        if (!sameFile(src, dst)) fs.copyFileSync(src, dst);
+        photos.push({ name, path: toSlash(path.relative(dir, dst)), bytes: fs.statSync(dst).size });
+      }
+    }
+
+    const doc = { format: FORMAT, version: 1, savedAt: new Date().toISOString(), scene, media, photos };
     const tmp = `${file}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(doc, null, 2));
     fs.renameSync(tmp, file);
@@ -209,7 +232,7 @@ class WorkspaceManager extends EventEmitter {
     this.baseline = JSON.stringify(scene);
     this._touch(file);
     this._changed();
-    return { ...this.status(), saved: file, media, warnings };
+    return { ...this.status(), saved: file, media, photos, warnings };
   }
 
   /**
@@ -220,7 +243,7 @@ class WorkspaceManager extends EventEmitter {
   open(file) {
     if (!file) throw httpError(400, 'Give the path of a workspace file');
     file = path.resolve(String(file));
-    const { scene, media, legacy } = this._readFile(file);
+    const { scene, media, photoFiles, legacy } = this._readFile(file);
     const dir = path.dirname(file);
     const warnings = [];
     const imported = [];
@@ -253,6 +276,20 @@ class WorkspaceManager extends EventEmitter {
     }
     const next = normalizeState(scene);
     renameMedia(next, renames);
+    // Reference photos: bring the files next to the workspace into the photo library.
+    const photoRenames = {};
+    if (this.photos) {
+      const known = new Map(photoFiles.filter((p) => p && typeof p.name === 'string').map((p) => [p.name, p]));
+      for (const name of new Set(next.photos.map((p) => p.file))) {
+        const m = known.get(name);
+        const src = m && m.path && path.resolve(dir, m.path);
+        if (src && fs.existsSync(src)) {
+          const got = this.photos.importFile(src, name);
+          if (got !== name) photoRenames[name] = got;
+        } else if (!this.photos.has(name)) warnings.push(`Photo file "${name}" not found${src ? ` (looked in ${src})` : ''}`);
+      }
+      for (const p of next.photos) if (photoRenames[p.file]) p.file = photoRenames[p.file];
+    }
     // Keep what the projector is showing right now (pattern, blackout, dots).
     const live = this.store.get().settings;
     next.settings = { ...(next.settings || {}) };
@@ -265,7 +302,7 @@ class WorkspaceManager extends EventEmitter {
     this.baseline = JSON.stringify(workspaceScene(scene));
     this._touch(file);
     this._changed();
-    return { ...this.status(), opened: file, imported, renamed: renames, warnings, state: this.store.get() };
+    return { ...this.status(), opened: file, imported, renamed: renames, photosRenamed: photoRenames, warnings, state: this.store.get() };
   }
 
   /** Start an untitled workspace: no shapes or groups. The projector, its calibration and the cameras are kept by default (landmarks are dropped: they name shapes). */

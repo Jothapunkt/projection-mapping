@@ -12,6 +12,7 @@ const { createLensCalibrator, createUndistorter } = require('./calib/lenscal');
 const { WorkspaceManager, EXTENSION } = require('./workspace');
 const { createHtmlHost } = require('./html');
 const { startPhoneServer } = require('./phone');
+const { PhotoLibrary, createPhotoService } = require('./photos');
 
 // ---------- options ----------
 function arg(name, fallback) {
@@ -52,7 +53,9 @@ const store = new SceneStore(OPTS.project);
 const media = new MediaLibrary(OPTS.mediaDir);
 // 3D models (OBJ/STL/PLY/GLB) for mesh shapes live in the media folder too.
 require('./calib/meshcast').setModelDir(OPTS.mediaDir);
-const workspace = new WorkspaceManager({ store, media, file: path.join(OPTS.dataDir, 'workspaces.json') });
+// Reference photos (src/main/photos.js), e.g. a measuring tape held against a face.
+const photoLibrary = new PhotoLibrary(path.join(OPTS.dataDir, 'photos'));
+const workspace = new WorkspaceManager({ store, media, photos: photoLibrary, file: path.join(OPTS.dataDir, 'workspaces.json') });
 let configWin = null;
 let outputWin = null;
 let html = null; // HTML source host (src/main/html.js)
@@ -719,8 +722,21 @@ const services = {
   },
 };
 
+services.photos = createPhotoService({
+  store,
+  library: photoLibrary,
+  grab: async ({ camera }) => (await services.webcamFrame({ camera, format: 'jpeg', quality: 92 })).buffer,
+  transform(buffer, { maxWidth = 0, crop = null, format = 'jpeg', quality = 88 } = {}) {
+    let img = nativeImage.createFromBuffer(buffer);
+    if (img.isEmpty()) throw Object.assign(new Error('Could not decode the photo'), { status: 500 });
+    if (crop) img = img.crop({ x: Math.round(crop.x), y: Math.round(crop.y), width: Math.round(crop.width), height: Math.round(crop.height) });
+    img = resizeImage(img, maxWidth);
+    return format === 'png' ? { type: 'image/png', buffer: img.toPNG() } : { type: 'image/jpeg', buffer: img.toJPEG(quality) };
+  },
+});
+
 // Methods the config window may call over IPC.
-const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchMapping', 'setWarp', 'addSurfaces', 'patchSurface', 'removeSurfaces', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'addShape', 'patchShape', 'reshapeShape', 'setFaces', 'removeShape', 'undo', 'redo'];
+const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchMapping', 'setWarp', 'addSurfaces', 'patchSurface', 'removeSurfaces', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'patchPhoto', 'removePhotos', 'addShape', 'patchShape', 'reshapeShape', 'setFaces', 'removeShape', 'undo', 'redo'];
 
 ipcMain.handle('pm:info', () => ({
   apiBase: `http://${OPTS.host === '0.0.0.0' ? '127.0.0.1' : OPTS.host}:${OPTS.port}`,
@@ -823,6 +839,12 @@ app.whenReady().then(async () => {
         port: OPTS.phonePort,
         publicHost: OPTS.phoneHost,
         onOffer: (offer) => requestRenderer(configWin, 'phone:offer', offer, 15000),
+        onPhoto: (buffer, body) => {
+          const p = services.photos.add(buffer, body);
+          if (configWin && !configWin.isDestroyed()) configWin.webContents.send('pm:toast', `Photo ${p.id} from ${p.camera || 'the phone'}${p.linkedTo ? ` linked to ${p.linkedTo}` : ''}`);
+          return p;
+        },
+        photoTargets: () => services.photos.targets(),
       });
       console.log(`Phone camera: open ${phoneServer.urls.join(' or ')} on the phone`);
     } catch (err) {
