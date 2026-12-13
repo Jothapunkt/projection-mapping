@@ -11,7 +11,11 @@ const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { BrowserWindow, session } = require('electron');
-const { htmlUsage, httpError } = require('./state');
+const { htmlUsage, htmlPageSize, httpError } = require('./state');
+const WIDGETS = require('../widgets/catalog');
+
+// Prebuilt widgets (src/widgets): one page runs any of them, chosen by its address.
+const WIDGET_PAGE = path.join(__dirname, '..', 'widgets', 'widget.html');
 
 const CONSOLE_KEEP = 30;
 // The config window's 3D preview gets fewer frames than the projector.
@@ -25,6 +29,20 @@ const PARTIAL_MAX = 0.5;
 function createHtmlHost({ store, mediaDir, cacheDir, apiPort, windows }) {
   const entries = new Map(); // id -> entry
   let used = {};
+
+  // Width / height of the projector output, for the aspect of projector-space surfaces.
+  function outputAspect() {
+    const w = windows().output;
+    if (!w || w.isDestroyed()) return 16 / 9;
+    const [width, height] = w.getContentSize();
+    return width > 0 && height > 0 ? width / height : 16 / 9;
+  }
+
+  /** The source as the page is run: widgets get the size of the face they are shown on. */
+  function effective(spec, state = store.get()) {
+    const size = htmlPageSize(state, spec, used[spec.id], outputAspect());
+    return size ? { ...spec, ...size } : spec;
+  }
 
   // ---------- session: sandbox for all HTML sources ----------
   const ses = session.fromPartition('persist:pm-html');
@@ -43,7 +61,7 @@ function createHtmlHost({ store, mediaDir, cacheDir, apiPort, windows }) {
 
   // ---------- loading ----------
   function contentKey(spec) {
-    return JSON.stringify([spec.kind, spec[spec.kind], spec.transparent]);
+    return JSON.stringify([spec.kind, spec[spec.kind], spec.options, spec.transparent]);
   }
 
   function resolveFile(file) {
@@ -82,6 +100,10 @@ function createHtmlHost({ store, mediaDir, cacheDir, apiPort, windows }) {
     try {
       if (s.kind === 'url') p = wc.loadURL(s.url);
       else if (s.kind === 'file') p = wc.loadFile(resolveFile(s.file));
+      else if (s.kind === 'widget') {
+        if (!WIDGETS.get(s.widget)) throw new Error(`Unknown widget "${s.widget}"`);
+        p = wc.loadFile(WIDGET_PAGE, { query: { w: s.widget, o: JSON.stringify(s.options || {}), t: s.transparent ? '1' : '0' } });
+      }
       else p = wc.loadFile(markupFile(s));
     } catch (err) {
       e.error = err.message;
@@ -260,7 +282,8 @@ function createHtmlHost({ store, mediaDir, cacheDir, apiPort, windows }) {
         entries.delete(id);
       }
     }
-    for (const spec of state.html) {
+    for (const stored of state.html) {
+      const spec = effective(stored, state);
       let e = entries.get(spec.id);
       const isUsed = !!used[spec.id];
       if (!e) {
@@ -295,7 +318,7 @@ function createHtmlHost({ store, mediaDir, cacheDir, apiPort, windows }) {
 
   // ---------- API helpers ----------
   function entry(id, { start = true } = {}) {
-    const spec = store.getHtml(id); // 404 if unknown
+    const spec = effective(store.getHtml(id)); // 404 if unknown
     let e = entries.get(id);
     if (!e && start) {
       e = { id, spec, win: null, painting: false, image: null, size: { width: 0, height: 0 }, version: 0, sent: {}, frames: 0, fpsTimes: [], console: [], contents: new Map(), lastMessage: undefined, error: null, loaded: false, created: Date.now() };
@@ -349,7 +372,7 @@ function createHtmlHost({ store, mediaDir, cacheDir, apiPort, windows }) {
   }
 
   function status(id) {
-    const spec = store.getHtml(id);
+    const spec = effective(store.getHtml(id));
     const e = entries.get(id);
     const content = spec[spec.kind];
     const { [spec.kind]: _c, ...rest } = spec;

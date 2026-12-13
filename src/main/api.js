@@ -7,6 +7,7 @@ const http = require('http');
 const fs = require('fs');
 const { URL } = require('url');
 const { httpError, shelfOps } = require('./state');
+const WIDGETS = require('../widgets/catalog');
 
 const MAX_BODY = 512 * 1024 * 1024;
 
@@ -342,6 +343,12 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
 
   // HTML sources: live web pages (URL, HTML file or inline markup) shown on faces.
   // See docs/API.md, "HTML on faces".
+  route('GET', '/api/widgets', () => WIDGETS.WIDGETS);
+  route('GET', '/api/widgets/:id', (req, p) => {
+    const w = WIDGETS.get(p.id);
+    if (!w) throw httpError(404, WIDGETS.check(p.id, {})[0]);
+    return w;
+  });
   route('GET', '/api/html', () => services.html.list());
   route('DELETE', '/api/html', () => store.removeHtml([]));
   route('GET', '/api/html/:id', (req, p) => services.html.status(p.id));

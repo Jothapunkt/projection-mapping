@@ -558,6 +558,35 @@ and through transparent parts. Any face (media too) can show only part of its im
 `"region": { "x": 0.5, "y": 0, "width": 0.5, "height": 1 }` (fractions of the image from its top left),
 so one wide page can wrap around several faces of an object.
 
+### Prebuilt widgets
+
+A source with `"kind": "widget"` runs one of the app's prebuilt widgets (`src/widgets/`): small
+animated canvas pages made for projection (dark background, no network). They lay themselves out from
+the page size, and the page takes the aspect of the face it is shown on (the first one, if several),
+with `resolution` pixels on its long side, so faces of any shape get an undistorted picture.
+
+```json
+{ "id": "w-box1-front", "kind": "widget", "widget": "advent",
+  "options": { "candles": "red", "wreath": true, "numbers": true, "lit": "auto", "date": "", "background": "#000000" },
+  "autosize": true, "resolution": 1024, "fps": 30, "transparent": false, ... }
+```
+
+- `GET /api/widgets` lists the widgets: `{ id, name, category, description, options: [{ key, label,
+  type, default, min, max, step, choices }] }`; `GET /api/widgets/:id` one of them. Option types: color,
+  number, choice, bool, text, date (`YYYY-MM-DD`, empty = today).
+- `PATCH /api/html/:id` with `{ "widget": "clock", "options": { "style": "digital" }, "on": { "box1": ["front"] } }`
+  creates or changes one. Options are merged (`null` resets one to its default); unknown options or
+  bad values are a 400. Switching to another widget starts from its defaults. `on` also takes
+  `"surface:<id>": true` for projector-space surfaces (any source kind).
+- `autosize: false` keeps `width` × `height` instead. `transparent: true` leaves the background
+  transparent so the face color shows through.
+- `GET /api/html/:id` reports the page size actually used. Widgets: clock, starfield, aquarium,
+  lavalamp, ticker, fireworks; Christmas: advent (one more candle each Advent Sunday, the 4th on the
+  Sunday before Dec 25, all four through Jan 6), snowflakes, countdown, fireplace, tree, fairylights,
+  greeting.
+- Every option can also change live without a reload: `POST /api/html/:id/message` with
+  `{ "options": { ... } }` (not saved in the source).
+
 | Method | Path | |
 |---|---|---|
 | GET | `/api/html` | all sources with status: `on` (faces), `running`, `painting`, `loaded`, `paintFps`, `frameSize`, `title`, `pageUrl`, `error`, last `console` messages |

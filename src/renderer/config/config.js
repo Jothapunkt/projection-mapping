@@ -247,6 +247,61 @@ function projectorMoveControls() {
   );
 }
 
+// ---------- prebuilt widgets (src/widgets/catalog.js) ----------
+const WIDGETS = globalThis.PMWidgets;
+const htmlSource = (id) => (state.html || []).find((x) => x.id === id);
+const isWidgetFace = (f) => f && f.kind === 'html' && htmlSource(f.html)?.kind === 'widget';
+const widgetChoices = () => [
+  ...WIDGETS.WIDGETS.filter((w) => w.category === 'christmas').map((w) => [w.id, `🎄 ${w.name}`]),
+  ...WIDGETS.WIDGETS.filter((w) => w.category !== 'christmas').map((w) => [w.id, w.name]),
+];
+const safeId = (x) => String(x).replace(/[^\w.-]+/g, '_');
+
+/** Show a widget on a shape face or a surface ({ shape, face } | { surface }), one undo step. */
+function showWidget(target, widget) {
+  const id = target.surface ? `w-${safeId(target.surface)}` : `w-${safeId(target.shape)}-${safeId(target.face)}`;
+  const src = htmlSource(id);
+  const body = { on: target.surface ? { [`surface:${target.surface}`]: true } : { [target.shape]: [target.face] } };
+  if (!src || src.kind !== 'widget' || widget) body.widget = widget || (src && src.kind === 'widget' ? src.widget : 'clock');
+  return pm.call('setHtml', id, body);
+}
+
+// Text typed into an option field is applied when the field loses focus (each change reloads the page).
+function lazyText(get, set, attrs = {}) {
+  const el = h('input', { type: attrs.type || 'text', ...attrs });
+  el.addEventListener('change', () => set(el.value));
+  const write = () => {
+    if (document.activeElement !== el) el.value = get() ?? '';
+  };
+  write();
+  bindings.push({ el, write });
+  return el;
+}
+
+/** Widget picker and option fields for the widget source `id`. */
+function widgetFields(id) {
+  const src = () => htmlSource(id) || { options: {} };
+  const meta = WIDGETS.get(src().widget);
+  const setOpt = (key, v) => pm.call('setHtml', id, { options: { [key]: v } });
+  const rows = [field('Widget', select(widgetChoices(), () => src().widget, (v) => pm.call('setHtml', id, { widget: v })))];
+  if (meta) {
+    rows.push(h('div', { class: 'muted small' }, meta.description));
+    for (const o of meta.options) {
+      const get = () => src().options?.[o.key];
+      let el;
+      if (o.type === 'color') el = input('color', get, (v) => setOpt(o.key, v));
+      else if (o.type === 'bool') el = input('checkbox', get, (v) => setOpt(o.key, v));
+      else if (o.type === 'choice') el = select(o.choices, get, (v) => setOpt(o.key, v));
+      else if (o.type === 'number') el = lazyText(get, (v) => setOpt(o.key, parseFloat(v)), { type: 'number', min: o.min, max: o.max, step: o.step });
+      else if (o.type === 'date') el = lazyText(get, (v) => setOpt(o.key, v), { type: 'date', title: 'Empty = today' });
+      else el = lazyText(get, (v) => setOpt(o.key, v), { maxlength: 200 });
+      rows.push(field(o.label, el));
+    }
+    rows.push(field('Detail (px)', lazyText(() => src().resolution, (v) => pm.call('setHtml', id, { resolution: parseFloat(v) }), { type: 'number', min: 64, max: 4096, step: 64, title: 'Pixels on the long side of the page; it takes the face\'s aspect' })));
+  }
+  return rows;
+}
+
 const FACE_LABELS = { front: 'Front (+Z)', back: 'Back (−Z)', left: 'Left (−X)', right: 'Right (+X)', top: 'Top (+Y)', bottom: 'Bottom (−Y)', side: 'Side' };
 
 function faceEditor(shape, face) {
@@ -256,13 +311,15 @@ function faceEditor(shape, face) {
   const mediaOptions = [['', '— choose —'], ...mediaList.filter((m) => !isModel(m) && !isHtml(m)).map((m) => [m.name, m.name])];
   const htmlOptions = [['', '— choose —'], ...(state.html || []).map((x) => [x.id, `${x.id} · ${x.kind === 'url' ? x.url : x.kind === 'file' ? x.file : 'markup'}`])];
   const textured = kind === 'media' || kind === 'html';
+  const widget = isWidgetFace(shape.faces[face]);
   return h('div', { class: 'face' },
     h('div', { class: 'face-title' }, FACE_LABELS[face] || face,
-      select([['color', 'Color'], ['media', 'Image / GIF / video'], ['html', 'HTML (live page)'], ['off', 'Off (black)']], () => f().kind, (v) => set({ kind: v }))),
+      select([['color', 'Color'], ['media', 'Image / GIF / video'], ['widget', 'Prebuilt widget'], ['html', 'HTML (live page)'], ['off', 'Off (black)']], () => (isWidgetFace(f()) ? 'widget' : f().kind), (v) => (v === 'widget' ? showWidget({ shape: shape.id, face }) : set({ kind: v })))),
     kind !== 'off' ? field(textured ? 'Fallback' : 'Color', input('color', () => f().color, (v) => set({ color: v }))) : null,
     kind === 'media' ? field('Media', select(mediaOptions, () => f().media, (v) => set({ media: v || null }))) : null,
-    kind === 'html' ? field('Page', select(htmlOptions, () => f().html, (v) => set({ html: v || null }))) : null,
-    kind === 'html' && !(state.html || []).length ? h('p', { class: 'muted small' }, 'No HTML sources yet: add one under "HTML sources" or with pm html set.') : null,
+    widget ? widgetFields(shape.faces[face].html) : null,
+    kind === 'html' && !widget ? field('Page', select(htmlOptions, () => f().html, (v) => set({ html: v || null }))) : null,
+    kind === 'html' && !widget && !(state.html || []).length ? h('p', { class: 'muted small' }, 'No HTML sources yet: add one under "HTML sources" or with pm html set.') : null,
     textured ? field('Fit', select([['stretch', 'Stretch'], ['cover', 'Cover (crop)'], ['contain', 'Contain (letterbox)']], () => f().fit, (v) => set({ fit: v }))) : null,
     textured ? field('Rotate (°)', input('number', () => f().rotation, (v) => set({ rotation: v }), { step: 90 })) : null,
     kind !== 'off' ? field('Brightness', input('range', () => f().brightness, (v) => set({ brightness: parseFloat(v) }), { min: 0, max: 1, step: 0.01 })) : null,
@@ -375,12 +432,13 @@ function renderSurfaces() {
             h('button', { class: state.settings.surfaceEdit === su.id ? 'active' : '', title: 'Drag its outline and content corners on the projector', onclick: () => pm.call('patchSettings', { surfaceEdit: state.settings.surfaceEdit === su.id ? null : su.id, warpEdit: false, shapeEdit: null }) }, 'Edit'),
             h('button', { class: 'danger', title: 'Remove', onclick: () => pm.call('removeSurfaces', [su.id]) }, '×'))),
         h('div', { class: 'row' },
-          select([['color', 'Color'], ['media', 'Media'], ['html', 'HTML'], ['off', 'Off']], () => f().kind, (v) => set(su.id, { face: { kind: v } })),
+          select([['color', 'Color'], ['media', 'Media'], ['widget', 'Widget'], ['html', 'HTML'], ['off', 'Off']], () => (isWidgetFace(f()) ? 'widget' : f().kind), (v) => (v === 'widget' ? showWidget({ surface: su.id }) : set(su.id, { face: { kind: v } }))),
           kind === 'color' ? input('color', () => f().color, (v) => set(su.id, { face: { color: v } })) : '',
           kind === 'media' ? select([['', '—'], ...media.map((m) => [m.name, m.name])], () => f().media || '', (v) => set(su.id, { face: { media: v } })) : '',
-          kind === 'html' ? select([['', '—'], ...(state.html || []).map((x) => [x.id, x.id])], () => f().html || '', (v) => set(su.id, { face: { html: v } })) : '',
+          kind === 'html' && !isWidgetFace(su.face) ? select([['', '—'], ...(state.html || []).map((x) => [x.id, x.id])], () => f().html || '', (v) => set(su.id, { face: { html: v } })) : '',
           kind === 'media' || kind === 'html' ? select([['stretch', 'Stretch'], ['cover', 'Cover'], ['contain', 'Contain']], () => f().fit, (v) => set(su.id, { face: { fit: v } })) : '',
-          h('label', { class: 'small' }, input('checkbox', () => (state.surfaces || []).find((x) => x.id === su.id)?.visible, (v) => set(su.id, { visible: v })), ' visible')));
+          h('label', { class: 'small' }, input('checkbox', () => (state.surfaces || []).find((x) => x.id === su.id)?.visible, (v) => set(su.id, { visible: v })), ' visible')),
+        isWidgetFace(su.face) ? widgetFields(su.face.html) : null);
     }) : [h('p', { class: 'muted small' }, 'None. In projector-space mode: pm scan, then pm surfaces detect.')])
   );
 }
@@ -403,9 +461,10 @@ function renderHtmlSources() {
   const list = state.html || [];
   const used = {};
   for (const sh of state.shapes) for (const [face, f] of Object.entries(sh.faces)) if (f.kind === 'html') (used[f.html] = used[f.html] || []).push(`${sh.id}.${face}`);
+  for (const su of state.surfaces || []) if (su.face.kind === 'html') (used[su.face.html] = used[su.face.html] || []).push(su.id);
   $('htmlList').replaceChildren(
     ...list.map((x) => {
-      const what = x.kind === 'url' ? x.url : x.kind === 'file' ? x.file : `markup (${x.markup.length} chars)`;
+      const what = x.kind === 'url' ? x.url : x.kind === 'file' ? x.file : x.kind === 'widget' ? `widget: ${WIDGETS.get(x.widget)?.name || x.widget}` : `markup (${x.markup.length} chars)`;
       return h('div', { class: 'row small', title: what },
         h('b', {}, x.id),
         h('span', { class: 'muted', style: 'flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap' }, ` ${what} · ${x.width}×${x.height} @${x.fps} fps · ${used[x.id] ? used[x.id].join(', ') : 'not shown'}`),
