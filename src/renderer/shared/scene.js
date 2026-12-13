@@ -394,13 +394,7 @@ const FRAG = /* glsl */ `
   }`;
 
 function faceAspect(shape, face, mesh) {
-  if (mesh) return G.faceAspect(mesh, face);
-  if (shape.type === 'cylinder') return face === 'side' ? (2 * Math.PI * shape.radius) / shape.height : 1;
-  if (shape.type === 'panel') return shape.size.x / shape.size.y;
-  const { x, y, z } = shape.size;
-  if (face === 'front' || face === 'back') return x / y;
-  if (face === 'left' || face === 'right') return z / y;
-  return x / z; // top, bottom
+  return G.shapeFaceAspect(shape, face, mesh);
 }
 
 function makeFaceMaterial(shape, face, faceIndex, settings, media, mesh = null) {

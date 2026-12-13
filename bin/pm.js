@@ -132,6 +132,16 @@ HTML on faces (live web pages: animated, scripted, interactive; one page per sou
   html reload <id>                   Reload the page
   html rm <id> [id ...] | html clear Remove sources (faces showing them go back to their color)
 
+Prebuilt widgets (ready-made animated pages that fit any face: clock, advent candles, snowflakes, ...)
+  widgets [--json]                   List widgets and their options (name=default)
+  widget <name> <shape> [face|all|a,b] [option=value ...] [--id ID]
+  widget <name> surface:<id> [option=value ...] [--id ID]
+                                     Show a widget on faces (or a projector-space surface). The page
+                                     takes the face's aspect. Options as listed by pm widgets, plus
+                                     resolution= (long side px, 1024) fps= (30) transparent=true.
+                                     Same widget + target again: changes its options. Default source
+                                     id w-<shape>-<face>; then also: pm html get/frame/rm <id>
+
 Feedback loop images (default folder: ./captures)
   screenshot [file] [--max-width N] [--jpeg] [--crop x,y,w,h]   Save what the projector output shows
   webcam [file] [--max-width N] [--png] [--crop x,y,w,h]        Save the current webcam frame
@@ -279,7 +289,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain'];
+const VALUE_OPTS = ['markup', 'id', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -484,6 +494,35 @@ const commands = {
     Object.assign(content, regionKv(kvPatch(kv)));
     out(await api('POST', `/api/shapes/${encodeURIComponent(id)}/faces`, { faces: faces === 'all' ? 'all' : faces.split(','), content }));
   },
+  widgets: async () => {
+    const list = await api('GET', '/api/widgets');
+    if (opts.json) return out(list);
+    for (const w of list) {
+      out(`${w.id.padEnd(12)} ${w.category.padEnd(10)} ${w.name}: ${w.description}`);
+      out(`             ${w.options.map((o) => `${o.key}=${o.type === 'choice' ? o.choices.map((c) => c[0]).join('|') : o.default === '' ? `<${o.type}>` : o.default}`).join('  ')}`);
+    }
+  },
+  widget: async ([name, target, ...rest]) => {
+    if (!name || !target) throw new Error('Usage: widget <name> <shape> [face|all|a,b] [option=value ...] | widget <name> surface:<id> [option=value ...] (see pm widgets)');
+    let faces = 'all';
+    if (!target.startsWith('surface:') && rest.length && !rest[0].includes('=')) faces = rest.shift();
+    const SOURCE_KEYS = ['fps', 'resolution', 'transparent', 'autosize', 'width', 'height', 'zoom', 'name'];
+    const body = { widget: name, options: {} };
+    for (const [k, v] of Object.entries(kvPatch(rest))) {
+      if (SOURCE_KEYS.includes(k)) body[k] = v;
+      else body.options[k] = v;
+    }
+    const safe = (x) => String(x).replace(/[^\w.-]+/g, '_');
+    const id = opts.id ? String(opts.id) : target.startsWith('surface:') ? `w-${safe(target.slice(8))}` : `w-${safe(target)}${faces === 'all' ? '' : `-${safe(faces)}`}`;
+    body.on = target.startsWith('surface:') ? { [target]: true } : { [target]: faces === 'all' ? 'all' : faces.split(',') };
+    await api('PATCH', `/api/html/${encodeURIComponent(id)}`, body);
+    // Status after the page has been sized to its face.
+    await new Promise((r) => setTimeout(r, 300));
+    const r = await api('GET', `/api/html/${encodeURIComponent(id)}`);
+    if (opts.json) return out(r);
+    const changed = Object.entries(r.options).map(([k, v]) => `${k}=${v}`).join(' ');
+    out(`${name} on ${r.on.map((o) => (o.surface ? `surface:${o.surface}` : `${o.shape}.${o.face}`)).join(' ')} (source ${r.id}, ${r.width}x${r.height} @${r.fps} fps)\n  ${changed}`);
+  },
   html: async ([sub, id, ...args]) => {
     const enc = encodeURIComponent(id || '');
     const need = () => {
@@ -496,9 +535,9 @@ const commands = {
         if (opts.json) return out(list);
         if (!list.length) return out('No HTML sources. Add one with: pm html set <id> <URL | FILE | -> [--on shape:faces]');
         for (const x of list) {
-          const what = x[x.kind];
+          const what = x.kind === 'widget' ? `${x.widget} ${Object.entries(x.options).map(([k, v]) => `${k}=${v}`).join(' ')}` : x[x.kind];
           out(`${x.id.padEnd(12)} ${x.kind.padEnd(6)} ${x.width}x${x.height} @${x.fps} fps${x.transparent ? ' transparent' : ''}  ${what.length > 70 ? what.slice(0, 70) + '…' : what}`);
-          out(`             ${x.on.length ? `on ${x.on.map((o) => `${o.shape}.${o.face}`).join(' ')}` : 'not shown'} · ${x.painting ? `painting ${x.paintFps} fps` : x.running ? 'paused' : 'not started'}${x.frameSize ? ` · frame ${x.frameSize.width}x${x.frameSize.height}` : ''}${x.title ? ` · "${x.title}"` : ''}`);
+          out(`             ${x.on.length ? `on ${x.on.map((o) => (o.surface ? `surface:${o.surface}` : `${o.shape}.${o.face}`)).join(' ')}` : 'not shown'} · ${x.painting ? `painting ${x.paintFps} fps` : x.running ? 'paused' : 'not started'}${x.frameSize ? ` · frame ${x.frameSize.width}x${x.frameSize.height}` : ''}${x.title ? ` · "${x.title}"` : ''}`);
           if (x.error) out(`             ! ${x.error}`);
           for (const c of x.console.filter((c) => c.level === 'error' || c.level === 'warning' || c.level >= 2)) out(`             console ${c.level}: ${c.message} ${c.source}`);
         }

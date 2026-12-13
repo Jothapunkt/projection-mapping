@@ -466,6 +466,23 @@
     return su > 0 && sv > 0 ? su / sv : 1;
   }
 
+  /**
+   * Width / height of a face's texture in meters: what an image or page shown on it should have
+   * so it isn't stretched. Simple shapes from their size; others from their mesh.
+   */
+  function shapeFaceAspect(shape, face, mesh) {
+    if (mesh) return faceAspect(mesh, face);
+    if (shape.type === 'cylinder') return face === 'side' ? (2 * Math.PI * shape.radius) / shape.height : 1;
+    if (shape.type === 'panel') return shape.size.x / shape.size.y;
+    if (shape.type === 'cuboid') {
+      const { x, y, z } = shape.size;
+      if (face === 'front' || face === 'back') return x / y;
+      if (face === 'left' || face === 'right') return z / y;
+      return x / z; // top, bottom
+    }
+    return 1;
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Model file parsers. All return { positions: Float32Array, uvs: Float32Array|null, indices: Uint32Array }.
   // ---------------------------------------------------------------------------------------------
@@ -725,5 +742,5 @@
     return lines.join('\n') + '\n';
   }
 
-  return { FACES, SHAPE_TYPES, MODEL_EXTENSIONS, CORNER_NAMES, buildMesh, deformActive, deformPoint, restCage, meshBounds, faceAspect, parseModel, toOBJ, triangulate, polygonArea, boxMesh, latheMesh };
+  return { FACES, SHAPE_TYPES, MODEL_EXTENSIONS, CORNER_NAMES, buildMesh, deformActive, deformPoint, restCage, meshBounds, faceAspect, shapeFaceAspect, parseModel, toOBJ, triangulate, polygonArea, boxMesh, latheMesh };
 });

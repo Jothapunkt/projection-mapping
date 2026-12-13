@@ -7,6 +7,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 
 const GEOMETRY = require('../shared/geometry');
+const WIDGETS = require('../widgets/catalog');
 const MODES = require('../shared/modes');
 const WARP = require('../shared/warp');
 
@@ -111,7 +112,8 @@ function normalizeRegion(r) {
 }
 
 // ---------- HTML sources: live web pages rendered offscreen and used as face textures ----------
-const HTML_KINDS = ['url', 'file', 'markup'];
+// widget: a prebuilt widget from src/widgets (catalog.js) with its options.
+const HTML_KINDS = ['url', 'file', 'markup', 'widget'];
 const HTML_ID = /^[\w.-]{1,64}$/;
 
 /** One HTML source. Exactly one of url / file / markup says what is shown. */
@@ -136,7 +138,62 @@ function normalizeHtmlSource(src) {
     // Play the page's sound (muted by default).
     audio: !!src.audio,
   };
+  if (kind === 'widget') {
+    out.options = WIDGETS.options(out.widget, src.options);
+    // Size the page to the face it is shown on: its aspect, `resolution` pixels on the long side.
+    out.autosize = src.autosize !== false;
+    out.resolution = Math.round(clamp(src.resolution, 64, 4096, 1024));
+  }
   return out;
+}
+
+/**
+ * Page size for a source that sizes itself to its face (widgets): the aspect of the first face it is
+ * shown on (taking region and rotation into account), `resolution` pixels on the long side.
+ * usage: entries of htmlUsage(state)[id]. outputAspect: projector width / height (for surfaces).
+ * Returns null when the source keeps its own width and height.
+ */
+function htmlPageSize(state, src, usage, outputAspect = 16 / 9) {
+  if (!src || !src.autosize || !usage || !usage.length) return null;
+  const u = usage[0];
+  let aspect = 1;
+  let face = null;
+  if (u.surface) {
+    const su = (state.surfaces || []).find((x) => x.id === u.surface);
+    if (!su) return null;
+    face = su.face;
+    let c = su.corners;
+    if (!c) {
+      const xs = su.outline.map((p) => p[0]);
+      const ys = su.outline.map((p) => p[1]);
+      const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+      c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    }
+    const len = (a, b) => Math.hypot((b[0] - a[0]) * outputAspect, b[1] - a[1]);
+    const w = (len(c[0], c[1]) + len(c[3], c[2])) / 2;
+    const h = (len(c[0], c[3]) + len(c[1], c[2])) / 2;
+    if (w > 0 && h > 0) aspect = w / h;
+  } else {
+    const sh = state.shapes.find((x) => x.id === u.shape);
+    if (!sh) return null;
+    face = sh.faces[u.face];
+    let mesh = null;
+    if (!['cuboid', 'cylinder', 'panel', 'mesh'].includes(sh.type) || (sh.type === 'cuboid' && sh.bevel)) {
+      try {
+        mesh = GEOMETRY.buildMesh(sh);
+      } catch {}
+    }
+    aspect = GEOMETRY.shapeFaceAspect(sh, u.face, mesh);
+  }
+  if (face) {
+    if (Math.abs(((face.rotation || 0) % 180 + 180) % 180 - 90) < 1) aspect = 1 / aspect;
+    // The face shows only a region of the page: the whole page is wider / taller by its inverse.
+    if (face.region) aspect *= face.region.height / face.region.width;
+  }
+  if (!(aspect > 0) || !Number.isFinite(aspect)) aspect = 1;
+  aspect = Math.max(1 / 16, Math.min(16, aspect));
+  const long = src.resolution;
+  return aspect >= 1 ? { width: long, height: Math.max(16, Math.round(long / aspect)) } : { width: Math.max(16, Math.round(long * aspect)), height: long };
 }
 
 function htmlSourceList(list) {
@@ -971,15 +1028,26 @@ class SceneStore extends EventEmitter {
     if (!isObj(body)) throw httpError(400, 'Body must be a JSON object');
     const { on, id: _ignored, ...fields } = body;
     const given = HTML_KINDS.filter((k) => typeof fields[k] === 'string');
-    if (given.length > 1) throw httpError(400, 'Give only one of url, file or markup');
+    if (given.length > 1) throw httpError(400, 'Give only one of url, file, markup or widget');
     if (fields.kind !== undefined && !HTML_KINDS.includes(fields.kind)) throw httpError(400, `kind must be ${HTML_KINDS.join(', ')}`);
     if (typeof fields.url === 'string' && !/^(https?|file):\/\//i.test(fields.url)) throw httpError(400, 'url must start with http://, https:// or file://');
     const existing = this.state.html.find((x) => x.id === id);
-    if (!existing && !given.length) throw httpError(400, `New HTML source "${id}" needs url, file or markup`);
+    if (!existing && !given.length) throw httpError(400, `New HTML source "${id}" needs url, file, markup or widget`);
+    // Widgets: known name; options checked against the catalog (fields.options patches them).
+    const widget = given[0] === 'widget' ? fields.widget : existing && existing.kind === 'widget' && !given.length ? existing.widget : null;
+    if (given[0] === 'widget' && !WIDGETS.get(fields.widget)) throw httpError(400, WIDGETS.check(fields.widget, {})[0]);
+    if (fields.options !== undefined) {
+      if (!widget) throw httpError(400, 'options are only for widgets');
+      if (!isObj(fields.options)) throw httpError(400, 'options must be an object');
+      const errors = WIDGETS.check(widget, fields.options);
+      if (errors.length) throw httpError(400, errors.join('; '));
+    }
     let next = replace || !existing ? { ...fields } : deepMerge(existing, fields);
     if (given.length) {
       for (const k of HTML_KINDS) if (k !== given[0]) delete next[k];
       next.kind = given[0];
+      // Another widget starts from its own defaults.
+      if (existing && existing.kind === 'widget' && given[0] === 'widget' && existing.widget !== fields.widget) next.options = fields.options || {};
     }
     next = normalizeHtmlSource({ ...next, id });
     const list = existing ? this.state.html.map((x) => (x.id === id ? next : x)) : [...this.state.html, next];
@@ -988,10 +1056,13 @@ class SceneStore extends EventEmitter {
       return this.getHtml(id);
     }
     // Faces too: one undo step for the source and where it is shown.
-    if (!isObj(on)) throw httpError(400, 'on must be { "shapeId": "all" | ["front", ...] }');
+    if (!isObj(on)) throw httpError(400, 'on must be { "shapeId": "all" | ["front", ...], "surface:ID": true }');
     const work = new SceneStore(null);
     work.state = clone({ ...this.state, html: list });
-    for (const [shape, faces] of Object.entries(on)) work.setFaces(shape, faces === 'all' ? 'all' : [].concat(faces), { kind: 'html', html: id });
+    for (const [shape, faces] of Object.entries(on)) {
+      if (shape.startsWith('surface:')) work.patchSurface(shape.slice(8), { face: { kind: 'html', html: id } });
+      else work.setFaces(shape, faces === 'all' ? 'all' : [].concat(faces), { kind: 'html', html: id });
+    }
     this._commit(work.state);
     return this.getHtml(id);
   }
@@ -1010,7 +1081,12 @@ class SceneStore extends EventEmitter {
       }
       return { ...sh, faces };
     });
-    this._commit({ ...this.state, html: this.state.html.filter((x) => !ids.includes(x.id)), shapes });
+    const surfaces = this.state.surfaces.map((su) => {
+      if (su.face.kind !== 'html' || !ids.includes(su.face.html)) return su;
+      const { html, ...rest } = su.face;
+      return { ...su, face: { ...rest, kind: 'color' } };
+    });
+    this._commit({ ...this.state, html: this.state.html.filter((x) => !ids.includes(x.id)), shapes, surfaces });
     return { removed: ids };
   }
 
@@ -1201,6 +1277,7 @@ module.exports = {
   shelfOps,
   normalizeShape,
   normalizeHtmlSource,
+  htmlPageSize,
   normalizePhoto,
   htmlUsage,
   defaultState,

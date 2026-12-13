@@ -249,6 +249,19 @@ node bin/pm.js html                                         # status, errors, co
 A wide page can wrap around an object with face regions (`region=x,y,w,h`). Details: docs/API.md,
 "HTML on faces". Pages are sandboxed and cannot call the app's API.
 
+**Prebuilt widgets** are ready-made animated pages that size themselves to the face: clock, advent
+candles (lit by date), falling snowflakes, Christmas countdown, fireplace, Christmas tree, fairy
+lights, greeting, starfield, aquarium, lava lamp, scrolling text and fireworks. Pick "Prebuilt widget"
+as a face's content in the config window, or:
+
+```sh
+node bin/pm.js widgets                                   # list them and their options
+node bin/pm.js widget advent box1 front candles=purple   # show one on a face
+node bin/pm.js widget clock cyl1 side style=digital date=true
+```
+
+Open `src/widgets/gallery.html` in a browser to preview them all at different face shapes.
+
 ## CLI
 
 ```sh
@@ -272,6 +285,8 @@ src/main/main.js        Electron main process: windows, displays, IPC, services
 src/main/state.js       Scene model, validation, undo/redo, autosave
 src/main/media.js       Media library (images, GIFs, videos, 3D models, HTML files)
 src/main/html.js        HTML sources: offscreen pages, frames to the windows, message/eval/input
+src/widgets/            Prebuilt widgets: catalog.js (list, options, Advent dates), widget.html/.js
+                        (runtime), one <id>.js per widget, gallery.html (preview)
 src/shared/geometry.js  Shape meshes and OBJ/STL/PLY/GLB parsers, shared by main and renderer
 src/main/workspace.js   Workspace files: save / open / recent list
 src/main/photos.js      Reference photos (phone Photo button): library, links to shapes/faces

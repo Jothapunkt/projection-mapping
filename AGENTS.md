@@ -737,6 +737,12 @@ After the mapping is done, faces can show live web pages (`pm help`, "HTML on fa
   use `pm html send` (message event), `pm html content` (innerHTML) or `pm html eval`.
 - Pages are sandboxed: no API access, no camera/microphone, no popups. `pm html input` clicks, types
   and scrolls in a page if it needs interaction.
+- Prebuilt widgets need no page of your own: `pm widgets` lists them (clock, advent candles,
+  snowflakes, countdown, fireplace, tree, fairy lights, greeting, starfield, aquarium, lava lamp,
+  scrolling text, fireworks) with their options; `pm widget advent box1 front candles=white` shows one
+  (run it again with other options to change it). The page takes the face's aspect by itself, so no
+  width/height or `fit` is needed. Check it with `pm html frame w-box1-front`. In the config window:
+  face content "Prebuilt widget". Previews of all of them: open `src/widgets/gallery.html` in a browser.
 
 ## Saving the result
 

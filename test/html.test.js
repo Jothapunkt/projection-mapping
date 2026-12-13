@@ -36,7 +36,7 @@ test('changing the content switches kind; PATCH keeps other fields; PUT resets t
   a = s.setHtml('a', { file: 'page.html' }, { replace: true });
   assert.strictEqual(a.kind, 'file');
   assert.strictEqual(a.width, 1280);
-  assert.throws(() => s.setHtml('b', { width: 3 }), /needs url, file or markup/);
+  assert.throws(() => s.setHtml('b', { width: 3 }), /needs url, file, markup or widget/);
   assert.throws(() => s.setHtml('b', { url: 'javascript:alert(1)' }), /url must start/);
   assert.throws(() => s.setHtml('b c', { markup: 'x' }), /id may use/);
   assert.throws(() => s.setHtml('b', { markup: 'x', url: 'http://x' }), /only one/);

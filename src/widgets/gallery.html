@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- Every prebuilt widget at three face shapes (wide, square, tall). Open in a browser to preview:
+     gallery.html, or gallery.html?w=clock for one widget. -->
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Widget gallery</title>
+  <style>
+    body { background: #222; color: #ddd; font: 14px "Segoe UI", Arial, sans-serif; margin: 16px; }
+    h2 { font-size: 15px; margin: 18px 0 6px; font-weight: 600; }
+    h2 small { color: #999; font-weight: 400; }
+    .row { display: flex; gap: 12px; align-items: flex-start; }
+    iframe { border: 1px solid #444; background: #000; }
+  </style>
+  <script src="catalog.js"></script>
+</head>
+<body>
+  <script>
+    const only = new URLSearchParams(location.search).get('w');
+    for (const w of PMWidgets.WIDGETS.filter((x) => !only || x.id === only)) {
+      const h = document.createElement('h2');
+      h.innerHTML = `${w.name} <small>${w.id} · ${w.category} · ${w.description}</small>`;
+      const row = document.createElement('div');
+      row.className = 'row';
+      for (const [width, height] of [[400, 225], [240, 240], [150, 260]]) {
+        const f = document.createElement('iframe');
+        f.width = width;
+        f.height = height;
+        f.src = `widget.html?w=${w.id}`;
+        row.appendChild(f);
+      }
+      document.body.append(h, row);
+    }
+  </script>
+</body>
+</html>
