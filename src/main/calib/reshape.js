@@ -47,11 +47,21 @@ function pickCorners(sel) {
 function cage(state, id, size = null) {
   const { s, moved, local, toWorld } = shapeInfo(state, id);
   const view = size ? M.prepared({ ...state.projector, width: size.width, height: size.height }) : null;
+  const pixel = (w) => {
+    const px = view ? M.project(view, w) : null;
+    return view ? { projector: px && { x: r2(px.x), y: r2(px.y) } } : {};
+  };
+  // Polygon vertices ("v0", ...) and a curved plane's bend point ("bend"), where they are shown.
+  const points = G.editPoints(s).map((pt) => {
+    const w = toWorld(pt.local);
+    return { name: pt.name, kind: pt.kind, local: { x: r6(pt.rest[0]), y: r6(pt.rest[1]), z: r6(pt.rest[2]) }, world: { x: r6(w.x), y: r6(w.y), z: r6(w.z) }, ...pixel(w) };
+  });
   return {
     id,
     editing: state.settings.shapeEdit === id,
     reshaped: G.deformActive(s),
     ...(size ? { output: size } : {}),
+    ...(points.length ? { points } : {}),
     corners: local.map((p, k) => {
       const w = toWorld(p);
       const px = view ? M.project(view, w) : null;
@@ -105,4 +115,62 @@ function moveCorners(state, id, moves, size = null) {
   return { corners };
 }
 
-module.exports = { cage, moveCorners, pickCorners };
+/** Is a move for an edit point (polygon vertex "v3", curved plane "bend") rather than a corner? */
+const isPointMove = (m) => /^(v\d+|bend)$/.test(String(m.corner ?? m.point ?? ''));
+
+/**
+ * Shape patch ({ outline } or { bend }) after moving edit points: [{ point: "v2" | "bend", dx, dy,
+ * dz }] in meters along the shape's axes, { px, py } in projector pixels (a polygon vertex stays in
+ * the polygon's plane, a bend point keeps its distance from the projector), { x, y, z } world, or
+ * { reset: true } (bend: flat again).
+ */
+function movePoints(state, id, moves, size = null) {
+  const info = shapeInfo(state, id);
+  let s = info.s;
+  const patch = {};
+  const view = size ? M.prepared({ ...state.projector, width: size.width, height: size.height }) : null;
+  const R = view ? view._R : null;
+  const shapeR = M.rotationMatrix(s.rotation);
+  for (const m of [].concat(moves || [])) {
+    const name = String(m.point ?? m.corner);
+    const pt = G.editPoints(s).find((p) => p.name === name);
+    if (!pt) throw httpError(400, `Shape "${id}" has no point "${name}" (${G.editPoints(s).map((p) => p.name).join(', ') || 'only corners'})`);
+    let next;
+    if (m.reset) {
+      if (pt.kind === 'bend') {
+        patch.bend = { x: 0, y: 0, z: 0 };
+        s = { ...s, bend: patch.bend };
+      }
+      continue;
+    }
+    if (m.px !== undefined || m.py !== undefined) {
+      if (!view) throw httpError(409, 'Projector pixel moves need the output window');
+      const w = info.toWorld(pt.local);
+      const p = M.project(view, w);
+      if (!p) throw httpError(409, `Point ${name} is behind the projector`);
+      const ray = M.pixelRay(view, p.x + (Number(m.px) || 0), p.y + (Number(m.py) || 0));
+      const normal = M.mat3Vec(shapeR, { x: 0, y: 0, z: 1 });
+      const den = M.dot(ray.dir, normal);
+      if (pt.kind === 'vertex' && Math.abs(den) > 1e-9) {
+        // Where the ray meets the polygon's plane.
+        const t = M.dot(M.sub(w, ray.origin), normal) / den;
+        next = info.toLocal(M.add(ray.origin, M.scale(ray.dir, t)));
+      } else {
+        const axis = M.mat3Vec(R, { x: 0, y: 0, z: -1 });
+        const depth = M.dot(M.sub(w, view.position), axis);
+        next = info.toLocal(M.add(ray.origin, M.scale(ray.dir, depth / M.dot(ray.dir, axis))));
+      }
+    } else if (m.x !== undefined || m.y !== undefined || m.z !== undefined) {
+      const w = info.toWorld(pt.local);
+      next = info.toLocal({ x: m.x ?? w.x, y: m.y ?? w.y, z: m.z ?? w.z });
+    } else {
+      next = [pt.local[0] + (Number(m.dx) || 0), pt.local[1] + (Number(m.dy) || 0), pt.local[2] + (Number(m.dz) || 0)];
+    }
+    const p = G.editPointPatch(s, pt, next);
+    Object.assign(patch, p);
+    s = { ...s, ...p };
+  }
+  return patch;
+}
+
+module.exports = { cage, moveCorners, movePoints, isPointMove, pickCorners };

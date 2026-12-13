@@ -151,6 +151,7 @@ function renderOutputPanel() {
 
 // Mapping mode: how this scene is mapped. Agents read it (pm mode) and follow that mode's recipe.
 const MODES = globalThis.PMModes;
+const GEO = globalThis.PMGeometry; // curved 2D surfaces
 function renderModePanel() {
   const m = () => state.mapping;
   const def = MODES.byId(m().mode) || MODES.MODES[0];
@@ -361,6 +362,20 @@ function geometryFields(s, get, set) {
         num('Depth (m)', 'depth'),
         h('div', { class: 'muted small' }, '[[x, y], …] in the shape\'s XY plane, meters, extruded along Z.'),
       ];
+    case 'polygon':
+      return [
+        field('Outline', jsonInput(() => get().outline, (v) => set({ outline: v }), { title: '[[x, y], ...] in meters' })),
+        h('div', { class: 'muted small' }, 'Flat, facing +Z: [[x, y], …] in meters. "Drag vertices" moves them in the views and on the projector (Insert / Delete add and remove one).'),
+      ];
+    case 'curved':
+      return [
+        field('Size (m)',
+          input('number', () => round(get().size.x), (v) => set({ size: { x: v } }), { step: 0.005, title: 'Width' }),
+          input('number', () => round(get().size.y), (v) => set({ size: { y: v } }), { step: 0.005, title: 'Height' })),
+        vecField('Bend (m)', () => get().bend, (v) => set({ bend: v }), 0.002),
+        field('Bend around', select([['y', 'Vertical axis (column)'], ['x', 'Horizontal axis (lying pipe)']], () => get().bendAxis, (v) => set({ bendAxis: v }))),
+        h('div', { class: 'muted small' }, 'Where the middle of the plane moves: X bows the left and right edges, Y the top and bottom ones, Z bulges it toward the front. The pink dot in "Reshape" drags it.'),
+      ];
     case 'mesh': {
       const models = mediaList.filter(isModel);
       return [
@@ -399,7 +414,7 @@ function renderInspector() {
         class: state.settings.shapeEdit === s.id ? 'active' : '',
         title: 'Yellow dots on the corners of the shape: drag them in the 3D view, "Through projector" or on the projector itself. Arrows / PageUp / PageDown nudge the selected dot, Tab = next, R = reset it, Esc = done.',
         onclick: () => pm.call('patchSettings', state.settings.shapeEdit === s.id ? { shapeEdit: null } : { shapeEdit: s.id, warpEdit: false, surfaceEdit: null }),
-      }, state.settings.shapeEdit === s.id ? 'Done reshaping' : 'Reshape (drag corners)'),
+      }, state.settings.shapeEdit === s.id ? 'Done reshaping' : s.type === 'polygon' ? 'Drag vertices' : s.type === 'curved' ? 'Reshape (corners + bend)' : 'Reshape (drag corners)'),
       s.deform ? h('button', { title: 'Put every corner back', onclick: () => pm.call('reshapeShape', s.id, null) }, 'Reset shape') : null),
     h('div', { class: 'row' },
       h('button', { onclick: duplicateSelected }, 'Duplicate'),
@@ -430,6 +445,7 @@ function renderSurfaces() {
           h('span', {}, su.id, su.name ? h('span', { class: 'muted small' }, ` ${su.name}`) : ''),
           h('span', { class: 'row' },
             h('button', { class: state.settings.surfaceEdit === su.id ? 'active' : '', title: 'Drag its outline and content corners on the projector', onclick: () => pm.call('patchSettings', { surfaceEdit: state.settings.surfaceEdit === su.id ? null : su.id, warpEdit: false, shapeEdit: null }) }, 'Edit'),
+            su.corners ? h('button', { title: su.bend ? 'Make it flat again' : 'Add a bend point (pink) that bows the edges', onclick: () => set(su.id, { bend: su.bend ? null : GEO.quadMap(su.corners)(0.5, 0.5) }) }, su.bend ? 'Flatten' : 'Curve') : null,
             h('button', { class: 'danger', title: 'Remove', onclick: () => pm.call('removeSurfaces', [su.id]) }, '×'))),
         h('div', { class: 'row' },
           select([['color', 'Color'], ['media', 'Media'], ['widget', 'Widget'], ['html', 'HTML'], ['off', 'Off']], () => (isWidgetFace(f()) ? 'widget' : f().kind), (v) => (v === 'widget' ? showWidget({ surface: su.id }) : set(su.id, { face: { kind: v } }))),
@@ -439,9 +455,30 @@ function renderSurfaces() {
           kind === 'media' || kind === 'html' ? select([['stretch', 'Stretch'], ['cover', 'Cover'], ['contain', 'Contain']], () => f().fit, (v) => set(su.id, { face: { fit: v } })) : '',
           h('label', { class: 'small' }, input('checkbox', () => (state.surfaces || []).find((x) => x.id === su.id)?.visible, (v) => set(su.id, { visible: v })), ' visible')),
         isWidgetFace(su.face) ? widgetFields(su.face.html) : null);
-    }) : [h('p', { class: 'muted small' }, 'None. In projector-space mode: pm scan, then pm surfaces detect.')])
+    }) : [h('p', { class: 'muted small' }, 'None. Add a plane, polygon or curved plane above and drag its points on the projector, or (projector-space mode) pm scan, then pm surfaces detect.')])
   );
 }
+
+// New 2D surfaces start in the middle of the projector image and open for dragging on the projector.
+const NEW_SURFACES = {
+  quad: () => {
+    const q = [[0.35, 0.3], [0.65, 0.3], [0.65, 0.7], [0.35, 0.7]];
+    return { outline: q, corners: q };
+  },
+  poly: () => ({ outline: [[0.4, 0.3], [0.6, 0.3], [0.68, 0.55], [0.5, 0.72], [0.32, 0.55]] }),
+  curved: () => ({ outline: [[0.35, 0.3], [0.65, 0.3], [0.65, 0.7], [0.35, 0.7]], corners: [[0.35, 0.3], [0.65, 0.3], [0.65, 0.7], [0.35, 0.7]], bend: [0.5, 0.56] }),
+};
+async function addSurface(kind) {
+  const prefix = { quad: 'plane', poly: 'poly', curved: 'curve' }[kind];
+  let n = 1;
+  while ((state.surfaces || []).some((x) => x.id === `${prefix}${n}`)) n++;
+  const list = await pm.call('addSurfaces', [{ id: `${prefix}${n}`, ...NEW_SURFACES[kind]() }]);
+  const su = list[list.length - 1];
+  await pm.call('patchSettings', { surfaceEdit: su.id, warpEdit: false, shapeEdit: null });
+}
+$('addQuad').onclick = () => addSurface('quad');
+$('addPoly').onclick = () => addSurface('poly');
+$('addCurved').onclick = () => addSurface('curved');
 
 function renderMedia() {
   $('mediaList').replaceChildren(
@@ -580,6 +617,8 @@ const NEW_SHAPES = {
   lathe: { type: 'lathe', profile: [[0, 0], [0.06, 0], [0.08, 0.05], [0.05, 0.18], [0.035, 0.22], [0.04, 0.25]] },
   extrusion: { type: 'extrusion', outline: [[-0.15, 0], [0.15, 0], [0.15, 0.2], [0, 0.3], [-0.15, 0.2]], depth: 0.03 },
   mesh: { type: 'mesh', anchor: 'bottom' },
+  polygon: { type: 'polygon', outline: [[-0.15, -0.1], [0.15, -0.1], [0.15, 0.1], [0, 0.18], [-0.15, 0.1]], position: { x: 0, y: 0.2, z: 0 } },
+  curved: { type: 'curved', size: { x: 0.4, y: 0.3 }, bend: { x: 0, y: 0, z: 0.04 }, position: { x: 0, y: 0.2, z: 0 } },
 };
 
 async function addShape(type) {
@@ -867,23 +906,24 @@ function drawViewLabels(g, r) {
   g.restore();
 }
 
-function showReshape(deform) {
+// patch: { deform } (corners), { outline } (polygon vertices) or { bend } (curved plane).
+function showReshape(patch) {
   const id = editingShape();
-  reshapeDrag = { id, deform };
-  state = RS.withDeform(state, id, deform);
+  reshapeDrag = { id, patch };
+  state = RS.withPatch(state, id, patch);
   rebuildScene();
   // Live to the other windows, a few times a second; the final commit makes the undo step.
   const now = performance.now();
   if (now - reshapeSent > 60) {
     reshapeSent = now;
-    pm.call('reshapeShape', id, deform, { live: true });
+    RS.sendPatch(pm.call, id, patch, { live: true });
   }
 }
 
 async function commitReshape() {
   if (!reshapeDrag) return;
-  const { id, deform } = reshapeDrag;
-  await pm.call('reshapeShape', id, deform);
+  const { id, patch } = reshapeDrag;
+  await RS.sendPatch(pm.call, id, patch);
   reshapeDrag = null;
 }
 
@@ -937,6 +977,9 @@ window.addEventListener('keydown', (e) => {
     const m = (e.shiftKey ? 0.02 : e.altKey ? 0.001 : 0.005) * (e.key === 'PageUp' ? 1 : -1);
     deform = RS.pushDot(cage, reshapeDot, viewRect.camera, m);
   }
+  // Polygons: Insert / + adds a vertex after the selected one, Delete removes it.
+  if (e.key === 'Insert' || e.key === '+') deform = RS.insertVertex(cage, reshapeDot);
+  if (e.key === 'Delete' || e.key === 'Backspace') deform = RS.removeVertex(cage, reshapeDot);
   if (!deform) return;
   e.preventDefault();
   showReshape(deform);
@@ -1661,7 +1704,7 @@ setInterval(async () => {
 // State sync
 // ---------------------------------------------------------------------------------------------
 pm.onState(async (s) => {
-  state = reshapeDrag && s.settings.shapeEdit === reshapeDrag.id ? RS.withDeform(s, reshapeDrag.id, reshapeDrag.deform) : s;
+  state = reshapeDrag && s.settings.shapeEdit === reshapeDrag.id ? RS.withPatch(s, reshapeDrag.id, reshapeDrag.patch) : s;
   media.html.sync((state.html || []).map((x) => x.id));
   await refreshCalibPoints();
   if (selectedId && !state.shapes.some((x) => x.id === selectedId)) selectedId = state.shapes[0]?.id || null;

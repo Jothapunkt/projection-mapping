@@ -21,7 +21,9 @@ Scene
   add <type> [k=v ...]               Add a shape, e.g. add cuboid id=box2 size.x=0.4 position.y=0.2
                                      Types: cuboid (bevel=edge radius), cylinder (radiusTop= for cones),
                                      panel, sphere, wedge, lathe (profile=[[r,y],...]),
-                                     extrusion (outline=[[x,y],...] depth=), mesh (model=FILE scale= anchor=)
+                                     extrusion (outline=[[x,y],...] depth=), mesh (model=FILE scale= anchor=),
+                                     polygon (outline=[[x,y],...], flat), curved (size.x= size.y= bend.z=
+                                     [bend.x= bend.y=] bendAxis=y|x: a panel bent by its middle point)
   geometry <id>                      Triangles, face areas and bounds of a shape (local and world)
   model add <file> [k=v ...]         Upload an OBJ/STL/PLY/GLB file and add a mesh shape for it,
                                      e.g. model add vase.stl id=vase scale=0.001 anchor=bottom position.x=0.3
@@ -57,8 +59,20 @@ Groups, solo, masks, templates
                                      Build a shelf (sides, top, bottom, boards, dividers, back) as a group
   add panel id=sign size.x=0.4 size.y=0.3   Flat panel (one face, "front" = +Z)
 
-Projector-space surfaces (mode projector-space: 2D regions of the projector image, no 3D model)
-  surfaces                           List surfaces: id, name, content, camera centroid/bbox, area, planarity
+Projector-space surfaces (modes simple-2d and projector-space: 2D regions of the projector image, no 3D model)
+  surfaces                           List surfaces: id, kind, name, content, camera centroid/bbox, area, planarity
+  surfaces plane <id> <x,y> <x,y> <x,y> <x,y> [--units px|uv|camera] [--mask]
+                                     Draw a plane: corners top-left, top-right, bottom-right, bottom-left in
+                                     projector pixels (default), image fractions (uv) or webcam pixels
+                                     (camera: carried over through the last pm scan, --image-width W)
+  surfaces poly <id> <x,y> <x,y> <x,y> [...] [--units ..] [--mask]   Draw a polygon (any number of points)
+  surfaces curve <id> <x,y> x4 [--bend x,y] [--units ..]   Draw a curved plane: corners + bend point
+                                     (where the middle of the content goes; default: flat, drag it later)
+  surfaces points <id>               Its points in projector pixels (outline p0.., corners tl tr br bl, bend)
+  surfaces move <id> <point> dx= dy= [<point> x= y= ...]   Move points by / to projector pixels.
+                                     <point>: p3 (outline), tl tr br bl (corners), bend, all (whole surface)
+  surfaces bend <id> <x,y> | off     Bend a plane: its middle goes to projector pixel x,y (off = flat)
+  surfaces front <id>                Draw it last (on top of the others)
   surfaces detect [--color 40] [--min-area 0.004] [--crease 0.22] [--keep] [--image FILE]
                                      Find the surfaces in the last scan (pm scan first) and replace the
                                      list (--keep adds); --image saves the camera image with numbered surfaces
@@ -79,6 +93,8 @@ Reshape: drag the 8 corners of a shape's bounding box (faces follow), on top of 
   reshape <id> set <corner> x= y= z=  Put a corner at a world position (meters)
   reshape <id> reset [corner]        Undo the reshape (all corners, or some)
                                      <corner>: top-front-left, front-left (2), top (4), 0-7 or all
+                                     Polygons: their vertices v0, v1, ... instead (px moves stay in the
+                                     polygon's plane); curved planes: the corners plus "bend" (its middle)
 
 Touch-up: output warp (corner pin / mesh), on top of any mapping mode
   warp                               Show the warp (grid, points, active, editing)
@@ -289,7 +305,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'id', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain'];
+const VALUE_OPTS = ['markup', 'id', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain', 'units', 'bend'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -1121,7 +1137,8 @@ const commands = {
       if (!rows.length) return out('No surfaces. pm scan, then pm surfaces detect.');
       out(rows.map((su, k) => {
         const src = su.source || {};
-        return `${String(k + 1).padStart(2)} ${su.id.padEnd(14)} ${(su.name || '').padEnd(10)} ${content(su.face).padEnd(16)} ${su.visible ? '' : '(hidden) '}${su.mask ? '(mask) ' : ''}${src.centroid ? `camera ${src.centroid.join(',')} bbox ${src.bbox.join(',')} ${src.areaPct}%${src.planarRmsPx !== null && src.planarRmsPx !== undefined ? ` planar ${src.planarRmsPx}px` : ''}` : ''}${su.corners ? '' : ' (no corners)'}`;
+        const kind = su.bend ? 'curved' : su.corners ? (su.outline.length === 4 ? 'plane' : 'region') : 'polygon';
+        return `${String(k + 1).padStart(2)} ${su.id.padEnd(14)} ${kind.padEnd(7)} ${(su.name || '').padEnd(10)} ${content(su.face).padEnd(16)} ${su.visible ? '' : '(hidden) '}${su.mask ? '(mask) ' : ''}${src.centroid ? `camera ${src.centroid.join(',')} bbox ${src.bbox.join(',')} ${src.areaPct}%${src.planarRmsPx !== null && src.planarRmsPx !== undefined ? ` planar ${src.planarRmsPx}px` : ''}` : ''}${su.corners ? '' : ' (no corners)'}`;
       }).join('\n'));
     };
     const saveB64 = (b64, f) => {
@@ -1162,6 +1179,58 @@ const commands = {
       const r = await api('POST', '/api/surfaces', { id, polygon: pts.map(pt), ...imageSize() });
       return out(`Added ${r.id}: ${r.points} outline points${r.corners ? ', content corners from the 4 points' : ''}.`);
     }
+    const units = () => {
+      const u = opts.units || 'px';
+      if (!['px', 'uv', 'camera'].includes(u)) throw new Error('--units must be px, uv or camera');
+      return { units: u, ...(u === 'camera' ? imageSize() : {}) };
+    };
+    if (sub === 'plane' || sub === 'poly' || sub === 'curve') {
+      const [id, ...pts] = args;
+      const kind = { plane: 'quad', poly: 'polygon', curve: 'curved' }[sub];
+      const body = { id, kind, points: pts.map(pt), ...units(), ...(opts.mask ? { mask: true } : {}) };
+      if (opts.bend) body.bend = pt(opts.bend);
+      const su = await api('POST', '/api/surfaces/draw', body);
+      return out(`Added ${su.id} (${sub === 'poly' ? `polygon, ${su.outline.length} points` : sub === 'curve' ? 'curved plane' : 'plane'}${su.mask ? ', mask' : ''}). pm surfaces points ${su.id} shows it in projector pixels.`);
+    }
+    const showPoints = async (su) => {
+      if (opts.json) return out(su);
+      const { output } = await api('GET', '/api/warp');
+      const W = output ? output.width : 1920;
+      const H = output ? output.height : 1080;
+      const px = (q) => `${Math.round(q[0] * W * 10) / 10},${Math.round(q[1] * H * 10) / 10}`;
+      const lines = [`${su.id} (projector pixels of ${W}x${H}):`];
+      if (!su.bend) lines.push(`  outline ${su.outline.map((q, i) => `p${i} ${px(q)}`).join('  ')}`);
+      if (su.corners) lines.push(`  corners ${['tl', 'tr', 'br', 'bl'].map((n, i) => `${n} ${px(su.corners[i])}`).join('  ')}`);
+      if (su.bend) lines.push(`  bend ${px(su.bend)} (the outline follows the corners and the bend)`);
+      out(lines.join('\n'));
+    };
+    if (sub === 'points') return showPoints(await api('GET', `/api/surfaces/${enc(args[0])}`));
+    if (sub === 'move') {
+      const [id, ...rest] = args;
+      const moves = [];
+      let cur = null;
+      for (const a of rest) {
+        if (a.includes('=')) {
+          if (!cur) throw new Error(`Name the point first: surfaces move ${id} tl dx=-4`);
+          Object.assign(cur, kvPatch([a]));
+        } else moves.push((cur = { point: a }));
+      }
+      if (!moves.length) throw new Error('Usage: surfaces move <id> <point> dx= dy= | x= y= [...]');
+      return showPoints(await api('POST', `/api/surfaces/${enc(id)}/move`, { moves }));
+    }
+    if (sub === 'bend') {
+      const [id, at] = args;
+      if (at === 'off') return showPoints(await api('PATCH', `/api/surfaces/${enc(id)}`, { bend: null }));
+      const [x, y] = pt(at);
+      return showPoints(await api('POST', `/api/surfaces/${enc(id)}/move`, { moves: [{ point: 'bend', x, y }] }));
+    }
+    if (sub === 'front') {
+      const list = await api('GET', '/api/surfaces');
+      const su = list.find((x) => x.id === args[0]);
+      if (!su) throw new Error(`No surface "${args[0]}"`);
+      await api('POST', '/api/surfaces', { replace: true, surfaces: [...list.filter((x) => x.id !== su.id), su] });
+      return out(`${su.id} is drawn last (on top).`);
+    }
     if (sub === 'rename') return out(`Renamed to ${(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { id: args[1] })).id}.`);
     if (sub === 'rm') return out(await api('DELETE', args[0] === 'all' ? '/api/surfaces' : `/api/surfaces?ids=${args.map(enc).join(',')}`));
     if (sub === 'merge') {
@@ -1188,7 +1257,7 @@ const commands = {
     }
     if (sub === 'mask') return out(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { mask: onOff(args[1] || 'on') }));
     if (sub === 'hide' || sub === 'show') return out(await api('PATCH', `/api/surfaces/${enc(args[0])}`, { visible: sub === 'show' }));
-    throw new Error('Usage: surfaces [detect | image | at | add | rename | rm | merge | face | edit | mask | hide | show]');
+    throw new Error('Usage: surfaces [plane | poly | curve | points | move | bend | front | detect | image | at | add | rename | rm | merge | face | edit | mask | hide | show]');
   },
   reshape: async ([id, sub, ...args]) => {
     if (!id) throw new Error('Usage: reshape <shape> [edit on|off | move <corner> dx= dy= dz= | move <corner> px= py= | set <corner> x= y= z= | reset [corner]]');
@@ -1201,7 +1270,13 @@ const commands = {
         const px = c.projector ? `  projector ${c.projector.x},${c.projector.y}` : r.output ? '  behind the projector' : '';
         return `  ${String(c.index)} ${c.name.padEnd(19)} ${mv}  world ${f(c.world.x)} ${f(c.world.y)} ${f(c.world.z)}${px}`;
       });
-      out([`${r.id}: ${r.reshaped ? 'reshaped' : 'not reshaped'}${r.editing ? ', dots shown for dragging' : ''} (meters, shape axes${r.output ? `; projector pixels of ${r.output.width}x${r.output.height}` : ''}):`, ...lines].join('\n'));
+      const pts = (r.points || []).map((q) => {
+        const px = q.projector ? `  projector ${q.projector.x},${q.projector.y}` : r.output ? '  behind the projector' : '';
+        return `  ${q.name.padEnd(21)} local ${f(q.local.x)} ${f(q.local.y)} ${f(q.local.z)}  world ${f(q.world.x)} ${f(q.world.y)} ${f(q.world.z)}${px}`;
+      });
+      // Polygons are edited by their vertices; their corners only show when a reshape moved them.
+      const corners = r.points && r.points[0].kind === 'vertex' && !r.reshaped ? [] : lines;
+      out([`${r.id}: ${r.reshaped ? 'reshaped' : 'not reshaped'}${r.editing ? ', dots shown for dragging' : ''} (meters, shape axes${r.output ? `; projector pixels of ${r.output.width}x${r.output.height}` : ''}):`, ...corners, ...(pts.length ? [`${r.points[0].kind === 'vertex' ? 'Vertices' : 'Bend point'} (move ${r.points[0].kind === 'vertex' ? 'v0, v1, ...' : 'bend'} like a corner):`, ...pts] : [])].join('\n'));
     };
     if (!sub) return show(await api('GET', `${url}/cage`));
     if (sub === 'edit') return show(await api('POST', `${url}/reshape`, { edit: onOff(args[0] || 'on') }));

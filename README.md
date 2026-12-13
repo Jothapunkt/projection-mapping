@@ -45,7 +45,8 @@ saved with the workspace, and agents read it (`pm mode`) before a run and follow
 | Fast agent | The same tools with simple shapes and a fixed time / round budget (set next to the dropdown); then the agent hands over what is left. |
 | Anchor face | Drag four corners on the projector onto one real flat face and type in its measured size (`pm anchor`): the projector pose comes out exactly, with true scale. A second face (side or top) also fixes the zoom. The rest is mapped relative to it. |
 | Automap | One scan, and the app computes the webcam and projector poses, the floor, walls and a fitted box or cylinder per object (`pm automap`); the agent only names and approves. A few minutes, simple shapes. |
-| Projector space | One scan, then each surface becomes a pixel-exact outline in projector pixels with its own content (Projector-space surfaces panel, `pm surfaces`). No 3D model, about a minute. |
+| Simple 2D | The agent picks the faces that suit projection and draws a plane, curved plane or polygon on each straight on the projector image (2D surfaces panel, `pm surfaces plane / curve / poly`); everything else stays black. No 3D model, no pose; minutes. |
+| Projector space | One scan, then each surface becomes a pixel-exact outline in projector pixels with its own content (2D surfaces panel, `pm surfaces`). No 3D model, about a minute. |
 | Manual | Drag the corners (corner pin) or a grid of the image directly on the projector, or reshape single shapes by dragging their corners (see Reshape below). |
 
 **Touch-up** (Output panel, "Touch-up (warp)", or `pm warp edit on`) works on top of every mode: the
@@ -137,6 +138,8 @@ another PC. Details in [docs/API.md](docs/API.md#workspaces).
 | `extrusion` | `outline` [[x, y], …] in the XY plane, extruded along Z by `depth` (sign, cut-out, frame, an irregular flat object) | `front` (+Z), `back`, `side` |
 | `mesh` | `model` = an OBJ, STL, PLY or GLB file in the media folder; `scale` (number or {x,y,z}, e.g. 0.001 for mm), `anchor` = `origin`, `center` or `bottom` | `surface` |
 | `panel` | `size.x`, `size.y`, flat, one-sided | `front` (+Z) |
+| `polygon` | `outline` [[x, y], …] in the XY plane, flat (z = 0); any number of points, vertices draggable ("Drag vertices", `pm reshape <id> move v2 px= py=`) | `front` (+Z) |
+| `curved` | `size.x`, `size.y` and `bend` {x, y, z}: where the middle of the plane moves (z bulges it toward the front, around the Y axis or `bendAxis: "x"`; x / y bow the edges). Column fronts, curved screens. The pink dot drags it | `front` (+Z) |
 
 Any shape can carry `points`: named points in its own coordinates (`{ "handle": [0.05, 0.1, 0] }`),
 which become extra landmarks `<id>:<name>` for the calibration. The image seam on round sides is at the

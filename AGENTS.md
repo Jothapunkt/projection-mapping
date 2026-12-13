@@ -27,6 +27,7 @@ would be better: say so to the user instead. Don't change the mode yourself unle
 | `fast-agent` | The 3D workflow with simple shapes, a fixed time and round budget, then hand over | "Mode: fast-agent" |
 | `anchor` | The user drags corners onto one measured flat face (shelf front): exact projector pose and scale; you map the rest relative to it | "Mode: anchor" |
 | `automap` | One-shot 3D model computed from one scan (poses, floor, walls, a box or cylinder per object); you only name and approve; a few minutes | "Mode: automap" |
+| `simple-2d` | You pick the faces that suit projection and draw a plane, curved plane or polygon on each in projector pixels, judged by eye; the rest stays black; minutes | "Mode: simple-2d" |
 | `projector-space` | 2D mapping straight from one scan: surfaces as projector-pixel outlines, no 3D model; about a minute | "Mode: projector-space" |
 | `manual` | The user aligns by hand on the projector (corner pin / mesh warp); you only help | "Mode: manual" |
 
@@ -195,6 +196,8 @@ position.x=...` builds the boards as one group. Then add the books inside it.
 | Flat irregular object (sign, cut-out, picture frame, keyboard outline) | `extrusion` | `add extrusion id=sign outline=[[-0.1,0],[0.1,0],[0,0.15]] depth=0.01` |
 | Anything else (figurine, chair, plant pot with handles) | `mesh` from a 3D model | `pm model add statue.stl id=statue scale=0.001 anchor=bottom` |
 | Poster, screen, wall area | `panel` | `add panel id=poster size.x=0.42 size.y=0.59` |
+| Flat face with an irregular outline (a cut-out, a slanted board end, a triangle of wall) | `polygon` | `add polygon id=gable outline=[[-0.3,0],[0.3,0],[0,0.25]]` |
+| Front of a round column, a curved screen, a bent sheet | `curved` | `add curved id=column size.x=0.3 size.y=0.8 bend.z=0.05` |
 
 - **Lathe profiles**: list `[radius, y]` from the bottom up, enough points to follow every bulge and
   neck (5–15 for a vase; more where the curve is tight). Read radii from the webcam silhouette at
@@ -205,6 +208,15 @@ position.x=...` builds the boards as one group. Then add the books inside it.
   single quotes (`pm add lathe id=vase 'profile=[[0,0],[0.05,0]]'`), or use a batch file, where lines
   need no quoting.
 - **Extrusion outlines**: `[x, y]` around the outline in the shape's XY plane; the front face is +Z.
+- **Polygons** are flat extrusions without depth (one face, `front`). `pm reshape <id>` lists their
+  vertices `v0, v1, ...`; `pm reshape <id> move v2 px=-3 py=1` moves one in projector pixels and keeps
+  it in the polygon's plane. The user drags them with `pm reshape <id> edit on` (Insert / Delete add
+  and remove a vertex).
+- **Curved planes** are panels bent by one point: `bend` is where the middle of the plane moves
+  (meters, shape axes). `bend.z` bulges it toward the front, curved around the vertical axis (the front
+  of a standing column; `bendAxis=x` for a lying pipe); `bend.x` / `bend.y` bow the left/right or
+  top/bottom edges. Its corners stay where `size` puts them, so fit the corners first (reshape), then
+  the bend: `pm reshape <id> move bend px= py=` or the pink dot in `pm reshape <id> edit on`.
 - **Models**: OBJ, STL, PLY or GLB (no Draco). Ask the user for a model if one exists (a manufacturer
   CAD file, a 3D print file, a phone scan). `pm model info <name>` tells the size in model units, so you
   can pick `scale` (0.001 for mm). `anchor=bottom` makes `position` the middle of its base.
@@ -513,6 +525,63 @@ fitted from their visible side. Run `pm automap` again whenever the projector, t
 objects move (after the first apply the poses are calibrated, so later runs reuse them; add `--self`
 when the projector or webcam moved).
 
+## Mode: simple-2d
+
+The simplest mapping: no 3D model, no projector pose, usually no scan. You choose the faces in the
+scene that are **well suited for projection** and draw a 2D surface on each, straight in the
+projector image: a plane (4 corners), a curved plane (4 corners and a bend point) or a polygon (any
+number of points). Everything you don't draw stays black, so there is no light on anything else.
+A few minutes; not for effects that need depth (say so and suggest max-effort if the user asks).
+
+**Which faces to take.** Judge by eye from one webcam overview (and `pm photos`):
+
+- Good: large, flat or gently and evenly curved, light or matte (white wall, cabinet front, box side,
+  poster, lamp shade, the front of a column), facing the projector (not hit at a grazing angle), not
+  covered by other things.
+- Leave out (black): small items, very dark or shiny surfaces (glass, screens, metal), faces seen
+  edge-on from the projector, fussy outlines (plants, cables, clutter), people's places, and anything
+  the user says not to light.
+- Fewer, bigger surfaces beat many small ones. Typically 3–10. A face partly covered by a thing in
+  front: draw a polygon around the free part, or a black mask on top (`--mask`, drawn later = on top).
+- Shape per face: straight edges and 4 corners → `plane`; a face whose edges look bowed from the
+  projector (column, curved screen, lamp shade, a cylinder's front) → `curve`; anything else with
+  straight edges (triangle, L-shape, a face cut by something in front) → `poly`.
+
+**Recipe.**
+
+1. `pm mode start`, `pm webcam lock on`, `pm photos`. 3D shapes the scene may already have are lit
+   too: hide them (`pm set <id> visible=false`) unless the user wants them. The background must stay
+   black (`pm set settings background=#000000` if someone changed it).
+2. Look once: `pm pattern off`, `pm capture --max-width 1280` (webcam + what the projector sends).
+   Decide the faces (list them to yourself with a name and kind).
+3. Find where they are in projector pixels. Either:
+   - **Fast, exact (optional):** `pm scan` once (20–40 s; needs a calibrated lens, see "Mapping
+     modes"), then draw with webcam pixels read off the webcam image: `pm surfaces plane door
+     412,80 610,86 606,400 410,396 --units camera --image-width captures/webcam.jpg`. The scan
+     carries each point over to the exact projector pixel.
+   - **By eye:** `pm overlay grid 16 9` and one webcam image tell which projector pixels land where;
+     estimate the corners in projector pixels and draw: `pm surfaces plane door 700,120 980,130 975,600
+     705,590` (default units: projector pixels; `pm surfaces points <id>` prints them back).
+   Draw all of them in one go (a `pm do "surfaces plane ..." "surfaces curve ..." ...` call).
+   - Curved: `pm surfaces curve lamp TL TR BR BL --bend x,y` (bend = where the middle of the face is,
+     e.g. a column's front middle lower than its corners when the projector looks down on it).
+   - Polygon: `pm surfaces poly gable 600,90 800,90 700,20` (points around the outline).
+4. Look and fix (the visual loop, short): `pm pattern on` (each surface lit with its id and an arrow
+   "up"), `pm webcam --crop ...` per surface. Light past a real edge or a dark strip inside it → move
+   that point: `pm surfaces move door tl dx=-4 dy=2 br dx=3` (projector pixels; `all dx= dy=` moves the
+   whole surface, `bend` the bend point; outline points of a polygon are `p0, p1, ...`). Two or three
+   rounds; edges within 1–2 projector pixels is done. For fiddly ones let the user drag:
+   `pm surfaces edit <id>` (on the projector: squares = corners, pink = bend, round = polygon points,
+   Insert / Delete add and remove polygon points).
+5. Content: `pm surfaces face door media snow.mp4 fit=cover`, `pm widget clock surface:door` or
+   `pm surfaces face lamp html clock`, colors with `pm surfaces face s2 color #2040ff`. Content follows
+   the corners (and the bend), so keep the corners on the real corners.
+6. `pm pattern off`, final `pm capture`, `pm save`, `pm mode stop`. Report the surfaces (name, kind,
+   content) and what you left black on purpose.
+
+Things that move later: redraw only that surface. If the projector moves, everything moves the same
+way: `pm surfaces move <id> all dx= dy=` per surface, or the touch-up warp for all at once.
+
 ## Mode: projector-space
 
 No 3D model and no pose solving. One Gray-code scan tells which projector pixel lights each camera
@@ -586,6 +655,9 @@ size and rotation: its 8 bounding box corners can be moved and the faces follow.
   fast fix for a corner seen off in a screenshot or webcam image), `move top dy=0.01` (all four top
   corners, meters along the shape's axes), `set bottom-front-right x=0.12 z=0.3` (world position, e.g.
   a measured `pm lookup` point), `reset [corner]`.
+- Polygons show their vertices instead (`v0, v1, ...`, they stay in the polygon's plane; Insert /
+  Delete add and remove one), curved planes their 4 corners plus the pink `bend` point. `pm reshape
+  <id> move v2 px=3 py=-1` / `move bend py=6` move them like corners.
 - Fix the pose and size first (they move the whole shape); reshape only what is left. Landmarks, ray
   casts and scans use the reshaped shape, and it is saved with the workspace (`shapeEdit` is not).
 

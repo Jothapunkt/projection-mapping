@@ -449,7 +449,7 @@ function makeFaceMaterial(shape, face, faceIndex, settings, media, mesh = null) 
     }
   }
   // Open surfaces (panels, lathe profiles, imported and scanned meshes) are visible from both sides.
-  const doubleSide = ['panel', 'lathe', 'mesh'].includes(shape.type);
+  const doubleSide = ['panel', 'lathe', 'mesh', 'polygon', 'curved'].includes(shape.type);
   return new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: FRAG, side: doubleSide ? THREE.DoubleSide : THREE.FrontSide });
 }
 
@@ -547,14 +547,37 @@ function squareToQuad(q) {
   return new THREE.Matrix3().set(x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1);
 }
 
+/** Grid mesh of a curved quad (corners TL, TR, BR, BL + bend point), with the content's UVs. */
+function curvedQuadGeometry(corners, bend, n = 32) {
+  const P = G.curvedQuad(corners, bend);
+  const pos = [];
+  const uv = [];
+  const idx = [];
+  for (let j = 0; j <= n; j++) {
+    for (let i = 0; i <= n; i++) {
+      const [x, y] = P(i / n, j / n);
+      pos.push(x, y, 0);
+      uv.push(i / n, 1 - j / n);
+    }
+  }
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const a = j * (n + 1) + i;
+    idx.push(a, a + 1, a + n + 2, a, a + n + 2, a + n + 1);
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geom.setIndex(idx);
+  return geom;
+}
+
 /** Group of surface meshes for an orthographic camera over 0..1 (x right, y down). */
 export function buildSurfaces(state, media, { outlines = false, aspect = 16 / 9 } = {}) {
   const group = new THREE.Group();
   (state.surfaces || []).forEach((su, index) => {
     if (!su.visible || su.outline.length < 3) return;
-    const shape2 = new THREE.Shape(su.outline.map(([x, y]) => new THREE.Vector2(x, y)));
-    const geom = new THREE.ShapeGeometry(shape2);
     let corners = su.corners;
+    const geom = su.bend && corners ? curvedQuadGeometry(corners, su.bend) : new THREE.ShapeGeometry(new THREE.Shape(su.outline.map(([x, y]) => new THREE.Vector2(x, y))));
     if (!corners) {
       const xs = su.outline.map((p) => p[0]);
       const ys = su.outline.map((p) => p[1]);
@@ -569,11 +592,13 @@ export function buildSurfaces(state, media, { outlines = false, aspect = 16 / 9 
     const fake = { id: su.id, type: 'panel', size: { x: aw || 1, y: ah || 1 }, faces: { front: su.face }, mask: su.mask, group: undefined };
     const mat = makeFaceMaterial(fake, 'front', index, state.settings, media);
     mat.side = THREE.DoubleSide;
-    // position (output, y down) -> square (u right, t down) -> texture uv (v up).
-    const toSquare = squareToQuad(corners).invert();
-    const flip = new THREE.Matrix3().set(1, 0, 0, 0, -1, 1, 0, 0, 1);
-    mat.uniforms.uProjective.value = true;
-    mat.uniforms.uHomography.value = flip.multiply(toSquare);
+    if (!su.bend) {
+      // position (output, y down) -> square (u right, t down) -> texture uv (v up).
+      const toSquare = squareToQuad(corners).invert();
+      const flip = new THREE.Matrix3().set(1, 0, 0, 0, -1, 1, 0, 0, 1);
+      mat.uniforms.uProjective.value = true;
+      mat.uniforms.uHomography.value = flip.multiply(toSquare);
+    }
     const mesh = new THREE.Mesh(geom, mat);
     mesh.name = `surface:${su.id}`;
     mesh.renderOrder = index;

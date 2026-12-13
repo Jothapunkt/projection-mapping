@@ -28,7 +28,7 @@ test('unknown modes in a saved scene fall back to the default, budgets are clamp
 
 test('every mode has an id, label and summary', () => {
   for (const m of MODES.MODES) {
-    assert.match(m.id, /^[a-z-]+$/);
+    assert.match(m.id, /^[a-z0-9-]+$/);
     assert.ok(m.label && m.summary);
     assert.strictEqual(MODES.byId(m.id), m);
   }

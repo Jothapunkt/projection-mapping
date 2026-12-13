@@ -15,7 +15,7 @@ const CUBOID_FACES = GEOMETRY.FACES.cuboid;
 const CYLINDER_FACES = GEOMETRY.FACES.cylinder;
 const PANEL_FACES = GEOMETRY.FACES.panel;
 const SHAPE_TYPES = GEOMETRY.SHAPE_TYPES;
-const ID_PREFIX = { cuboid: 'box', cylinder: 'cyl', panel: 'panel', sphere: 'sphere', wedge: 'wedge', lathe: 'lathe', extrusion: 'extr', mesh: 'mesh' };
+const ID_PREFIX = { cuboid: 'box', cylinder: 'cyl', panel: 'panel', sphere: 'sphere', wedge: 'wedge', lathe: 'lathe', extrusion: 'extr', mesh: 'mesh', polygon: 'poly', curved: 'curve' };
 const ANCHORS = ['origin', 'center', 'bottom'];
 const FACE_KINDS = ['color', 'media', 'html', 'off'];
 const FITS = ['stretch', 'cover', 'contain'];
@@ -281,6 +281,13 @@ function normalizeSurface(su, index = 0) {
   };
   const corners = uvList(su.corners, 4);
   if (corners && corners.length === 4) out.corners = corners;
+  // Curved quad: bend = where the middle of the content goes (output coordinates). The outline then
+  // follows the bent edges (shared/geometry.js, curvedQuad).
+  const bend = out.corners && uvList(Array.isArray(su.bend) ? [su.bend] : isObj(su.bend) ? [su.bend] : null, 1);
+  if (bend) {
+    out.bend = bend[0];
+    out.outline = GEOMETRY.curvedQuadOutline(out.corners, out.bend).map(([x, y]) => [Math.round(x * 1e6) / 1e6, Math.round(y * 1e6) / 1e6]);
+  }
   if (su.mask) out.mask = true;
   out.face = normalizeFace(su.face, PALETTE[index % PALETTE.length]);
   if (isObj(su.source)) out.source = clone(su.source);
@@ -358,6 +365,21 @@ function normalizeShape(shape, index = 0) {
     // along Z by `depth` (centered on z = 0). Front = +Z.
     out.outline = pointList(shape.outline, 'x', 'y', 3) || [[-0.15, -0.1], [0.15, -0.1], [0.15, 0.1], [-0.15, 0.1]];
     out.depth = pos(num(shape.depth, 0.02));
+  } else if (type === 'polygon') {
+    // Flat polygon in the shape's XY plane ([[x, y], ...], meters, any number of points >= 3),
+    // facing +Z (front), like a panel with an arbitrary outline.
+    out.outline = pointList(shape.outline, 'x', 'y', 3) || [[-0.15, -0.1], [0.15, -0.1], [0.15, 0.1], [0, 0.18], [-0.15, 0.1]];
+  } else if (type === 'curved') {
+    // Curved plane: a panel bent by one control point. bend = how far the middle moved (meters in
+    // the shape's axes); bendAxis: the axis the depth bend curves around ('y' = like the front of a
+    // standing column, 'x' = like a lying pipe). See shared/geometry.js, "Curved plane".
+    const sz = vec3(shape.size, { x: 0.3, y: 0.3, z: 0 });
+    out.size = { x: Math.max(0.001, sz.x), y: Math.max(0.001, sz.y), z: 0 };
+    const b = vec3(shape.bend, { x: 0, y: 0, z: 0.03 });
+    const lim = (v, m) => Math.max(-m, Math.min(m, v));
+    out.bend = { x: lim(b.x, out.size.x), y: lim(b.y, out.size.y), z: lim(b.z, Math.max(out.size.x, out.size.y)) };
+    out.bendAxis = shape.bendAxis === 'x' ? 'x' : 'y';
+    out.segments = segments(24, 2);
   } else if (type === 'mesh') {
     // Imported model (OBJ, STL, PLY or GLB in the media folder), in meters after `scale`.
     // anchor: where the shape's position sits: the model's own origin, its bounding box center, or
@@ -759,9 +781,11 @@ class SceneStore extends EventEmitter {
     }
     const surfaces = this.state.surfaces.map((x) => {
       if (x.id !== id) return x;
-      const { outline, corners, ...rest } = patch;
+      const { outline, corners, bend, ...rest } = patch;
       const next = deepMerge(x, rest);
       if (outline) next.outline = outline;
+      if (bend === null) delete next.bend;
+      else if (bend !== undefined) next.bend = bend;
       if (corners === null) delete next.corners;
       else if (corners !== undefined) next.corners = corners;
       // An anchor face is lit exactly inside its corners.
@@ -874,7 +898,8 @@ class SceneStore extends EventEmitter {
     return this.getShape(normalized.id);
   }
 
-  patchShape(id, patch) {
+  /** Change a shape. live: true while something is dragged (one undo step at the end, see _commitLive). */
+  patchShape(id, patch, { live = false } = {}) {
     const current = this.getShape(id);
     if (!isObj(patch)) throw httpError(400, 'Body must be a JSON object');
     let merged = deepMerge(current, patch);
@@ -887,7 +912,7 @@ class SceneStore extends EventEmitter {
     const shapes = this.state.shapes.slice();
     shapes[idx] = normalizeShape(merged, idx);
     const settings = this.state.settings.shapeEdit === id && newId !== id ? { ...this.state.settings, shapeEdit: newId } : this.state.settings;
-    this._commit({ ...this.state, shapes, settings });
+    this._commitLive({ ...this.state, shapes, settings }, live);
     return this.getShape(newId);
   }
 
