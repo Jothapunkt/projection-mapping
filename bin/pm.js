@@ -305,7 +305,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'id', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain', 'units', 'bend'];
+const VALUE_OPTS = ['markup', 'id', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain', 'units', 'bend', 'min-area', 'crease', 'depth-jump'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -913,7 +913,12 @@ const commands = {
     for (const x of phones) {
       lines.push(x.connected
         ? `  ${x.deviceId}  ${x.device || ''} (${x.address}) ${x.width}x${x.height} @ ${x.fps} fps, ${x.mbps} Mbit/s ${x.codec || ''}, jitter buffer ${x.jitterBufferMs ?? '?'} ms${x.mainWebcam ? ' [main webcam]' : ''}`
-        : `  ${x.deviceId}  not connected (${x.state})`);
+        : `  ${x.deviceId}  not connected (${x.state}${x.attempts > 1 ? `, ${x.attempts} attempts` : ''})${x.address ? ` from ${x.address}` : ''}`);
+      if (x.connected) continue;
+      // Why it does not connect (src/renderer/shared/ice.mjs): addresses both sides offered, checks.
+      const { formatIce } = await import('../src/renderer/shared/ice.mjs');
+      if (x.ice) lines.push(...formatIce(x.ice, { local: 'PC', remote: 'phone' }).split('\n').map((l) => `      ${l}`));
+      if (x.phoneIce) lines.push('    as seen by the phone (previous attempt):', ...formatIce(x.phoneIce, { local: 'phone', remote: 'PC' }).split('\n').map((l) => `      ${l}`));
     }
     lines.push('Add a phone: open on it (same Wi-Fi), accept the certificate warning, give it a name, tap Start:');
     lines.push(...p.urls.map((u) => `  ${u}`));

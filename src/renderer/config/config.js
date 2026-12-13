@@ -5,6 +5,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { MediaCache, buildShapes, disposeGroup, applyProjector, facesFor, faceNames } from '../shared/scene.js';
 import * as RS from '../shared/reshape.js';
+import { iceSnapshot, iceDiagnosis, formatCandidate } from '../shared/ice.mjs';
 
 const pm = window.pm;
 const info = await pm.info();
@@ -1175,10 +1176,19 @@ async function phoneOffer({ sdp, info = {} }) {
     throw Object.assign(new Error(`The name "${id}" is already used by the phone at ${existing.info.address}. Pick another name.`), { status: 409 });
   }
   const phone = phoneSlot(id);
-  if (phone.pc) phone.pc.close();
+  // What the phone saw on its previous attempt (it sends that along); kept apart from the device info.
+  const phoneView = info.lastIce && typeof info.lastIce === 'object' ? info.lastIce : null;
+  delete info.lastIce;
+  if (phone.pc) {
+    if (phone.pc.connectionState !== 'connected') phone.lastIce = await iceSnapshot(phone.pc).catch(() => phone.lastIce);
+    phone.pc.close();
+  }
+  phone.phoneIce = phoneView;
+  phone.attempts = (phone.attempts || 0) + 1;
   const pc = new RTCPeerConnection({ iceServers: [] });
   phone.pc = pc;
   phone.info = info;
+  phone.ice = null;
   phone.stats = null;
   phone.seen = Date.now();
   pc.ontrack = (e) => {
@@ -1191,6 +1201,7 @@ async function phoneOffer({ sdp, info = {} }) {
   pc.onconnectionstatechange = () => {
     if (pc !== phone.pc) return;
     if (['failed', 'closed'].includes(pc.connectionState)) phoneAttach(phone, null);
+    if (pc.connectionState === 'connected') phone.attempts = 0;
     renderPhonePanel();
   };
   await pc.setRemoteDescription({ type: 'offer', sdp });
@@ -1248,6 +1259,8 @@ function forgetPhone(id) {
 
 async function phoneStats(phone) {
   const pc = phone.pc;
+  // Not connected (yet): keep a snapshot of the address checks for the diagnostics instead.
+  phone.ice = pc && pc.connectionState !== 'connected' && pc.connectionState !== 'closed' ? await iceSnapshot(pc) : null;
   if (!pc || pc.connectionState !== 'connected') return (phone.stats = null);
   phone.seen = Date.now();
   const r = await pc.getStats();
@@ -1290,13 +1303,25 @@ function phoneStatus() {
       codec: st?.codec || null,
       jitterBufferMs: st?.jitterBufferMs ?? null,
       connectedSeconds: p.since ? Math.round((Date.now() - p.since) / 1000) : 0,
+      ...(phoneConnected(p) ? {} : phoneIceStatus(p)),
     };
   });
   return { connected: list.filter((p) => p.connected).length, phones: list };
 }
 
+// Why a phone does not connect: the current attempt (or the last one that failed), as seen by this
+// app and by the phone. Both sides only use their local addresses (no STUN/TURN).
+const PC_NAMES = { local: 'PC', remote: 'phone' };
+const PHONE_NAMES = { local: 'phone', remote: 'PC' };
+function phoneIceStatus(p) {
+  const pcView = p.ice || p.lastIce || null;
+  const hints = [...new Set([...iceDiagnosis(pcView, PC_NAMES), ...iceDiagnosis(p.phoneIce, PHONE_NAMES)])];
+  return { attempts: p.attempts || 0, ice: pcView, phoneIce: p.phoneIce || null, hints };
+}
+
 let phoneInfo = null;
 let phoneShowQr = false;
+const phoneDetails = new Set(); // ids of phones whose connection details are open
 async function renderPhonePanel() {
   const el = $('phonePanel');
   if (!el) return;
@@ -1313,10 +1338,34 @@ async function renderPhonePanel() {
           ? `● ${p.id} ${p.width}×${p.height} @ ${p.fps ?? '…'} fps · ${p.mbps ?? '…'} Mbit/s ${p.codec || ''}${p.mainWebcam ? ' · main' : ''}`
           : `○ ${p.id}: ${p.state}`),
       p.connected && !p.mainWebcam ? h('button', { onclick: () => startWebcam({ deviceId: p.deviceId }) }, 'Main webcam') : null,
+      !p.connected ? h('button', {
+        onclick: () => { phoneDetails.has(p.id) ? phoneDetails.delete(p.id) : phoneDetails.add(p.id); renderPhonePanel(); },
+        title: 'Addresses offered by both sides and the checks between them',
+      }, phoneDetails.has(p.id) ? 'Hide details' : 'Why?') : null,
       !p.connected ? h('button', { onclick: () => forgetPhone(p.id), title: 'Remove from the list' }, 'Forget') : null));
+  const details = (p) => {
+    if (p.connected) return null;
+    const lines = [];
+    if (p.attempts > 1) lines.push(`${p.attempts} attempts so far`);
+    lines.push(...p.hints.map((x) => `⚠ ${x}`));
+    if (phoneDetails.has(p.id)) {
+      if (p.ice) {
+        lines.push(`PC: ${p.ice.connectionState} (ICE ${p.ice.iceConnectionState})`);
+        lines.push(`PC offered: ${p.ice.local.map(formatCandidate).join(', ') || 'none'}`);
+        lines.push(`Phone offered: ${p.ice.remote.map(formatCandidate).join(', ') || 'none'}`);
+        for (const x of p.ice.pairs) lines.push(`  ${formatCandidate(x.local)} → ${formatCandidate(x.remote)}: ${x.state}${x.requestsSent != null ? `, ${x.requestsSent} sent / ${x.responsesReceived ?? 0} answered` : ''}`);
+      }
+      if (p.phoneIce) {
+        lines.push(`Phone's last attempt: ${p.phoneIce.connectionState} (ICE ${p.phoneIce.iceConnectionState})`);
+        for (const x of p.phoneIce.pairs || []) lines.push(`  ${formatCandidate(x.local)} → ${formatCandidate(x.remote)}: ${x.state}${x.requestsSent != null ? `, ${x.requestsSent} sent / ${x.responsesReceived ?? 0} answered` : ''}`);
+      }
+    }
+    return lines.length ? h('div', { class: 'muted small', style: 'white-space:pre-wrap;user-select:text;margin:0 0 6px 14px' }, lines.join('\n')) : null;
+  };
+  const rowsWithDetails = s.phones.flatMap((p, i) => [rows[i], details(p)]);
   const showQr = !s.connected || phoneShowQr;
   el.replaceChildren(
-    ...(rows.length ? rows : [h('div', { class: 'small' }, 'Phone: not connected')]),
+    ...(rows.length ? rowsWithDetails : [h('div', { class: 'small' }, 'Phone: not connected')]),
     s.connected ? h('button', { onclick: () => { phoneShowQr = !phoneShowQr; renderPhonePanel(); } }, phoneShowQr ? 'Hide QR code' : 'Add another phone') : null,
     showQr && phoneInfo.qr ? h('img', { src: phoneInfo.qr, style: 'width:160px;height:160px;display:block;margin:6px 0;image-rendering:pixelated' }) : null,
     showQr ? h('div', { class: 'muted small' }, 'Scan with the phone camera, or open in Safari / Chrome on the phone (same Wi-Fi), accept the certificate warning, tap Start. Several phones can use the same address; give each a different name on its page:') : null,

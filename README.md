@@ -215,6 +215,16 @@ the anchor face you're dragging), add a note if you like and tap **Save to works
 in the config window under **Reference photos**, are saved with the workspace (copied to
 `<name>-photos/` next to the `.pmws` file), and agents read them with `pm photos`.
 
+**Stuck between "Connecting…" and "failed"?** Then the page loaded (HTTPS works), but the video
+connection can't get through: it goes straight between phone and PC over UDP, with no server in between.
+Click **Why?** next to the phone in the Webcam panel (or tap **Details** on the phone, or run `pm phone`):
+it lists the addresses both sides offered, the checks between them and a likely cause. Common ones:
+- Checks sent but never answered: UDP is blocked on the PC. On macOS allow **Local Network** access
+  (System Settings → Privacy & Security → Local Network) for the app, or for Terminal / your editor if
+  you started it from there, and check that the macOS firewall doesn't block "Electron Helper". On
+  Windows, set the network to Private or allow Electron through the firewall.
+- No common subnet: the phone is on a guest Wi-Fi, another SSID, a VPN or mobile data.
+
 More cameras help a lot when one webcam sees the scene from a poor angle. Add a second webcam or your
 phone (virtual webcam app like DroidCam/Iris, or an MJPEG/snapshot URL from an IP camera app) under
 **Auto calibration → Cameras** or with `pm cameras add`, mark its landmarks the same way, and

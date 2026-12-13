@@ -731,7 +731,8 @@ cameras halved the projector position error compared with either one alone.
 
 ```sh
 pm webcam devices                                   # USB webcams and virtual ones (DroidCam, Iris, OBS)
-pm phone                                            # phone cameras over WebRTC: URL to open on phones, connected phones + fps
+pm phone                                            # phone cameras over WebRTC: URL to open on phones, connected phones + fps;
+                                                    # for a phone that does not connect: addresses, checks and likely cause
 pm cameras add phone --device phone:iphone-k3f      # a WebRTC phone as an extra camera (device id from "pm phone")
 pm cameras add phone2 --device phone:android-x7q    # a second phone, same way
 pm cameras add cam3 --device 1                      # or a second device, by index or deviceId

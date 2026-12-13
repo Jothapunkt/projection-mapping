@@ -104,6 +104,7 @@ function phonePage() {
   button.go{background:#2f7d32;border-color:#2f7d32;font-weight:600}
   #name{width:7.5em}
   #status{flex-basis:100%;font-size:13px;color:#bbb}
+  #diag{flex-basis:100%;margin:0;white-space:pre-wrap;word-break:break-all;font:11px ui-monospace,Menlo,monospace;color:#ccc;max-height:45vh;overflow:auto}
   .hide{display:none!important}
   #shot{position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;flex-direction:column;gap:10px;padding:12px 12px calc(12px + env(safe-area-inset-bottom));box-sizing:border-box;overflow:auto}
   #shot img{flex:1;min-height:0;width:100%;object-fit:contain}
@@ -132,7 +133,9 @@ function phonePage() {
   <button id="pick" title="Use a photo from the camera app or the gallery">…</button>
   <input id="file" type="file" accept="image/*" class="hide">
   <button id="ui-hide" title="Hide the controls; tap the screen to show them">Hide</button>
+  <button id="diag-btn" title="Connection details: addresses offered by both sides and the checks between them">Details</button>
   <div id="status">Hold the phone in landscape and keep it still. Tap Start.</div>
+  <pre id="diag" class="hide"></pre>
 </div>
 <div id="flash"></div>
 <div id="shot" class="hide">
@@ -146,6 +149,24 @@ const $ = (id) => document.getElementById(id);
 const OFFER_URL = location.pathname.replace(/\\/$/, '') + '/offer';
 let stream = null, pc = null, running = false, wake = null, statsTimer = null, retryTimer = null;
 const status = (t) => ($('status').textContent = t);
+// Connection diagnostics (src/renderer/shared/ice.mjs). lastIce: the previous attempt that did not
+// connect; it is also sent to the app with the next offer, so the app shows what the phone saw.
+const ICE = import(location.pathname.replace(/\\/$/, '') + '/ice.mjs');
+const NAMES = { local: 'phone', remote: 'PC' };
+let lastIce = null;
+async function snapshot(p) {
+  return (await ICE).iceSnapshot(p);
+}
+async function renderDiag() {
+  if ($('diag').classList.contains('hide')) return;
+  const ice = await ICE;
+  const parts = [];
+  if (pc) parts.push('Current attempt:\\n' + ice.formatIce(await ice.iceSnapshot(pc), NAMES));
+  if (lastIce) parts.push('Previous attempt:\\n' + ice.formatIce(lastIce, NAMES));
+  $('diag').textContent = parts.join('\\n\\n') || 'Not connected yet. Tap Start.';
+}
+$('diag-btn').onclick = (e) => { e.stopPropagation(); $('diag').classList.toggle('hide'); renderDiag().catch((err) => ($('diag').textContent = String(err))); };
+setInterval(() => renderDiag().catch(() => {}), 1000);
 
 // Camera name: tells several phones apart (device "phone:<name>" in the app). Kept on this phone.
 const cleanName = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
@@ -194,7 +215,10 @@ function iceDone(pc, ms) {
 
 async function connect() {
   clearTimeout(retryTimer);
-  if (pc) pc.close();
+  if (pc) {
+    if (pc.connectionState !== 'connected') lastIce = await snapshot(pc).catch(() => lastIce);
+    pc.close();
+  }
   const track = stream.getVideoTracks()[0];
   const my = pc = new RTCPeerConnection({ iceServers: [] });
   const fps = Number($('fps').value);
@@ -209,14 +233,24 @@ async function connect() {
     if (my !== pc) return;
     const s = pc.connectionState;
     if (s === 'connected') status('Streaming as "' + phoneName + '"…');
-    if (s === 'failed' || s === 'disconnected' || s === 'closed') { status('Connection ' + s + ', reconnecting…'); retry(); }
+    if (s === 'failed' || s === 'disconnected' || s === 'closed') {
+      status('Connection ' + s + ', reconnecting…');
+      retry();
+      if (s === 'failed') {
+        // Say why, if it is clear (details: the Details button).
+        Promise.all([ICE, snapshot(my)]).then(([ice, snap]) => {
+          const h = ice.iceDiagnosis(snap, NAMES);
+          if (h.length && my === pc) status('Connection failed, reconnecting… ' + h[0]);
+        }).catch(() => {});
+      }
+    }
   };
   await pc.setLocalDescription(await pc.createOffer());
   await iceDone(pc, 3000);
   const s = track.getSettings();
   const res = await fetch(OFFER_URL, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sdp: pc.localDescription.sdp, info: { id: phoneName, label: track.label, width: s.width, height: s.height, frameRate: s.frameRate, userAgent: navigator.userAgent } }),
+    body: JSON.stringify({ sdp: pc.localDescription.sdp, info: { id: phoneName, label: track.label, width: s.width, height: s.height, frameRate: s.frameRate, userAgent: navigator.userAgent, lastIce } }),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status);
@@ -415,6 +449,7 @@ async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', public
   }
   const base = `/cam/${saved.token}`;
   const page = Buffer.from(phonePage());
+  const iceJs = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'shared', 'ice.mjs'));
 
   const server = https.createServer({ cert: saved.cert, key: saved.key }, async (req, res) => {
     const reply = (status, body, type = 'application/json; charset=utf-8') => {
@@ -445,6 +480,7 @@ async function startPhoneServer({ dataDir, port = 7778, host = '0.0.0.0', public
         for (const k of ['shape', 'face', 'surface', 'note', 'takenAt']) if (q.has(k)) body[k] = q.get(k);
         return reply(200, await onPhoto(Buffer.concat(chunks), body));
       }
+      if (req.method === 'GET' && p === `${base}/ice.mjs`) return reply(200, iceJs, 'text/javascript; charset=utf-8');
       if (req.method === 'POST' && p === `${base}/offer`) {
         const chunks = [];
         let size = 0;

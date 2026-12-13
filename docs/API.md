@@ -676,7 +676,7 @@ Workspaces save and copy them like media.
 | GET | `/api/webcam` | `format=jpeg\|png`, `quality=1-100`, `maxWidth=N`, `crop=x,y,w,h`, `diff=1` (projection on minus off), `gain`, `settle=ms` (wait first) | current webcam frame (JPEG by default) |
 | GET | `/api/webcam/devices` | | `{ current, devices: [{ deviceId, label }] }` |
 | POST | `/api/webcam` | `{ deviceId, width, height }` | switches camera, returns its settings |
-| GET | `/api/phone` | | phone cameras: `{ enabled, urls, error, connected (count), phones: [{ id, deviceId, connected, state, mainWebcam, device, address, width, height, fps, mbps, codec, jitterBufferMs, connectedSeconds }] }` |
+| GET | `/api/phone` | | phone cameras: `{ enabled, urls, error, connected (count), phones: [{ id, deviceId, connected, state, mainWebcam, device, address, width, height, fps, mbps, codec, jitterBufferMs, connectedSeconds }] }`; a phone that is not connected also has `attempts`, `ice` (this app's view of the current or last failed attempt: `{ connectionState, iceConnectionState, local, remote, pairs }`, candidates as `{ protocol, address, port, type }`, pairs with `state`, `requestsSent`, `responsesReceived`), `phoneIce` (the same as seen by the phone on its previous attempt) and `hints` (likely causes, as sentences) |
 | GET | `/api/screenshot` | `format=png\|jpeg`, `quality`, `maxWidth`, `crop=x,y,w,h` | a freshly rendered frame of the output window (PNG by default) |
 
 The webcam runs in the config window, so that window must stay open (it can be minimized).
