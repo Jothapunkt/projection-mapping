@@ -10,6 +10,7 @@ const GEOMETRY = require('../shared/geometry');
 const WIDGETS = require('../widgets/catalog');
 const MODES = require('../shared/modes');
 const WARP = require('../shared/warp');
+const DIFF = require('./collab/diff');
 
 const CUBOID_FACES = GEOMETRY.FACES.cuboid;
 const CYLINDER_FACES = GEOMETRY.FACES.cylinder;
@@ -674,12 +675,23 @@ function shelfOps(p = {}) {
   return ops;
 }
 
+const HISTORY_MAX = 200;
+
 class SceneStore extends EventEmitter {
   constructor(file) {
     super();
     this.file = file;
+    // Change history: entries { seq, author, changes } (changes from collab/diff.js), oldest first.
+    // Global undo / redo step through it; undoMine / redoMine only through one author's entries.
     this.history = [];
     this.future = [];
+    this._redoMine = new Map(); // author -> entries undone with undoMine (newest last)
+    this._live = new Map(); // author -> { base, paths }: a drag in progress (see _commitLive)
+    this._seq = 0;
+    this.rev = 0; // counts every change of the state (collaboration guests follow it)
+    this._author = 'local';
+    // Name of an author for messages ("Anna changed box1.position after you").
+    this.authorName = (id) => id;
     this.state = defaultState();
     if (file && fs.existsSync(file)) {
       try {
@@ -695,18 +707,63 @@ class SceneStore extends EventEmitter {
     return clone(this.state);
   }
 
+  /** Run fn with changes attributed to author (collaboration: per-user undo). */
+  as(author, fn) {
+    const prev = this._author;
+    this._author = author || 'local';
+    try {
+      return fn();
+    } finally {
+      this._author = prev;
+    }
+  }
+
+  /** Make next the state and tell everyone: change(state, { rev, changes, author }). */
+  _set(next, changes) {
+    this.state = next;
+    this.rev++;
+    this._scheduleSave();
+    this.emit('change', this.get(), { rev: this.rev, changes, author: this._author });
+  }
+
+  _record(author, changes) {
+    if (!changes.length) return;
+    this.history.push({ seq: ++this._seq, author, changes });
+    if (this.history.length > HISTORY_MAX) this.history.shift();
+    this.future = [];
+    this._redoMine.delete(author);
+  }
+
   _commit(next, { record = true } = {}) {
     next = normalizeState(next);
-    if (JSON.stringify(next) === JSON.stringify(this.state)) return this.get();
-    if (record) {
-      this._liveBase = null; // a drag that was interrupted by another change keeps its live state
-      this.history.push(this.state);
-      if (this.history.length > 200) this.history.shift();
-      this.future = [];
+    const author = this._author;
+    const live = this._live.get(author);
+    const changes = DIFF.diff(this.state, next);
+    if (!record) {
+      // A live drag step: shown everywhere, remembered for the drag's one undo step.
+      if (!changes.length) return this.get();
+      if (!live) this._live.set(author, { base: this.state, paths: changes.map((c) => c.path) });
+      else for (const c of changes) if (!live.paths.some((p) => samePath(p, c.path))) live.paths.push(c.path);
+      this._set(next, changes);
+      return this.get();
     }
-    this.state = next;
-    this._scheduleSave();
-    this.emit('change', this.get());
+    if (live) {
+      // The end of a drag: one undo step from where the drag began, for the paths it touched.
+      this._live.delete(author);
+      for (const c of changes) if (!live.paths.some((p) => samePath(p, c.path))) live.paths.push(c.path);
+      const entry = [];
+      for (const p of live.paths) {
+        const before = DIFF.get(live.base, p);
+        const after = DIFF.get(next, p);
+        if (!DIFF.equal(before, after)) entry.push({ path: p, before: DIFF.clone(before), after: DIFF.clone(after) });
+      }
+      this._record(author, entry);
+      if (changes.length) this._set(next, changes);
+      return this.get();
+    }
+    if (!changes.length) return this.get();
+    this._record(author, changes);
+    this._set(next, changes);
     return this.get();
   }
 
@@ -935,22 +992,11 @@ class SceneStore extends EventEmitter {
 
   /**
    * Commit for drags: live (while dragging) changes are shown everywhere without an undo step; the
-   * final, non-live commit records one undo step from the state before the drag began.
+   * final, non-live commit records one undo step from the state before the drag began (per author,
+   * so two people can drag at the same time).
    */
   _commitLive(next, live) {
-    if (live) {
-      if (!this._liveBase) this._liveBase = this.state;
-      return this._commit(next, { record: false });
-    }
-    const base = this._liveBase;
-    this._liveBase = null;
-    if (!base) return this._commit(next);
-    const shown = this.state;
-    this.state = base;
-    const after = this._commit(next);
-    // Dragged back to where it started: no undo step, but the windows still show the drag.
-    if (JSON.stringify(after) === JSON.stringify(normalizeState(base)) && JSON.stringify(shown) !== JSON.stringify(base)) this.emit('change', this.get());
-    return after;
+    return this._commit(next, { record: !live });
   }
 
   // Set the same content on several faces at once ("all" = every face of the shape).
@@ -1264,26 +1310,79 @@ class SceneStore extends EventEmitter {
     return { applied: ops.length, results, state };
   }
 
+  /** Apply an entry's before (undo) or after (redo) values to the current state. */
+  _applyEntry(entry, side) {
+    const next = normalizeState(DIFF.apply(this.state, entry.changes, side));
+    this._set(next, DIFF.diff(this.state, next));
+  }
+
+  /** Undo the last change, whoever made it. */
   undo() {
-    this._liveBase = null;
-    if (!this.history.length) return { ok: false, state: this.get() };
-    this.future.push(this.state);
-    this.state = this.history.pop();
-    this._scheduleSave();
-    this.emit('change', this.get());
+    this._live.clear();
+    const e = this.history.pop();
+    if (!e) return { ok: false, state: this.get() };
+    this.future.push(e);
+    this._applyEntry(e, 'before');
     return { ok: true, state: this.get() };
   }
 
   redo() {
-    this._liveBase = null;
-    if (!this.future.length) return { ok: false, state: this.get() };
-    this.history.push(this.state);
-    this.state = this.future.pop();
-    this._scheduleSave();
-    this.emit('change', this.get());
+    this._live.clear();
+    const e = this.future.pop();
+    if (!e) return { ok: false, state: this.get() };
+    this.history.push(e);
+    this._applyEntry(e, 'after');
+    return { ok: true, state: this.get() };
+  }
+
+  /** A later change (after seq, by someone else) to what entry changed, or null. */
+  _conflict(entry, afterSeq) {
+    for (const later of this.history) {
+      if (later.seq <= afterSeq) continue;
+      for (const c of later.changes) {
+        if (entry.changes.some((x) => DIFF.conflicts(x.path, c.path))) return { author: later.author, path: c.path };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Undo the author's own last change, if nobody changed the same things since. Returns
+   * { ok, state } or { ok: false, conflict: "Anna changed box1.position after you", state }.
+   */
+  undoMine(author = this._author) {
+    this._live.delete(author);
+    const i = this.history.map((e) => e.author).lastIndexOf(author);
+    if (i < 0) return { ok: false, state: this.get() };
+    const e = this.history[i];
+    const c = this._conflict(e, e.seq);
+    if (c) return { ok: false, conflict: `${this.authorName(c.author)} changed ${DIFF.formatPath(c.path)} after you`, state: this.get() };
+    this.history.splice(i, 1);
+    e.undoneAt = this._seq;
+    const stack = this._redoMine.get(author) || [];
+    stack.push(e);
+    this._redoMine.set(author, stack);
+    this.future = [];
+    this.as(author, () => this._applyEntry(e, 'before'));
+    return { ok: true, state: this.get() };
+  }
+
+  redoMine(author = this._author) {
+    this._live.delete(author);
+    const stack = this._redoMine.get(author) || [];
+    const e = stack[stack.length - 1];
+    if (!e) return { ok: false, state: this.get() };
+    const c = this._conflict(e, e.undoneAt);
+    if (c) return { ok: false, conflict: `${this.authorName(c.author)} changed ${DIFF.formatPath(c.path)} since your undo`, state: this.get() };
+    stack.pop();
+    this.history.push({ seq: ++this._seq, author, changes: e.changes });
+    if (this.history.length > HISTORY_MAX) this.history.shift();
+    this.as(author, () => this._applyEntry(e, 'after'));
     return { ok: true, state: this.get() };
   }
 }
+
+const samePath = (p, q) => p.length === q.length && DIFF.overlaps(p, q);
 
 function httpError(status, message) {
   const err = new Error(message);

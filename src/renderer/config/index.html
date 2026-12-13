@@ -24,12 +24,12 @@
       <div class="workspace">
         <span id="wsName" class="ws-name">Untitled</span>
         <div class="row">
-          <button id="wsNew" title="New workspace (Ctrl+N)">New</button>
-          <button id="wsOpen" title="Open workspace (Ctrl+O)">Open…</button>
+          <button class="host-only" id="wsNew" title="New workspace (Ctrl+N)">New</button>
+          <button class="host-only" id="wsOpen" title="Open workspace (Ctrl+O)">Open…</button>
           <button id="wsSave" title="Save workspace (Ctrl+S)">Save</button>
-          <button id="wsSaveAs" title="Save workspace as (Ctrl+Shift+S)">Save as…</button>
+          <button class="host-only" id="wsSaveAs" title="Save workspace as (Ctrl+Shift+S)">Save as…</button>
         </div>
-        <div class="row"><select id="wsRecent" title="Open a recent workspace (Ctrl+Shift+1…9)"></select></div>
+        <div class="row host-only"><select id="wsRecent" title="Open a recent workspace (Ctrl+Shift+1…9)"></select></div>
       </div>
       <div class="row">
         <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
@@ -37,6 +37,10 @@
       </div>
       <div class="muted small" id="apiInfo"></div>
     </header>
+    <section>
+      <h2>Collaborate</h2>
+      <div id="collabPanel"></div>
+    </section>
     <section>
       <h2>Mapping mode</h2>
       <div id="modePanel"></div>
@@ -125,7 +129,7 @@
       <div class="row"><button id="addHtml">+ Add / update page</button><span class="muted small">Then pick it on a face (kind: HTML).</span></div>
       <p class="muted small">Prebuilt widgets (clock, advent candles, snow …): pick "Prebuilt widget" as a face's content.</p>
     </section>
-    <section>
+    <section class="host-only">
       <h2>Webcam</h2>
       <div class="row"><select id="webcamSelect"></select></div>
       <video id="webcam" autoplay muted playsinline></video>

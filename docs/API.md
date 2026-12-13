@@ -149,7 +149,7 @@ instead of `deform`.
 | GET | `/api/state` | | whole scene |
 | PUT | `/api/state` | whole scene | replaces it |
 | PATCH | `/api/state` | partial scene (deep merge; `shapes` array replaces) | scene |
-| POST | `/api/undo`, `/api/redo` | | `{ ok, state }` |
+| POST | `/api/undo`, `/api/redo` | | `{ ok, state }`: the last change, whoever made it (see [Collaboration](#collaboration) for per-person undo) |
 | GET | `/api/shapes` | | shapes |
 | POST | `/api/shapes` | shape (`type`: `cuboid`, `cylinder`, `panel`, `sphere`, `wedge`, `lathe`, `extrusion`, `mesh`; other fields optional) | new shape |
 | GET | `/api/shapes/:id/geometry` | | triangles, face areas and texture aspect, local and world bounds |
@@ -480,6 +480,59 @@ frame). The fov is fixed with `fov`, limited with `fovRange`, or by default limi
 `projector.throwRatio`. Fewer than 6 points: only the pose is solved. Returns the pose, the error per
 point and which points agree. `target: "webcam"` stores the result as the webcam pose
 (`calibration.camera`).
+
+## Collaboration
+
+Another copy of the app on the same network can join this one and edit its scene live (README,
+"Collaboration"). The PC with the projector **hosts**. A **guest** edits the host's scene until it
+leaves; its own scene is kept untouched.
+
+On the local API (`pm collab ...`):
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/collab` | | `{ role: "off" \| "host" \| "guest", ... }`; host: `code`, `port`, `addresses`, `users`; guest: `host`, `url`, `me`, `users`, `connected` |
+| POST | `/api/collab/host` | `{ code?, name?, person?, port? }` (code: 4–12 digits; random 6 when left out) | status |
+| POST | `/api/collab/stop` | | status (every guest is disconnected) |
+| DELETE | `/api/collab/users/:id` | id or name | `{ removed, name }` |
+| GET | `/api/collab/hosts` | `?wait=ms` collects announcements first (up to 10000) | `[{ name, address, port, url, workspace, users }]` |
+| POST | `/api/collab/join` | `{ address: "192.168.1.20[:7779]", code, name? }` | status |
+| POST | `/api/collab/leave` | | status |
+| POST | `/api/collab/call` | guest only: `{ method, args: [...] }`, a scene method on the host (`patchShape`, `addShape`, `setFaces`, `batch`, `undo`, ...) | `{ result }` |
+
+On a guest, only `GET /api/state` (the host's scene), `/api/collab/*`, `/media/*` and `/photos/*`
+(passed through from the host) work. Everything else answers 409: use the host's API, or
+`/api/collab/call`.
+
+Each person's changes are recorded under their name. `undo` / `redo` from a guest, and from the host's
+config window while hosting, take back that person's own last change. If someone else changed any of
+the same values (or removed the shape) since, the answer is `{ ok: false, conflict: "Anna changed
+box1.position.x after you" }` and nothing changes. `POST /api/undo` on the host stays global: it undoes
+the last change, whoever made it.
+
+### Protocol between the apps
+
+The host listens on `0.0.0.0:7779` (`--collab-port`) while hosting and announces itself every 2 s with
+a UDP broadcast to port 7780: `{ "app": "projection-mapping", "v": 1, "id", "name", "port",
+"workspace", "users" }`.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/collab/join` | `{ code, name }` | `{ token, user, users, host, rev, state, media, workspace, outputSize }`; 401 wrong code, 429 after 5 wrong codes in a minute |
+| GET | `/collab/events` | | Server-Sent Events: `full { rev, state }` first, then `state { rev, changes, author }`, `presence [users]`, `media [files]`, `workspace {status}`, `toast "text"`, `ended { reason, message }` |
+| GET | `/collab/state` | | `{ rev, state }` (a guest that sees a gap in `rev` fetches this) |
+| POST | `/collab/call` | `{ method, args }` | `{ result }` |
+| POST | `/collab/service` | `{ name, args }`: `calibrate`, `calibrationPoints`, `setLandmarks`, `removeLandmarks`, `lookAt`, `htmlReload`, `workspaceSave` | `{ result }` |
+| POST | `/collab/presence` | `{ selection, view }` | |
+| POST | `/collab/leave` | | |
+| GET / POST | `/collab/media` | POST: raw bytes, `?name=` | list / saved file |
+| GET / DELETE | `/collab/media/:name` | | file / `{ removed }` |
+| GET | `/collab/photos/:id` | `?maxWidth=` | image |
+| GET | `/collab/webcam` | `?camera=&maxWidth=&quality=` | JPEG of the host's webcam |
+
+Everything except `join` needs `Authorization: Bearer <token>` (or `?token=`). A change is
+`{ path, before, after }`. A path is a list of keys, where `{ "id": "box1" }` picks an element of a list
+of objects with ids, and `{ "order": true }` is the order of that list (`src/main/collab/diff.js`).
 
 ## Workspaces
 

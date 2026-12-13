@@ -2,6 +2,7 @@
 // Electron main process: owns the scene state, the two windows and the HTTP API.
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { app, BrowserWindow, ipcMain, screen, session, dialog, nativeImage, Menu } = require('electron');
 const { SceneStore } = require('./state');
@@ -11,7 +12,10 @@ const { createCalibrator } = require('./calib/runner');
 const { createLensCalibrator, createUndistorter } = require('./calib/lenscal');
 const { WorkspaceManager, EXTENSION } = require('./workspace');
 const { createHtmlHost } = require('./html');
-const { startPhoneServer } = require('./phone');
+const { startPhoneServer, lanAddresses } = require('./phone');
+const { createCollabServer } = require('./collab/server');
+const { joinHost } = require('./collab/client');
+const discovery = require('./collab/discovery');
 const { PhotoLibrary, createPhotoService } = require('./photos');
 
 // ---------- options ----------
@@ -36,6 +40,11 @@ const OPTS = {
   // Phone camera over WebRTC (src/main/phone.js): HTTPS page on the LAN. 0 turns it off.
   phonePort: parseInt(arg('phone-port', '7778'), 10),
   phoneHost: arg('phone-host', null), // address shown to the phone, if the automatic choice is wrong
+  // Collaboration (src/main/collab): port guests connect to when this PC hosts, the UDP port hosts
+  // are announced on, and the name shown to others.
+  collabPort: parseInt(arg('collab-port', '7779'), 10),
+  discoveryPort: parseInt(arg('discovery-port', String(discovery.DISCOVERY_PORT)), 10),
+  collabName: arg('collab-name', os.hostname()),
 };
 OPTS.project = path.resolve(arg('project', path.join(OPTS.dataDir, 'project.json')));
 OPTS.mediaDir = path.resolve(arg('media', path.join(OPTS.dataDir, 'media')));
@@ -62,6 +71,8 @@ let html = null; // HTML source host (src/main/html.js)
 let outputDisplayId = null;
 let phoneServer = null;
 let phoneError = null;
+// Collaboration: this PC hosts a session (server) or is a guest in someone else's (guest), never both.
+const collab = { server: null, announcer: null, listener: null, guest: null, pendingNotice: null };
 
 // ---------- renderer request/response ----------
 let reqSeq = 0;
@@ -217,6 +228,10 @@ const WS_FILTERS = [
 ];
 
 function windowTitle() {
+  if (collab.guest) {
+    const ws = collab.guest.workspace;
+    return `${ws ? ws.name : 'Scene'}${ws && ws.dirty ? ' •' : ''} on ${collab.guest.host.name} (guest) — Projection Mapping`;
+  }
   const st = workspace.status();
   return `${st.name}${st.dirty ? ' •' : ''} — Projection Mapping`;
 }
@@ -250,6 +265,8 @@ async function confirmDiscard() {
 }
 
 async function wsSaveAs() {
+  const notHere = hostOnly('Save as');
+  if (notHere) return notHere;
   const res = await dialog.showSaveDialog(configWin, {
     title: 'Save workspace as',
     defaultPath: wsDefaultPath(`${workspace.status().name}.${EXTENSION}`),
@@ -264,6 +281,13 @@ async function wsSaveAs() {
 }
 
 async function wsSave() {
+  if (collab.guest) {
+    try {
+      return { ok: true, ...(await collab.guest.service('workspaceSave')) };
+    } catch (err) {
+      return wsError(err);
+    }
+  }
   if (!workspace.current) return wsSaveAs();
   try {
     return { ok: true, ...workspace.save() };
@@ -280,7 +304,16 @@ function reportOpen(r) {
   }
 }
 
+function hostOnly(what) {
+  if (!collab.guest) return null;
+  const message = `${what} works on the host's PC only (you are a guest of ${collab.guest.host.name}).`;
+  if (configWin && !configWin.isDestroyed()) configWin.webContents.send('pm:toast', message);
+  return { ok: false, error: message };
+}
+
 async function wsOpen(file) {
+  const notHere = hostOnly('Opening a workspace');
+  if (notHere) return notHere;
   if (!(await confirmDiscard())) return { ok: false, canceled: true };
   if (!file) {
     const res = await dialog.showOpenDialog(configWin, { title: 'Open workspace', defaultPath: wsDefaultPath(), properties: ['openFile'], filters: WS_FILTERS });
@@ -297,6 +330,8 @@ async function wsOpen(file) {
 }
 
 async function wsNew() {
+  const notHere = hostOnly('A new workspace');
+  if (notHere) return notHere;
   if (!(await confirmDiscard())) return { ok: false, canceled: true };
   const { state, ...r } = workspace.newWorkspace();
   return { ok: true, ...r };
@@ -352,6 +387,7 @@ function buildMenu() {
 }
 
 workspace.on('change', (st) => {
+  if (collab.guest) return; // the guest's window shows the host's workspace
   buildMenu();
   if (configWin && !configWin.isDestroyed()) configWin.setTitle(windowTitle());
   broadcast('pm:workspace', st);
@@ -385,7 +421,15 @@ function createConfigWindow() {
   });
   configWin.loadFile(path.join(__dirname, '..', 'renderer', 'config', 'index.html'));
   logRendererErrors(configWin, 'config');
-  configWin.webContents.on('did-finish-load', () => html && html.resetWindow('config'));
+  configWin.webContents.on('did-finish-load', () => {
+    if (html) html.resetWindow('config');
+    configWin.setTitle(windowTitle());
+    if (collab.pendingNotice) {
+      const text = collab.pendingNotice;
+      collab.pendingNotice = null;
+      setTimeout(() => configWin && !configWin.isDestroyed() && configWin.webContents.send('pm:toast', text), 500);
+    }
+  });
   // Keep our title (workspace name) instead of the page's <title>.
   configWin.on('page-title-updated', (e) => e.preventDefault());
   handleHotkeys(configWin);
@@ -434,8 +478,19 @@ function createOutputWindow() {
   });
 }
 
-function broadcast(channel, payload) {
+function sendWindows(channel, payload) {
   for (const w of [configWin, outputWin]) if (w && !w.isDestroyed()) w.webContents.send(channel, payload);
+}
+
+// While this PC is a guest, the scene, media and workspace in its windows come from the host.
+const FROM_HOST = new Set(['pm:state', 'pm:media', 'pm:workspace']);
+function broadcast(channel, payload) {
+  if (collab.guest && FROM_HOST.has(channel)) return;
+  sendWindows(channel, payload);
+  if (collab.server) {
+    if (channel === 'pm:media') collab.server.broadcast('media', payload);
+    if (channel === 'pm:workspace') collab.server.broadcast('workspace', payload);
+  }
 }
 
 // ---------- calibration ----------
@@ -750,33 +805,278 @@ services.photos = createPhotoService({
 // Methods the config window may call over IPC.
 const STORE_METHODS = ['replace', 'patch', 'patchProjector', 'patchSettings', 'patchMapping', 'setWarp', 'addSurfaces', 'patchSurface', 'removeSurfaces', 'patchCalibration', 'batch', 'addGroup', 'patchGroup', 'removeGroup', 'setShapesGroup', 'addCamera', 'patchCamera', 'removeCamera', 'setHtml', 'removeHtml', 'patchPhoto', 'removePhotos', 'addShape', 'patchShape', 'reshapeShape', 'setFaces', 'removeShape', 'undo', 'redo'];
 
+// ---------- collaboration (src/main/collab, docs/API.md "Collaboration") ----------
+const httpErr = (status, message) => Object.assign(new Error(message), { status });
+
+function collabStatus() {
+  if (collab.server) {
+    const s = collab.server;
+    return {
+      role: 'host',
+      name: s.name,
+      code: s.code,
+      port: s.port,
+      addresses: lanAddresses().map((a) => (s.port === 7779 ? a.address : `${a.address}:${s.port}`)),
+      users: s.users(),
+    };
+  }
+  if (collab.guest) {
+    const g = collab.guest;
+    return { role: 'guest', host: g.host.name, url: g.url, me: g.user, users: g.users, connected: g.connected, outputSize: g.outputSize };
+  }
+  return { role: 'off', port: OPTS.collabPort, name: OPTS.collabName };
+}
+const collabChanged = () => sendWindows('pm:collab', collabStatus());
+
+/** Start hosting: guests on the network can join with the code. body: { code, name, person } */
+async function collabHost(body = {}) {
+  if (collab.guest) throw httpErr(409, `You are a guest of ${collab.guest.host.name}. Leave that session first.`);
+  if (collab.server) return collabStatus();
+  if (body.code !== undefined && body.code !== null && !/^\d{4,12}$/.test(String(body.code))) throw httpErr(400, 'The code must be 4 to 12 digits');
+  let server;
+  try {
+    server = await createCollabServer({
+      store,
+      storeMethods: STORE_METHODS,
+      port: body.port || OPTS.collabPort,
+      name: body.name || OPTS.collabName,
+      hostName: body.person || 'Host',
+      code: body.code || null,
+      services: {
+        media,
+        workspace,
+        outputSize: () => services.outputSize(),
+        webcamFrame: (opts) => services.webcamFrame(opts),
+        photoImage: (id, opts) => services.photos.image(id, opts),
+        // Things guests start that run here, on the PC with the projector and the webcam.
+        remote: {
+          calibrate: async (opts) => {
+            try {
+              return await calibrator.run(opts || {});
+            } catch (err) {
+              return { ok: false, error: err.message };
+            }
+          },
+          calibrationPoints: (opts) => calibrator.points(opts || {}),
+          setLandmarks: (b) => calibrator.setLandmarks(b),
+          removeLandmarks: (names, camera) => calibrator.removeLandmarks(names, camera),
+          lookAt: (target) => services.lookAt(target),
+          htmlReload: (id) => html && html.reload(id),
+          workspaceSave: () => {
+            if (!workspace.current) throw httpErr(409, 'This workspace is not saved to a file on the host yet. Use Save as… on the host first.');
+            return workspace.save();
+          },
+        },
+      },
+    });
+  } catch (err) {
+    throw httpErr(err.code === 'EADDRINUSE' ? 409 : err.status || 500, err.code === 'EADDRINUSE' ? `Port ${body.port || OPTS.collabPort} is in use (start with --collab-port <other port>)` : err.message);
+  }
+  collab.server = server;
+  server.on('users', collabChanged);
+  server.on('joined', (u) => sendWindows('pm:toast', `${u.name} joined the session`));
+  server.on('left', (u) => sendWindows('pm:toast', `${u.name} left the session`));
+  collab.announcer = discovery.announce(() => ({ name: server.name, port: server.port, workspace: workspace.status().name, users: server.users().length }), { port: OPTS.discoveryPort });
+  console.log(`Hosting a collaboration session on port ${server.port}, code ${server.code}`);
+  collabChanged();
+  return collabStatus();
+}
+
+function collabStop() {
+  if (!collab.server) return collabStatus();
+  collab.server.stop();
+  collab.server = null;
+  if (collab.announcer) collab.announcer.stop();
+  collab.announcer = null;
+  collabChanged();
+  return collabStatus();
+}
+
+/** Hosts announcing themselves on the network. Listens from the first call on. */
+function collabHosts() {
+  if (!collab.listener) collab.listener = discovery.listen({ port: OPTS.discoveryPort });
+  return collab.listener.hosts();
+}
+
+// Files of HTML sources (kind "file") are copied from the host, so the pages run here too.
+const guestFiles = new Map(); // name -> media stamp
+const guestMediaDir = path.join(OPTS.dataDir, 'collab-media');
+async function syncGuestHtml(g) {
+  for (const src of g.state.html || []) {
+    if (src.kind !== 'file' || !src.file || /[\\/:]/.test(src.file)) continue;
+    const m = g.media.find((x) => x.name === src.file);
+    const stamp = m ? `${m.bytes}:${m.mtime}` : null;
+    if (!m || guestFiles.get(src.file) === stamp) continue;
+    try {
+      const r = await g.fetchBinary(`/collab/media/${encodeURIComponent(src.file)}`);
+      fs.mkdirSync(guestMediaDir, { recursive: true });
+      fs.writeFileSync(path.join(guestMediaDir, src.file), r.buffer);
+      const had = guestFiles.has(src.file);
+      guestFiles.set(src.file, stamp);
+      if (had && html && collab.guest === g) html.reload(src.id);
+    } catch {}
+  }
+  if (html && collab.guest === g) html.sync(g.get());
+}
+
+function startHtmlHost() {
+  if (html) html.dispose();
+  const g = collab.guest;
+  html = createHtmlHost({
+    store: g || store,
+    mediaDir: g ? guestMediaDir : OPTS.mediaDir,
+    cacheDir: path.join(OPTS.dataDir, g ? 'html-cache-guest' : 'html-cache'),
+    apiPort: OPTS.port,
+    windows: () => ({ output: outputWin, config: configWin }),
+  });
+  if (g) syncGuestHtml(g);
+  else html.sync(store.get());
+}
+
+/** Join a host. body: { address, code, name }. This PC's own scene stays untouched until you leave. */
+async function collabJoin(body = {}) {
+  if (collab.server) throw httpErr(409, 'This PC is hosting a session. Stop hosting before joining another one.');
+  if (collab.guest) await collabLeave();
+  const g = await joinHost({ address: body.address, code: body.code, name: body.name || OPTS.collabName });
+  collab.guest = g;
+  // Only the config window follows the host: the (hidden) output window keeps this PC's own scene.
+  const toConfig = (channel, payload) => configWin && !configWin.isDestroyed() && configWin.webContents.send(channel, payload);
+  g.on('change', (st) => {
+    toConfig('pm:state', st);
+    syncGuestHtml(g);
+  });
+  g.on('presence', collabChanged);
+  g.on('connection', (up) => {
+    collabChanged();
+    toConfig('pm:toast', up ? `Connected to ${g.host.name}` : `Lost the connection to ${g.host.name}, trying again…`);
+  });
+  g.on('media', (list) => toConfig('pm:media', list));
+  g.on('workspace', () => {
+    toConfig('pm:workspace', guestWorkspace());
+    if (configWin && !configWin.isDestroyed()) configWin.setTitle(windowTitle());
+  });
+  g.on('toast', (text) => toConfig('pm:toast', text));
+  g.on('ended', ({ reason, message }) => endGuest(g, reason, message));
+  console.log(`Joined ${g.host.name} at ${g.url} as ${g.user.name}`);
+  // The output window shows this PC's own scene; a guest edits the host's, so it is hidden meanwhile.
+  if (outputWin && !outputWin.isDestroyed()) outputWin.hide();
+  startHtmlHost();
+  buildMenu();
+  if (configWin && !configWin.isDestroyed()) configWin.reload();
+  return collabStatus();
+}
+
+function endGuest(g, reason, message) {
+  if (collab.guest !== g) return;
+  collab.guest = null;
+  console.log(`Left the session (${reason}): ${message}`);
+  collab.pendingNotice = reason === 'left' ? `Left the session. Back to this PC's own scene.` : `${message} Back to this PC's own scene.`;
+  if (outputWin && !outputWin.isDestroyed()) outputWin.show();
+  startHtmlHost();
+  buildMenu();
+  if (configWin && !configWin.isDestroyed()) {
+    configWin.reload();
+    if (reason !== 'left') dialog.showMessageBox(configWin, { type: 'info', title: 'Collaboration', message }).catch(() => {});
+  }
+}
+
+async function collabLeave() {
+  const g = collab.guest;
+  if (!g) return collabStatus();
+  await g.leave();
+  endGuest(g, 'left', 'You left the session.');
+  return collabStatus();
+}
+
+function collabKick(id) {
+  if (!collab.server) throw httpErr(409, 'This PC is not hosting a session');
+  return collab.server.kick(id);
+}
+
+function collabPresence(p = {}) {
+  if (collab.server) collab.server.setHostPresence(p);
+  else if (collab.guest) collab.guest.presence(p);
+}
+
+function guestWorkspace() {
+  const g = collab.guest;
+  const ws = g.workspace || { name: 'Scene', dirty: false };
+  return { ...ws, name: `${ws.name} (on ${g.host.name})`, path: null, recent: [], guest: true };
+}
+
+/** What the host's projector looks like, for the "Through projector" view (aspect) on a guest. */
+function guestDisplays() {
+  const o = collab.guest.outputSize || { width: 1920, height: 1080 };
+  return [{ id: 'host', number: 1, label: `Projector of ${collab.guest.host.name}`, primary: false, output: true, bounds: { x: 0, y: 0, width: o.width, height: o.height }, scaleFactor: 1, pixels: o }];
+}
+
+services.collab = {
+  status: collabStatus,
+  host: collabHost,
+  stop: collabStop,
+  hosts: collabHosts,
+  join: collabJoin,
+  leave: collabLeave,
+  kick: collabKick,
+  guest: () => collab.guest,
+  /** A media file or photo thumbnail from the host, for this guest's windows (local API /media, /photos). */
+  async proxy(pathname, search) {
+    const g = collab.guest;
+    if (!g) return null;
+    if (pathname.startsWith('/media/')) return g.fetchBinary(`/collab/media/${pathname.slice(7)}`);
+    if (pathname.startsWith('/photos/')) return g.fetchBinary(`/collab/photos/${pathname.slice(8)}${search || ''}`);
+    return null;
+  },
+};
+
+// IPC handlers that act on the host instead while this PC is a guest.
+const viaHost = (local, remote) => (...a) => (collab.guest ? remote(collab.guest, ...a) : local(...a));
+
 ipcMain.handle('pm:info', () => ({
   apiBase: `http://${OPTS.host === '0.0.0.0' ? '127.0.0.1' : OPTS.host}:${OPTS.port}`,
   project: OPTS.project,
   mediaDir: OPTS.mediaDir,
+  collab: collabStatus(),
 }));
-ipcMain.handle('pm:state', () => store.get());
-ipcMain.handle('pm:store', (_e, method, args) => {
-  if (!STORE_METHODS.includes(method)) throw new Error(`Unknown method ${method}`);
-  return store[method](...(args || []));
-});
-ipcMain.handle('pm:lookAt', (_e, target) => services.lookAt(target));
-ipcMain.handle('pm:calibrate', async (_e, opts) => {
-  try {
-    return await calibrator.run(opts || {});
-  } catch (err) {
-    return { ok: false, error: err.message };
+ipcMain.handle('pm:state', viaHost(() => store.get(), (g) => g.get()));
+ipcMain.handle('pm:store', viaHost(
+  (_e, method, args) => {
+    if (!STORE_METHODS.includes(method)) throw new Error(`Unknown method ${method}`);
+    // The config window's own changes are "host" changes; while hosting, its undo is per person.
+    if (collab.server && method === 'undo') return store.undoMine('host');
+    if (collab.server && method === 'redo') return store.redoMine('host');
+    return store.as('host', () => store[method](...(args || [])));
+  },
+  (g, _e, method, args) => g.call(method, args || [])
+));
+ipcMain.handle('pm:lookAt', viaHost((_e, target) => services.lookAt(target), (g, _e, target) => g.service('lookAt', [target])));
+ipcMain.handle('pm:calibrate', viaHost(
+  async (_e, opts) => {
+    try {
+      return await calibrator.run(opts || {});
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  },
+  (g, _e, opts) => g.service('calibrate', [opts || {}])
+));
+ipcMain.handle('pm:calibration:points', viaHost((_e, opts) => calibrator.points(opts || {}), (g, _e, opts) => g.service('calibrationPoints', [opts || {}])));
+ipcMain.handle('pm:calibration:landmarks', viaHost((_e, body) => calibrator.setLandmarks(body), (g, _e, body) => g.service('setLandmarks', [body])));
+ipcMain.handle('pm:calibration:removeLandmarks', viaHost((_e, names, camera) => calibrator.removeLandmarks(names, camera), (g, _e, names, camera) => g.service('removeLandmarks', [names, camera])));
+// Frame of any camera as a JPEG data URL (for the config window's view of extra cameras, and of
+// the host's webcam on a guest).
+ipcMain.handle('pm:camera:frame', viaHost(
+  async (_e, camera) => {
+    const r = await services.webcamFrame({ camera, format: 'jpeg', quality: 80, maxWidth: 1280 });
+    return `data:${r.type};base64,${r.buffer.toString('base64')}`;
+  },
+  async (g, _e, camera) => {
+    const r = await g.fetchBinary(`/collab/webcam?camera=${encodeURIComponent(camera || 'main')}&maxWidth=1280`);
+    return `data:${r.type};base64,${r.buffer.toString('base64')}`;
   }
-});
-ipcMain.handle('pm:calibration:points', (_e, opts) => calibrator.points(opts || {}));
-ipcMain.handle('pm:calibration:landmarks', (_e, body) => calibrator.setLandmarks(body));
-ipcMain.handle('pm:calibration:removeLandmarks', (_e, names, camera) => calibrator.removeLandmarks(names, camera));
-// Frame of any camera as a JPEG data URL (for the config window's view of extra cameras).
-ipcMain.handle('pm:camera:frame', async (_e, camera) => {
-  const r = await services.webcamFrame({ camera, format: 'jpeg', quality: 80, maxWidth: 1280 });
-  return `data:${r.type};base64,${r.buffer.toString('base64')}`;
-});
+));
 ipcMain.handle('pm:phone:info', async () => {
+  if (collab.guest) return { enabled: false, urls: [], error: `the phone camera connects to the host (${collab.guest.host.name})` };
   if (!phoneServer) return { enabled: false, urls: [], error: phoneError };
   let qr = null;
   try {
@@ -784,7 +1084,7 @@ ipcMain.handle('pm:phone:info', async () => {
   } catch { }
   return { enabled: true, urls: phoneServer.urls, qr };
 });
-ipcMain.handle('pm:media:list', () => media.list());
+ipcMain.handle('pm:media:list', viaHost(() => media.list(), (g) => g.request('GET', '/collab/media')));
 ipcMain.handle('pm:media:import', async () => {
   const res = await dialog.showOpenDialog(configWin, {
     title: 'Add images, GIFs or videos',
@@ -792,34 +1092,48 @@ ipcMain.handle('pm:media:import', async () => {
     filters: [{ name: 'Media and 3D models', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'mp4', 'webm', 'mov', 'obj', 'stl', 'ply', 'glb'] }],
   });
   if (res.canceled) return [];
-  const added = res.filePaths.map((f) => media.importFile(f));
-  broadcast('pm:media', media.list());
-  return added;
+  const g = collab.guest;
+  // A guest uploads the files to the host's media library.
+  if (g) return Promise.all(res.filePaths.map((f) => g.request('POST', `/collab/media?name=${encodeURIComponent(path.basename(f))}`, fs.readFileSync(f))));
+  return res.filePaths.map((f) => media.importFile(f));
 });
-ipcMain.handle('pm:media:remove', (_e, name) => {
-  const r = media.remove(name);
-  broadcast('pm:media', media.list());
-  return r;
-});
-ipcMain.handle('pm:displays', () => displays());
-ipcMain.handle('pm:workspace', () => workspace.status());
+ipcMain.handle('pm:media:remove', viaHost((_e, name) => media.remove(name), (g, _e, name) => g.request('DELETE', `/collab/media/${encodeURIComponent(name)}`)));
+ipcMain.handle('pm:displays', () => (collab.guest ? guestDisplays() : displays()));
+ipcMain.handle('pm:workspace', () => (collab.guest ? guestWorkspace() : workspace.status()));
 ipcMain.handle('pm:workspace:command', (_e, cmd, arg) => {
   if (!WS_COMMANDS[cmd]) throw new Error(`Unknown workspace command ${cmd}`);
   return WS_COMMANDS[cmd](arg);
 });
-ipcMain.handle('pm:output', (_e, opts) => setOutput(opts));
+ipcMain.handle('pm:output', (_e, opts) => {
+  if (collab.guest) throw new Error(`The projector output is on the host (${collab.guest.host.name})`);
+  return setOutput(opts);
+});
+ipcMain.handle('pm:collab', () => collabStatus());
+ipcMain.handle('pm:collab:host', (_e, body) => collabHost(body));
+ipcMain.handle('pm:collab:stop', () => collabStop());
+ipcMain.handle('pm:collab:hosts', () => collabHosts());
+ipcMain.handle('pm:collab:join', (_e, body) => collabJoin(body));
+ipcMain.handle('pm:collab:leave', () => collabLeave());
+ipcMain.handle('pm:collab:kick', (_e, id) => collabKick(id));
+ipcMain.on('pm:collab:presence', (_e, p) => collabPresence(p));
 
 store.on('change', (state) => {
   broadcast('pm:state', state);
-  if (html) html.sync(state);
+  if (html && !collab.guest) html.sync(state);
 });
-ipcMain.handle('pm:html:reload', (_e, id) => html && html.reload(id));
+ipcMain.handle('pm:html:reload', viaHost((_e, id) => html && html.reload(id), (g, _e, id) => g.service('htmlReload', [id])));
 ipcMain.on('pm:html:ack', (e, id) => html && html.ack(e.sender, id));
 
-// Keep the media list in the config window fresh when files are added through the API.
+// Keep the media list in the config window (and guests) fresh when files are added or removed.
 const origSave = media.save.bind(media);
 media.save = (...a) => {
   const r = origSave(...a);
+  setImmediate(() => broadcast('pm:media', media.list()));
+  return r;
+};
+const origRemove = media.remove.bind(media);
+media.remove = (...a) => {
+  const r = origRemove(...a);
   setImmediate(() => broadcast('pm:media', media.list()));
   return r;
 };
@@ -830,13 +1144,7 @@ app.whenReady().then(async () => {
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'media'));
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media');
 
-  html = createHtmlHost({
-    store,
-    mediaDir: OPTS.mediaDir,
-    cacheDir: path.join(OPTS.dataDir, 'html-cache'),
-    apiPort: OPTS.port,
-    windows: () => ({ output: outputWin, config: configWin }),
-  });
+  startHtmlHost();
 
   try {
     await createApiServer(services, { host: OPTS.host, port: OPTS.port, token: OPTS.token });
@@ -871,6 +1179,11 @@ app.whenReady().then(async () => {
   createConfigWindow();
   createOutputWindow();
   html.sync(store.get());
+  // --collab-host [code] starts hosting right away (e.g. on the PC at the projector).
+  if (process.argv.includes('--collab-host') || process.env.PM_COLLAB_HOST) {
+    const code = arg('collab-host', process.env.PM_COLLAB_HOST && /^\d+$/.test(process.env.PM_COLLAB_HOST) ? process.env.PM_COLLAB_HOST : null);
+    collabHost({ code: code && /^\d+$/.test(code) ? code : null }).catch((err) => console.warn(`Could not host a session: ${err.message}`));
+  }
 
   const onDisplays = () => broadcast('pm:displays', displays());
   screen.on('display-added', onDisplays);
@@ -879,6 +1192,10 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  if (collab.guest) collab.guest.leave().catch(() => {});
+  if (collab.server) collab.server.stop();
+  if (collab.announcer) collab.announcer.stop();
+  if (collab.listener) collab.listener.stop();
   store.saveNow();
   if (html) html.dispose();
 });

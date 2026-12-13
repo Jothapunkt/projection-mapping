@@ -32,6 +32,16 @@ contextBridge.exposeInMainWorld('pm', {
   onMedia: listen('pm:media'),
   onDisplays: listen('pm:displays'),
   onToast: listen('pm:toast'),
+  // Collaboration: host a session or join one on another PC (src/main/collab).
+  collab: () => ipcRenderer.invoke('pm:collab'),
+  collabHost: (body) => ipcRenderer.invoke('pm:collab:host', body),
+  collabStop: () => ipcRenderer.invoke('pm:collab:stop'),
+  collabHosts: () => ipcRenderer.invoke('pm:collab:hosts'),
+  collabJoin: (body) => ipcRenderer.invoke('pm:collab:join', body),
+  collabLeave: () => ipcRenderer.invoke('pm:collab:leave'),
+  collabKick: (id) => ipcRenderer.invoke('pm:collab:kick', id),
+  collabPresence: (p) => ipcRenderer.send('pm:collab:presence', p),
+  onCollab: listen('pm:collab'),
   // Frames of HTML sources: { id, width, height, rect, data } (BGRA). Ack each one when taken.
   onHtmlFrame: listen('pm:html:frame'),
   htmlAck: (id) => ipcRenderer.send('pm:html:ack', id),

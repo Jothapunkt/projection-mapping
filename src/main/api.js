@@ -102,11 +102,36 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
   route('GET', '/api/health', () => ({ ok: true }));
 
   // Whole scene
-  route('GET', '/api/state', () => store.get());
+  route('GET', '/api/state', () => ((services.collab && services.collab.guest()) || store).get());
   route('PUT', '/api/state', async (req) => store.replace(await readJson(req)));
   route('PATCH', '/api/state', async (req) => store.patch(await readJson(req)));
   route('POST', '/api/undo', () => store.undo());
   route('POST', '/api/redo', () => store.redo());
+
+  // Collaboration: host a session, or join another PC's (see docs/API.md, "Collaboration")
+  const collab = services.collab;
+  if (collab) {
+    route('GET', '/api/collab', () => collab.status());
+    route('POST', '/api/collab/host', async (req) => collab.host(await readJson(req)));
+    route('POST', '/api/collab/stop', () => collab.stop());
+    route('GET', '/api/collab/hosts', async (req, p, q) => {
+      collab.hosts();
+      // The first call starts listening; ?wait=ms collects announcements for that long first.
+      const wait = Math.min(10000, Math.max(0, parseInt(q.get('wait') || '0', 10) || 0));
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      return collab.hosts();
+    });
+    route('POST', '/api/collab/join', async (req) => collab.join(await readJson(req)));
+    route('POST', '/api/collab/leave', () => collab.leave());
+    route('DELETE', '/api/collab/users/:id', (req, p) => collab.kick(p.id));
+    // On a guest: a SceneStore method on the host, as this guest (undo / redo = your own changes).
+    route('POST', '/api/collab/call', async (req) => {
+      const g = collab.guest();
+      if (!g) throw httpError(409, 'Not joined to a host (POST /api/collab/join first)');
+      const { method, args } = await readJson(req);
+      return g.call(method, Array.isArray(args) ? args : args === undefined ? [] : [args]);
+    });
+  }
 
   // Workspaces: save / open / recent (see docs/API.md, "Workspaces")
   const ws = services.workspace;
@@ -533,6 +558,9 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
 
       // Media files are served without a token so the renderer windows can load them as textures.
       if (req.method === 'GET' && url.pathname.startsWith('/media/')) {
+        // A guest's windows load the host's media through here.
+        const proxied = services.collab && (await services.collab.proxy(url.pathname, url.search));
+        if (proxied) return send(res, 200, proxied.buffer, proxied.type);
         const { file, type } = media.resolve(decodeURIComponent(url.pathname.slice(7)));
         // HTML files are served as text: a page on the API's origin could otherwise drive the API.
         return send(res, 200, fs.readFileSync(file), type === 'text/html' ? 'text/plain; charset=utf-8' : type);
@@ -540,6 +568,8 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
 
       // Photo thumbnails for the config window (same reasoning as media): /photos/<id>?maxWidth=320
       if (req.method === 'GET' && url.pathname.startsWith('/photos/') && services.photos) {
+        const proxied = services.collab && (await services.collab.proxy(url.pathname, url.search));
+        if (proxied) return send(res, 200, proxied.buffer, proxied.type);
         const r = services.photos.image(decodeURIComponent(url.pathname.slice(8)), photoImageOpts(url.searchParams));
         return send(res, 200, r.buffer, r.type);
       }
@@ -549,6 +579,12 @@ function createApiServer(services, { host = '127.0.0.1', port = 7777, token = nu
         if (auth !== `Bearer ${token}` && url.searchParams.get('token') !== token) {
           throw httpError(401, 'Missing or wrong token');
         }
+      }
+
+      // A guest changes the host's scene: everything but reading the scene and /api/collab is the host's.
+      const guest = services.collab && services.collab.guest();
+      if (guest && !url.pathname.startsWith('/api/collab') && !(req.method === 'GET' && ['/api', '/api/health', '/api/state'].includes(url.pathname.replace(/\/$/, '')))) {
+        throw httpError(409, `This app is a guest of ${guest.host.name} (${guest.url}). Use the host's API, or POST /api/collab/call here to change its scene; POST /api/collab/leave goes back to this PC's own scene.`);
       }
 
       for (const r of routes) {

@@ -17,6 +17,11 @@ let view = 'orbit';
 const DEG = Math.PI / 180;
 
 const $ = (id) => document.getElementById(id);
+// Collaboration: 'off', 'host' (others edit this PC's scene) or 'guest' (this window edits another
+// PC's scene; the window reloads when joining or leaving, so this is fixed for its lifetime).
+let collabSt = info.collab || { role: 'off', users: [] };
+const isGuest = collabSt.role === 'guest';
+document.body.classList.toggle('guest', isGuest);
 document.getElementById('apiInfo').textContent = `API: ${info.apiBase}/api`;
 document.getElementById('apiInfo').title = `Project: ${info.project}\nMedia: ${info.mediaDir}`;
 
@@ -113,7 +118,7 @@ function renderShapeList() {
       h(
         'li',
         { class: s.id === selectedId ? 'selected' : '', onclick: () => select_(s.id) },
-        h('span', {}, `${s.visible ? '' : '(hidden) '}${s.name || s.id}`),
+        h('span', {}, `${s.visible ? '' : '(hidden) '}${s.name || s.id}`, ...othersOn(s.id).map((u) => h('span', { class: 'presence-dot', style: `background:${u.color}`, title: `${u.name} has this selected` }))),
         h('span', { class: 'type' }, `${s.id} · ${s.type}`)
       )
     )
@@ -124,7 +129,8 @@ function renderOutputPanel() {
   const el = $('outputPanel');
   const outDisplay = displayList.find((d) => d.output);
   el.replaceChildren(
-    field(
+    isGuest ? h('div', { class: 'muted small' }, `The projector is connected to ${collabSt.host}; its monitor and fullscreen are set there.`) : null,
+    isGuest ? null : field(
       'Display',
       select(
         displayList.map((d) => [String(d.id), `${d.number <= 3 ? `F${d.number} · ` : ''}${d.label}${d.primary ? ' · main' : ''} · ${d.pixels.width}×${d.pixels.height}`]),
@@ -132,10 +138,10 @@ function renderOutputPanel() {
         (v) => pm.setOutput({ displayId: v, fullscreen: true })
       )
     ),
-    h('div', { class: 'row' },
+    isGuest ? null : h('div', { class: 'row' },
       h('button', { onclick: () => pm.setOutput({ fullscreen: true }) }, 'Fullscreen'),
       h('button', { onclick: () => pm.setOutput({ fullscreen: false }) }, 'Windowed')),
-    h('div', { class: 'muted small' }, 'Hotkeys (in either window): F1–F3 move the output to monitor 1–3, F11 toggles fullscreen.'),
+    isGuest ? null : h('div', { class: 'muted small' }, 'Hotkeys (in either window): F1–F3 move the output to monitor 1–3, F11 toggles fullscreen.'),
     field('Test pattern', input('checkbox', () => state.settings.testPattern, (v) => pm.call('patchSettings', { testPattern: v }))),
     field('Edges', input('checkbox', () => state.settings.showEdges, (v) => pm.call('patchSettings', { showEdges: v }))),
     field('Blackout', input('checkbox', () => state.settings.blackout, (v) => pm.call('patchSettings', { blackout: v }))),
@@ -604,6 +610,7 @@ function render() {
 }
 
 function select_(id) {
+  if (selectedId !== id) sendPresence({ selection: id });
   selectedId = id;
   // Reshaping follows the selection.
   if (id && state.settings.shapeEdit && state.settings.shapeEdit !== id) pm.call('patchSettings', { shapeEdit: id });
@@ -648,8 +655,17 @@ $('addMore').onchange = (e) => {
   if (v) addShape(v);
 };
 $('addMedia').onclick = () => pm.importMedia();
-$('undo').onclick = () => pm.call('undo');
-$('redo').onclick = () => pm.call('redo');
+// While collaborating, undo / redo take back your own changes only; when someone changed the same
+// thing since, it says so instead.
+async function undoRedo(which) {
+  const r = await pm.call(which).catch((err) => ({ conflict: String(err.message || err) }));
+  if (r && r.conflict) toast(r.conflict);
+}
+$('undo').onclick = () => undoRedo('undo');
+$('redo').onclick = () => undoRedo('redo');
+function toast(text) {
+  $('viewHint').textContent = text;
+}
 // Workspace: the File menu has the same commands with keyboard shortcuts.
 function renderWorkspace(ws) {
   $('wsName').textContent = ws.name;
@@ -679,8 +695,108 @@ window.addEventListener('keydown', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z') return;
   if (document.activeElement?.tagName === 'INPUT' && document.activeElement.type === 'text') return;
   e.preventDefault();
-  pm.call(e.shiftKey ? 'redo' : 'undo');
+  undoRedo(e.shiftKey ? 'redo' : 'undo');
 });
+
+// ---------------------------------------------------------------------------------------------
+// Collaboration panel: host a session or join one on another PC in the same network
+// ---------------------------------------------------------------------------------------------
+let joinOpen = false;
+let foundHosts = [];
+let hostsTimer = null;
+let collabError = '';
+let presenceTimer = null;
+let presenceNext = {};
+const myId = () => (collabSt.role === 'host' ? 'host' : collabSt.me?.id);
+const othersOn = (shapeId) => (collabSt.users || []).filter((u) => u.id !== myId() && u.selection === shapeId);
+
+/** Tell the others what is selected / which view is open (at most 10 times a second). */
+function sendPresence(p) {
+  Object.assign(presenceNext, p);
+  if (collabSt.role === 'off' || presenceTimer) return;
+  presenceTimer = setTimeout(() => {
+    presenceTimer = null;
+    pm.collabPresence(presenceNext);
+    presenceNext = {};
+  }, 100);
+}
+
+const personName = () => localStorage.getItem('collabName') || '';
+function chips(users) {
+  return h('div', { class: 'presence' }, ...users.map((u) =>
+    h('span', { class: 'chip', style: `border-color:${u.color}`, title: u.selection ? `${u.name} · selected ${u.selection}` : u.name },
+      h('span', { class: 'presence-dot', style: `background:${u.color}` }),
+      `${u.name}${u.id === myId() ? ' (you)' : ''}${u.host ? ' · host' : ''}`,
+      collabSt.role === 'host' && !u.host ? h('button', { class: 'small danger', title: `Remove ${u.name} from the session`, onclick: () => collabAction(() => pm.collabKick(u.id)) }, '×') : null)));
+}
+
+async function collabAction(fn) {
+  collabError = '';
+  try {
+    await fn();
+  } catch (err) {
+    collabError = String(err.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+  }
+  renderCollab();
+}
+
+function renderCollab() {
+  const el = $('collabPanel');
+  const st = collabSt;
+  const nameField = h('input', { type: 'text', placeholder: 'Your name', value: personName(), style: 'width:8em', onchange: (e) => localStorage.setItem('collabName', e.target.value.trim()) });
+  const err = collabError ? h('div', { class: 'small error' }, collabError) : null;
+  if (st.role === 'host') {
+    el.replaceChildren(
+      h('div', { class: 'row' }, h('strong', {}, 'Hosting'), h('span', { class: 'code', title: 'Others type this code to join' }, st.code)),
+      h('div', { class: 'muted small', style: 'user-select:text' }, `Others join "${st.name}" from the list, or with the address ${st.addresses.join(' or ') || `of this PC, port ${st.port}`}`),
+      chips(st.users),
+      h('div', { class: 'row' }, h('button', { onclick: () => collabAction(() => pm.collabStop()) }, 'Stop hosting')),
+      err);
+    return;
+  }
+  if (st.role === 'guest') {
+    el.replaceChildren(
+      h('div', { class: 'row' }, h('strong', {}, `Guest of ${st.host}`), st.connected ? null : h('span', { class: 'small error' }, 'reconnecting…')),
+      h('div', { class: 'muted small' }, 'You edit the scene on the host\'s PC. Undo takes back your own changes. This PC\'s own scene comes back when you leave.'),
+      chips(st.users),
+      h('div', { class: 'row' }, h('button', { onclick: () => collabAction(() => pm.collabLeave()) }, 'Leave')),
+      err);
+    return;
+  }
+  const address = h('input', { type: 'text', placeholder: '192.168.1.20', style: 'width:9em', value: localStorage.getItem('collabAddress') || '' });
+  const code = h('input', { type: 'text', placeholder: 'Code', inputmode: 'numeric', style: 'width:5em' });
+  const join = (addr) => collabAction(async () => {
+    if (!code.value.trim()) throw new Error('Type the code the host shows');
+    localStorage.setItem('collabName', nameField.value.trim());
+    if (!addr.startsWith('http')) localStorage.setItem('collabAddress', addr);
+    await pm.collabJoin({ address: addr, code: code.value.trim(), name: nameField.value.trim() || undefined });
+  });
+  el.replaceChildren(
+    h('div', { class: 'row' },
+      h('button', { title: 'Let others on this network join and edit this scene', onclick: () => collabAction(() => pm.collabHost({ person: nameField.value.trim() || undefined })) }, 'Host session'),
+      h('button', { class: joinOpen ? 'active' : '', onclick: () => { joinOpen = !joinOpen; renderCollab(); } }, 'Join…'),
+      nameField),
+    joinOpen ? h('div', { class: 'join' },
+      h('div', { class: 'muted small' }, foundHosts.length ? 'Hosts on this network:' : 'Looking for hosts on this network…'),
+      ...foundHosts.map((x) => h('div', { class: 'row' },
+        h('span', { style: 'flex:1' }, `${x.name}`, h('span', { class: 'muted small' }, ` ${x.address}${x.workspace ? ` · ${x.workspace}` : ''} · ${x.users} in it`)),
+        h('button', { onclick: () => join(x.url) }, 'Join'))),
+      h('div', { class: 'row' }, address, code, h('button', { onclick: () => join(address.value.trim()) }, 'Join address')),
+      h('div', { class: 'muted small' }, 'The host sees the code under "Host session". Both PCs need the same network; a firewall must allow the app.')) : null,
+    err);
+  clearInterval(hostsTimer);
+  hostsTimer = null;
+  if (joinOpen) {
+    hostsTimer = setInterval(async () => {
+      const list = await pm.collabHosts().catch(() => []);
+      if (JSON.stringify(list.map((x) => [x.id, x.name, x.users, x.workspace])) !== JSON.stringify(foundHosts.map((x) => [x.id, x.name, x.users, x.workspace]))) {
+        foundHosts = list;
+        if (!el.contains(document.activeElement) || document.activeElement.tagName === 'BUTTON') renderCollab();
+      }
+    }, 1500);
+    pm.collabHosts().catch(() => {});
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // 3D preview
@@ -814,6 +930,27 @@ function rebuildScene() {
   if (mesh) {
     selectionBox = new THREE.BoxHelper(mesh, 0x4dabf7);
     helpers.add(selectionBox);
+  }
+  syncPresenceBoxes();
+}
+
+// What the other people in the session have selected: a box in their color.
+let presenceBoxes = [];
+function syncPresenceBoxes() {
+  for (const b of presenceBoxes) {
+    helpers.remove(b);
+    b.dispose();
+  }
+  presenceBoxes = [];
+  if (!shapes) return;
+  for (const u of collabSt.users || []) {
+    if (u.id === myId() || !u.selection) continue;
+    const mesh = shapes.getObjectByName(u.selection);
+    if (!mesh) continue;
+    const box = new THREE.BoxHelper(mesh, new THREE.Color(u.color));
+    box.scale.setScalar(1.02);
+    helpers.add(box);
+    presenceBoxes.push(box);
   }
 }
 media.onLoaded = () => rebuildScene();
@@ -1052,6 +1189,7 @@ canvas.addEventListener('pointerup', (e) => {
 });
 
 function showView(v) {
+  if (view !== v) sendPresence({ view: v });
   view = v;
   document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x.dataset.view === v));
   $('webcamLarge').style.display = view === 'webcam' && !stillView() ? 'block' : 'none';
@@ -1588,7 +1726,8 @@ let calibCamera = 'main'; // which camera's landmarks are edited and shown in th
 let newCamUrl = '';
 // Extra cameras, and any camera with a calibrated lens (shown undistorted, as the calibration sees
 // it), are shown as refreshed still frames instead of the live video.
-const stillView = () => calibCamera !== 'main' || !!camCal().lens;
+// A guest sees the host's webcam the same way.
+const stillView = () => isGuest || calibCamera !== 'main' || !!camCal().lens;
 const camCal = () => (calibCamera === 'main' ? state.calibration : state.calibration.cameras.find((c) => c.id === calibCamera) || state.calibration);
 let lastCalib = null;
 let calibBusy = false;
@@ -1774,4 +1913,15 @@ pm.onDisplays((list) => {
 
 await refreshCalibPoints();
 render();
-startWebcam();
+if (isGuest) $('webcamInfo').textContent = `The webcam is on ${collabSt.host}: see the Webcam view.`;
+else startWebcam();
+if (collabSt.role !== 'off') sendPresence({ selection: selectedId, view });
+pm.onCollab((st) => {
+  const roleChanged = st.role !== collabSt.role;
+  collabSt = st;
+  if (roleChanged && st.role === 'host') sendPresence({ selection: selectedId, view });
+  if (!$('collabPanel').contains(document.activeElement) || roleChanged) renderCollab();
+  renderShapeList();
+  syncPresenceBoxes();
+});
+renderCollab();

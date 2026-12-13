@@ -37,6 +37,19 @@ Scene
                                      region=x,y,w,h shows part of the image or page (0..1 from top left)
   undo | redo                        Step through change history
 
+Collaboration (another PC on the same network edits this scene live; see README, "Collaboration")
+  collab                             Status: hosting (code, addresses, people), guest of whom, or off
+  collab host [--code 123456] [--name "Studio PC"]   Host a session: others join with the code
+  collab stop                        Stop hosting (everyone who joined is disconnected)
+  collab kick <person|id>            Remove someone from the session you host
+  collab hosts                       Hosts announcing themselves on the network
+  collab join <address[:port]|name> --code 123456 [--name Anna]
+                                     Join a host (an address, or a name from collab hosts). Until you
+                                     leave, this app edits the host's scene; its own scene is kept
+  collab leave                       Leave the session, back to this PC's own scene
+  collab call <method> [json args]   On a guest: a scene change on the host, as you, e.g.
+                                     collab call patchShape '["box1", {"name": "Door"}]'; collab call undo
+
 Workspaces (shapes, projector, calibration, settings and media references in one .pmws file)
   workspace                          Show the open workspace, unsaved changes and the recent list
   save [file] [--copy-media]         Save the workspace (no file = save the open one again).
@@ -305,7 +318,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'id', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain', 'units', 'bend', 'min-area', 'crease', 'depth-jump'];
+const VALUE_OPTS = ['code', 'markup', 'id', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'height', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name', 'note', 'surface', 'focus', 'boost-gain', 'units', 'bend', 'min-area', 'crease', 'depth-jump'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -644,6 +657,63 @@ const commands = {
       }
       default:
         throw new Error('Usage: html [list | set | show | send | content | eval | input | frame | reload | rm | clear] (see pm help)');
+    }
+  },
+  collab: async ([sub, ...rest]) => {
+    const people = (users, me) => users.map((u) => `  ${u.host ? 'host ' : u.id.padEnd(5)} ${u.name}${me && u.id === me.id ? ' (you)' : ''}${u.selection ? `  · selected ${u.selection}` : ''}`).join('\n');
+    const status = (st) => {
+      if (opts.json) return out(st);
+      if (st.role === 'host') {
+        out(`Hosting "${st.name}" · code ${st.code}`);
+        out(`Others join with: ${st.addresses.length ? st.addresses.join(' or ') : `this PC's address, port ${st.port}`}`);
+        out(people(st.users));
+      } else if (st.role === 'guest') {
+        out(`Guest of ${st.host} (${st.url})${st.connected ? '' : ' · reconnecting…'}`);
+        out(people(st.users, st.me));
+      } else out(`Not in a session. pm collab host starts one; pm collab hosts lists others on the network.`);
+    };
+    switch (sub || 'status') {
+      case 'status':
+        return status(await api('GET', '/api/collab'));
+      case 'host':
+        return status(await api('POST', '/api/collab/host', { code: opts.code !== undefined ? String(opts.code) : undefined, name: opts.name || undefined }));
+      case 'stop':
+        await api('POST', '/api/collab/stop');
+        return out('Stopped hosting.');
+      case 'kick': {
+        if (!rest[0]) throw new Error('Usage: pm collab kick <person|id>');
+        const r = await api('DELETE', `/api/collab/users/${encodeURIComponent(rest[0])}`);
+        return out(`Removed ${r.name} (${r.removed}).`);
+      }
+      case 'hosts': {
+        const list = await api('GET', '/api/collab/hosts?wait=2500');
+        if (opts.json) return out(list);
+        if (!list.length) return out('No hosts found on the network (they announce on UDP port 7780; a firewall may block it). Join by address instead.');
+        for (const x of list) out(`${x.name.padEnd(24)} ${`${x.address}:${x.port}`.padEnd(22)} ${x.workspace || ''}  (${x.users} in the session)`);
+        return;
+      }
+      case 'join': {
+        let address = rest[0];
+        if (!address) throw new Error('Usage: pm collab join <address[:port]|name> --code 123456 [--name Anna]');
+        if (!opts.code) throw new Error('Give the session code the host shows: --code 123456');
+        // A name from pm collab hosts (anything that is not an IP address is looked up first).
+        if (!/^[\d.]+(:\d+)?$/.test(address)) {
+          const found = (await api('GET', '/api/collab/hosts?wait=2500')).find((x) => x.name.toLowerCase() === address.toLowerCase());
+          if (found) address = `${found.address}:${found.port}`;
+        }
+        return status(await api('POST', '/api/collab/join', { address, code: String(opts.code), name: opts.name || undefined }));
+      }
+      case 'leave':
+        await api('POST', '/api/collab/leave');
+        return out("Left the session. This app shows its own scene again.");
+      case 'call': {
+        const [method, json] = rest;
+        if (!method) throw new Error('Usage: pm collab call <method> [json args]');
+        const args = json ? JSON.parse(json) : [];
+        return out(await api('POST', '/api/collab/call', { method, args: Array.isArray(args) ? args : [args] }));
+      }
+      default:
+        throw new Error('Usage: pm collab [status | host | stop | kick | hosts | join | leave | call] (see pm help)');
     }
   },
   undo: async () => out((await api('POST', '/api/undo')).ok ? 'Undone.' : 'Nothing to undo.'),

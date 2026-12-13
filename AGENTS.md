@@ -825,6 +825,20 @@ Changes are autosaved, but save a finished or known-good mapping as a workspace 
 saves a new one (HTML sources included; HTML files in the media folder are copied with `--copy-media`), `pm open <file|N>` / `pm recent` bring one back (`pm undo` reverts an open). Before a
 risky experiment on a mapping the user is happy with, `pm save` first.
 
+## Collaboration (another person on another PC)
+
+The user may be editing the same scene from a second PC (`pm collab` shows `Hosting` and the
+people in the session). Then:
+- Their changes appear in `pm state` as they make them. Read the scene again before a batch that
+  rewrites shapes they might be working on. `pm collab` shows what each person has selected.
+- `pm undo` stays global and takes back the last change, **whoever made it**. While someone else is
+  editing, revert your own change by setting the old values again instead of using `pm undo`.
+- To host so someone can join: `pm collab host` (tell the user the code and address it prints).
+  `pm collab stop` ends the session.
+- If this app is a guest (`pm collab` says "Guest of ..."), every command except `pm state` and
+  `pm collab ...` answers 409. Drive the host's API instead, or `pm collab call <method> '[args]'`;
+  `pm collab call undo` takes back only your own last change.
+
 ## Testing without hardware
 
 Start the app with `--sim-camera`: a simulated webcam sees the modeled scene lit by a hidden "true"

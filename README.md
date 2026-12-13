@@ -76,7 +76,9 @@ npm start
 ```
 
 On macOS, allow camera access for Electron/Terminal when asked. On Windows, if the firewall asks,
-the API only listens on localhost, so you can decline network access.
+the API only listens on localhost, so you can decline network access. Allow it on private networks
+if you want to [collaborate](#collaboration) with another PC: hosting needs inbound TCP 7779 and
+UDP 7780.
 
 ### Options
 
@@ -94,6 +96,10 @@ Pass after `npm start --` (or set the matching `PM_*` environment variable):
 | `--fake-webcam` | off | Use Chromium's synthetic test video instead of a camera |
 | `--phone-port 7778` | 7778 | HTTPS port for the phone camera page (`PM_PHONE_PORT`); `0` turns it off |
 | `--phone-host IP` | auto | Address put in the phone URL / QR code, if the automatic choice (first LAN IPv4) is wrong |
+| `--collab-port 7779` | 7779 | Port other PCs connect to while this one hosts a [collaboration](#collaboration) session (`PM_COLLAB_PORT`) |
+| `--collab-name NAME` | computer name | Name shown to others in the session and in their "Join" list |
+| `--collab-host [CODE]` | off | Host a session right after starting (with that code, or a random one) |
+| `--discovery-port 7780` | 7780 | UDP port hosts announce themselves on |
 | `--sim-camera` | off | Simulated webcam that sees the modeled scene lit by a hidden "true" projector, for testing calibration |
 
 Example: `npm start -- --display 2 --port 8000`
@@ -118,6 +124,34 @@ title shows the workspace name and `•` for unsaved changes; opening another wo
 From the CLI: `pm save show.pmws`, `pm open show.pmws`, `pm recent`,
 `pm open 1` (most recent). `pm save --copy-media` puts the media next to the file, for moving a show to
 another PC. Details in [docs/API.md](docs/API.md#workspaces).
+
+## Collaboration
+
+Two people can edit the same mapping at once from two PCs on the same network. Both PCs run this app:
+
+1. On the PC with the projector (the **host**), open **Collaborate → Host session**. It shows a
+   six-digit code and the PC's addresses.
+2. On the other PC (the **guest**), open **Collaborate → Join…**. Hosts on the network appear in the
+   list; pick one, or type its address. Then type the code.
+
+The guest's config window then edits the host's scene; the host's projector shows every change live,
+drags included. Media the guest adds is uploaded to the host's library. The guest's Webcam view shows
+the host's webcam, and calibrations and scans run on the host. The guest's own scene and output
+window stay as they were and come back after **Leave**. Opening, creating and "Save as…" of workspaces
+stay with the host, but **Save** works from either PC.
+
+- **Who is where:** each person has a color. Shapes someone else has selected get a box in their color
+  in the 3D view and a dot in the shapes list.
+- **Undo is per person:** while collaborating, Ctrl+Z takes back your own last change. If someone
+  changed the same thing after you, it says so ("Anna changed box1.position.x after you") and leaves
+  it. Changes to different things never get in each other's way. For the same value, the last change
+  wins.
+- **Removing people:** the host's people list has a × next to each guest. **Stop hosting**
+  disconnects everyone.
+
+From the CLI: `pm collab host`, `pm collab hosts`, `pm collab join 192.168.1.20 --code 123456`,
+`pm collab leave`, `pm collab kick <name>`. Protocol details in
+[docs/API.md](docs/API.md#collaboration).
 
 ## Units and coordinates
 
@@ -305,6 +339,8 @@ src/shared/geometry.js  Shape meshes and OBJ/STL/PLY/GLB parsers, shared by main
 src/main/workspace.js   Workspace files: save / open / recent list
 src/main/photos.js      Reference photos (phone Photo button): library, links to shapes/faces
 src/main/api.js         HTTP API
+src/main/collab/        Collaboration: diff.js (scene diffs for per-person undo and updates), server.js
+                        (host), client.js (guest), discovery.js (UDP announcements on the network)
 src/main/calib/         Automatic calibration: dot patterns, detection, solver, simulated camera,
                         Gray-code scan, 3D reconstruction and shape fitting (reconstruct.js)
 src/main/phone.js       Phone camera: HTTPS page + self-signed certificate + WebRTC signaling
