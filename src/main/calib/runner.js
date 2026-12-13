@@ -351,38 +351,70 @@ function createCalibrator(store, io) {
     if (running) throw httpError(409, 'A calibration or scan is already running');
     running = true;
     const t0 = Date.now();
+    const CAP = require('./capture');
+    const camera = opts.camera || 'main';
+    const warnings = [];
     let captured;
     let size;
     let plan;
+    let latency = null;
+    let settle = opts.settleMs ?? store.get().calibration.settleMs;
+    let report;
+    let drift = null;
     try {
       size = await io.outputSize();
       plan = G.scanFrames(size.width, size.height, { skip: opts.skip ?? 0 });
       if (io.lockExposure) await io.lockExposure(true).catch(() => {});
-      captured = {};
-      const settle = opts.settleMs ?? store.get().calibration.settleMs;
-      for (const f of plan.frames) {
-        await io.showPattern(G.scanSpec(size.width, size.height, f));
-        await sleep(settle);
-        captured[f.name] = await io.grabFrame({ maxWidth: opts.maxWidth ?? 1280, camera: opts.camera || 'main' });
+      // Flash test: how long the webcam takes to show a projector change. Sets the wait per frame
+      // unless --settle was given.
+      if (opts.checkLatency !== false) {
+        latency = await CAP.measureLatency(io, { width: size.width, height: size.height, camera, settleMs: settle });
+        const need = Math.round(latency.steadyMs * 1.25 + 40);
+        if (opts.settleMs === undefined) settle = Math.max(60, Math.min(3000, need));
+        else if (opts.settleMs < need) warnings.push(`--settle ${opts.settleMs} ms is shorter than the webcam needs (${need} ms measured); frames are checked and grabbed again when late, but a longer settle is faster.`);
+        if (latency.unsteady) warnings.push('The webcam image kept changing after the projector went white (auto exposure?): lock the exposure (pm webcam lock on).');
       }
+      const res = await CAP.captureFrames(io, plan, { width: size.width, height: size.height, settleMs: settle, camera, maxWidth: opts.maxWidth ?? 1280, ...(latency ? { darkLevel: latency.dark, contrast: latency.contrast } : {}) });
+      captured = res.captured;
+      report = res.frames;
+      // Exposure drift: the white frame again at the end.
+      await io.showPattern(G.scanSpec(size.width, size.height, { name: 'white' }));
+      await sleep(settle);
+      const again = await io.grabFrame({ maxWidth: opts.maxWidth ?? 1280, camera });
+      const a = CAP.meanLuma(captured.white) - CAP.meanLuma(captured.black);
+      const b = CAP.meanLuma(again) - CAP.meanLuma(captured.black);
+      drift = a > 0 ? Math.round(((b - a) / a) * 100) : null;
+      if (drift !== null && Math.abs(drift) > 15) warnings.push(`The webcam brightness changed by ${drift}% during the scan (auto exposure or room light): lock the exposure (pm webcam lock on) and keep the room light steady, then scan again.`);
+    } catch (err) {
+      if (err.status) throw httpError(err.status, `Scan failed: ${err.message}`);
+      throw err;
     } finally {
       await io.showPattern(null).catch(() => {});
       if (io.lockExposure) await io.lockExposure(false).catch(() => {});
       running = false;
     }
     scan = G.decodeScan(captured, plan, size.width, size.height, { minContrast: opts.minContrast ?? 0.15 });
-    scan.camera = opts.camera || 'main';
+    scan.camera = camera;
     let valid = 0;
     for (let i = 0; i < scan.px.length; i++) if (!Number.isNaN(scan.px[i]) && !Number.isNaN(scan.py[i])) valid++;
     scan.white = captured.white;
+    const decodedFraction = Math.round((valid / scan.px.length) * 1000) / 1000;
+    if (decodedFraction < 0.05) warnings.push(`Only ${Math.round(decodedFraction * 1000) / 10}% of the webcam image was decoded: check pm scan image (projector in view, room dark enough, webcam focused).`);
+    const late = report.filter((r) => r.grabs > 1 && !['black'].includes(r.name));
     return {
       ok: true,
       frames: plan.frames.length,
       webcam: { width: scan.width, height: scan.height },
       projector: { width: size.width, height: size.height },
       decodedPixels: valid,
-      decodedFraction: Math.round((valid / scan.px.length) * 1000) / 1000,
+      decodedFraction,
       camera: scan.camera,
+      latencyMs: latency ? latency.latencyMs : null,
+      settleMs: settle,
+      lateFrames: late.map((r) => r.name),
+      exposureDriftPct: drift,
+      quality: opts.report ? report : undefined,
+      warnings,
       seconds: (Date.now() - t0) / 1000,
     };
   }
