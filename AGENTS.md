@@ -33,11 +33,13 @@ would be better: say so to the user instead. Don't change the mode yourself unle
 The touch-up warp ("Touch-up" below) works on top of every mode: when a few centimeters are left at
 the end, suggest that the user drags them into place instead of another measuring round.
 
-**In every mode, check the camera first**: `pm lens` must say the lens is calibrated. Uncorrected
-lens distortion bends straight edges by many pixels near the image border, and that alone puts
-shapes centimeters off. If it isn't calibrated, ask the user to do the one-time lens calibration
-("Lens calibration" below) before mapping; it needs a person to hold a printed checkerboard. Also run
-`pm webcam lock on` so auto exposure doesn't change the image between measurements.
+**Check the camera first**: run `pm webcam lock on` so auto exposure doesn't change the image between
+looks. Before anything that measures with the webcam (landmarks, `pm calibrate`, `pm scan`, automap,
+projector-space), `pm lens` must say the lens is calibrated: uncorrected lens distortion bends
+straight edges by many pixels near the image border, and that alone puts measured shapes centimeters
+off. If it isn't, ask the user to do the one-time lens calibration ("Lens calibration" below; a person
+holds a printed checkerboard). Judging by eye doesn't need it, since you compare projected edges with
+real edges in the same image.
 
 Start the run timer with `pm mode start` at the beginning and `pm mode stop` at the end; `pm mode`
 then shows the time spent (and, with a budget, the time left).
@@ -48,10 +50,15 @@ These hold in every mode, except where a mode's recipe says otherwise: the detai
 surface", "model every object in detail") are for max-effort; the other modes say how much detail
 they need.
 
-- **Let the app measure. Don't eyeball and brute-force.** This holds for shapes too: `pm reconstruct`
-  measures them in millimeters (step 5). `pm calibrate` and `pm measure` return
-  numbers: projector pose, error in projector pixels, error per surface, warnings. Only look at
-  images when the numbers don't make sense.
+- **Judge by eye, adjust by hand.** What counts is how the projection looks on the real objects, so
+  look at it: webcam crops with the test pattern on or one shape soloed, `pm screenshot` (what the
+  projector sends, the same as the config window's "Through projector" view) and the reference photos.
+  Move what is off with the manual tools (projector nudges, shape nudges, reshape corners in projector
+  pixels, warp points), then look again. "The visual loop" below says how. Measurements and solvers
+  (`pm calibrate`, `pm scan`, `pm reconstruct`, `pm fit`, `pm automap`) are **optional helpers**: use
+  them for a rough start or when you can't tell by eye what is wrong, and when they disagree with what
+  you see, trust the image. In real runs, loops driven by the numbers took over an hour and were still
+  visibly off.
 - **Map every surface you can see.** Unless the user says otherwise, model each separate surface in
   the camera view as its own shape, down to individual items. On a bookshelf, every book is its own
   shape, and so is each shelf board. A desk with a monitor and a mug is a desk top, a monitor and a mug.
@@ -61,30 +68,95 @@ they need.
   (see "Choosing the shape type" below): rounded edges get a `bevel`, tapering things are cones /
   frustums, round things are spheres or lathe profiles, flat irregular things are extrusions, and
   anything complex is an imported model. Measure or estimate real dimensions (rim radius, neck height,
-  edge radius) rather than bounding boxes, and keep refining until the numbers say the object fits
-  (step 5). Only stop at a simpler model if the user asks for it or the object is too small to matter
-  (smaller than ~2 projector pixels of difference), and say so.
+  edge radius) from the webcam images and reference photos rather than bounding boxes, and keep
+  refining until the lit shape sits on the real object in a close-up crop (step 5). Only stop at a
+  simpler model if the user asks for it or the object is too small to matter (smaller than ~2
+  projector pixels of difference), and say so.
 - **Check the reference photos before you ask the user for a measurement.** Run `pm photos` at the
   start of every run. The user takes them with the phone page's **Photo** button, e.g. a measuring
   tape held against the anchor face, and each is linked to a shape/face (see "Reference photos").
   Read the numbers from them instead of asking; ask only for what no photo shows.
-- **Work in batches.** Put many changes into one `pm batch <file>` or `pm do "..." "..."` call. That's
-  one round trip and one undo step. Add `--measure` to measure in the same call.
+- **Work in batches and keep images small.** Fix everything you saw in one look with one
+  `pm batch <file>` or `pm do "..." "..."` call (one round trip, one undo step; `pm reshape <id> move`
+  takes several corners at once), then look once. Look at crops of the objects you are judging
+  (`--crop x,y,w,h`), not full frames over and over: one overview per round, then crops.
 - **Pick a dot color that doesn't clash with the scene,** like a key color for a greenscreen. Run
-  `pm dots suggest --apply` before the first calibration and whenever the scene changes.
-- **Change one thing at a time** between measurements when you diagnose, and keep the numbers from
-  every run so you can compare.
+  `pm dots suggest --apply` before the first calibration and whenever the scene changes. The same
+  goes for the color you solo or outline shapes with when you look: it must stand out from the scene.
+- **Change one thing at a time when you diagnose.** If you can't tell why something is off, change
+  one thing, look at the same crop again and compare. Keep the images so you can compare rounds.
+
+## The visual loop (all modes)
+
+Every mode ends here, and in max-effort and fast-agent it is the main way to refine. One round:
+look, decide what is off and why, fix it all in one call, look again.
+
+**Look.**
+
+- `pm pattern on` puts the labelled test pattern (face names, outlines) on the real objects: its
+  edges must land on the real edges. `pm solo <shape|group>` lights one shape white and the rest
+  black: light spilling past an edge, or a dark strip inside it, shows exactly where it is off.
+  `pm solo off` ends it.
+- `pm webcam --max-width 1280` once for an overview, then `pm webcam --crop x,y,w,h` (full-frame
+  pixels) per object or group. `--diff` keeps only the projected light (projection on minus off),
+  which reads well even on dark surfaces; `--gain 2` brightens it.
+- `pm screenshot --crop ...` shows what the projector sends. Put it next to the webcam crop to tell
+  which projected edge is which.
+- `pm overlay line|point|grid ...` draws in projector u/v without changing the scene: "where does
+  u = 0.42 land?" `pm overlay grid 16 9` once tells you how many webcam pixels one projector pixel is
+  at each object, which turns an offset you see into a `px=` value. `pm overlay clear` afterwards.
+- Reference photos (`pm photos`) show sizes and how an object looks head-on; a second camera
+  (`--camera <id>`, e.g. a phone looking down) shows what the main webcam can't, like how deep
+  things on top of a board stand.
+
+**Decide.**
+
+| You see | Likely cause | Fix |
+|---|---|---|
+| Everything shifted the same way | projector pose | `pm nudge projector rotation.y=0.2` (left/right), `rotation.x=-0.2` (up/down) |
+| Near objects fit, far ones are off (or the other way round), or the image is too big/small everywhere | projector distance or fov | `pm nudge projector position.z=0.02`, `pm set projector fov=...` |
+| Everything rotated a little | projector roll | `pm nudge projector rotation.z=0.3` |
+| One object off, the rest fine | that shape's position, size or rotation | `pm nudge <id> position.x=0.005`, `pm set <id> size.y=0.21`, `pm nudge <id> rotation.y=1` |
+| Several items shifted together (books on a shelf) | their group or the board under them | `pm nudge <group> position.x=0.005` |
+| One corner or edge of a shape off, the rest fits | the real object is skewed or squashed | `pm reshape <id> move top-front-left px=-4 py=2` |
+| Light past an edge | shape too big, or shifted toward that side | shrink, nudge or reshape that side |
+| Dark strip along an edge | shape too small or shifted away | enlarge, nudge or reshape |
+| Round object: light past the neck, belly dark | wrong form | change the profile radii or `radiusTop` |
+| A few pixels left, spread over the image | nothing worth modeling | touch-up warp (`pm warp move ...`) |
+
+**Fix, in this order**: the projector pose first (it moves everything), then shape positions and
+sizes (groups first), then reshape corners, then the touch-up warp for what is left. Fixing a shape
+to make up for a wrong projector pose makes every other shape worse.
+
+- Step sizes: 0.1–1° for projector rotation, 5–20 mm for positions; halve the step when you
+  overshoot. Rotation order is YXZ (yaw, pitch, roll), and the projector looks down −Z.
+- Projector pixels are the most direct unit for what you see: `pm reshape <id> move <corner> px= py=`
+  moves a corner by exactly the offset in the image and keeps its depth.
+- The user can drag faster than you can describe: projector handles and nudge buttons in the
+  Projector panel, reshape dots (`pm reshape <id> edit on`), warp points (`pm warp edit on`). For a
+  fiddly corner, set that up and ask them.
+
+**Done** when, in close-up crops, every edge you can see sits on its real edge within about 1–2
+projector pixels, soloed shapes don't spill onto the background, and nothing you mapped is left dark.
+Report what is still off, where and by roughly how much (in projector pixels or millimeters).
+
+**Efficient rounds.** Per round one overview and a few crops of the worst objects, one batch of
+fixes. If the same object is still off after two or three rounds, the cause is probably elsewhere
+(the projector pose, a wrong shape type, the object under it): step back to the overview instead
+of nudging it again.
 
 ## Mode: max-effort
 
-The full 3D workflow: model every object in detail, calibrate, measure with the scan and refine every
-shape until the numbers say it fits. No time limit; keep going until the "Done" criteria in step 5 hold.
+The full 3D workflow: model every object in detail, get the projector pose roughly right, then refine
+every shape by eye until it sits on its real object. No time limit; keep going until the "Done"
+criteria of "The visual loop" hold.
 
 ### 1. Look at the scene once
 
 `pm state` shows the model. `pm capture --max-width 1280` saves one webcam frame and one output
 screenshot into `captures/`. List every object and surface you see, with rough sizes. Get real
-measurements from the user when you can, since one measured size sets the scale for everything.
+measurements from the reference photos or the user when you can, since one measured size sets the
+scale for everything.
 
 Also set the projector model and its throw ratio (distance ÷ image width, from the spec sheet; a
 range for zoom lenses). The calibration then keeps the fov within what the lens can do, which stops it
@@ -153,7 +225,18 @@ position.x=...` builds the boards as one group. Then add the books inside it.
 reverts the whole batch. Shape `position` is the center. Y is up, the floor (table top) is y = 0, and
 +Z points toward the viewer.
 
-### 3. Webcam landmarks (once per webcam position)
+### 3. A starting projector pose
+
+Get the projector roughly right; the visual loop does the rest. Two ways:
+
+- **By eye** (often quickest): `pm pattern on`, look at the webcam, and nudge the projector
+  (`pm nudge projector rotation.y=... rotation.x=... position.z=...`, or ask the user to drag it with
+  the Projector panel's handles) until the pattern sits on the biggest object. Then go to step 5.
+- **Calibrate** (steps 3a and 4): landmarks once per webcam position, then `pm calibrate`. Try it
+  once; if the result is `poor` or the pattern visibly doesn't sit on the objects, don't loop on it:
+  fix the pose by eye instead.
+
+### 3a. Webcam landmarks (once per webcam position)
 
 Skip this if `pm landmarks` already lists 6 or more and the camera hasn't moved.
 
@@ -215,13 +298,23 @@ the surface has many dots. Floor dots in front of objects are often lit at a gra
 left out of the fit (incidence over ~78°), and the floor warning only appears with 12+ floor dots
 mostly in disagreement. If it does, the shapes may not stand on y = 0, or use `--no-floor`.
 
-`pm undo` reverts an applied calibration (projector and webcam pose together).
+`pm undo` reverts an applied calibration (projector and webcam pose together). Whatever the numbers
+say, look at the result (`pm pattern on`, one webcam overview) before you go on.
 
-### 5. Measure the real objects and refine the shapes
+### 5. Refine every shape by eye
 
-Don't guess forms from photos when the app can measure them. Once the projector and webcam are
-calibrated (step 4, error `ok` or better), the Gray-code scan gives a 3D point cloud of what the
-camera sees, and every shape gets a number in millimeters:
+Work through the objects with "The visual loop" (above), worst first: the projector pose until the
+big surfaces fit, then each shape or group in a crop, then reshape corners. Curved and detailed shapes
+are refined by their parameters: `set vase profile=[...]` with one radius changed,
+`nudge pot radiusTop=0.005`, `nudge speaker bevel=0.003`. Sizes the camera can't see (the back of a
+box) come from the reference photos or the user.
+
+#### Optional: measure with the scan
+
+When you can't tell by eye what is wrong (an object off along the view direction, a curved profile,
+a box that looks right from the webcam but not from the projector), the Gray-code scan measures the
+real surface. It needs a calibrated projector and webcam (step 4, error `ok` or better). The numbers
+are hints for what to change; judge the result by eye again afterwards.
 
 ```sh
 pm scan                      # ~20-40 s, once per camera position (repeat only if something moved)
@@ -252,40 +345,33 @@ Check `rays meet within ... mm` first: above ~3 mm the poses are off, and so is 
   surface: `pm scanmesh <id>` saves a mesh of exactly what the camera sees and hides the old shape
   (`--keep` keeps it). Prefer a fitted primitive when one fits: it has clean faces for content and
   covers the parts the camera can't see. Use `--crop x,y,w,h id=new` for an object not modeled at all.
-- **Done** when every shape has rms ≤ 3 mm, |mean| ≤ 2 mm and little overhang / beyond. Then run
-  `pm calibrate` again: better shapes give a better projector pose. Then `pm reconstruct` (no new scan)
-  and fit again if a shape got worse. Two or three rounds usually converge.
+- rms ≤ 3 mm, |mean| ≤ 2 mm and little overhang / beyond usually means the shape fits; if it
+  still looks off in a crop, trust the crop (stale scan, wrong pose, the camera can't see that side).
 - `pm deviation` after every change (no new scan needed) and compare; `pm points file.ply --shape <id>`
   exports the points if you want to inspect them elsewhere.
 
-Without a scan, the calibration's dots also show wrong shapes: a surface whose dots don't agree. Fix
-shapes in batches and measure in the same call:
+Without a scan, the calibration's dots also hint at wrong shapes: a surface whose dots don't agree.
+To get a number for a change, measure in the same call:
 
 ```sh
 pm do "nudge book3 position.x=0.01" "set book4 size.y=0.21" --measure
 ```
 
 `--measure` does not change the projector, so you see whether the shape change helped (compare that
-surface's error). Curved and detailed shapes are refined by their parameters: `set vase profile=[...]`
-with one radius changed, `nudge pot radiusTop=0.005`, `nudge speaker bevel=0.003`. A surface is done
-when its `rmsPx` is close to the best surfaces and nearly all its dots are inliers. Then check its
-outline: `pm measure --debug` draws the model's silhouette from the webcam's pose (magenta) over the
-real object; a gap between the line and the object's edge shows where the form is still wrong.
+surface's error). `pm measure --debug` draws the model's silhouette from the webcam's pose (magenta)
+over the real object; a gap between the line and the object's edge shows where the form is still wrong.
 `pm measure` checks the current mapping at any time without changing anything.
 
-### 6. Check visually (only when needed)
+### 6. Final check, and more looking tools
 
-- `pm solo <shape|group>` lights only that shape white and everything else black. It's the quickest
-  way to check one object at a time in a webcam frame. `pm solo off` ends it.
+One overview with `pm pattern on` and crops of anything doubtful; the touch-up warp for what is left;
+`pm pattern off`, `pm save`. More ways to look:
 
 - `pm calibrate --debug` (or `pm measure --debug`) saves the webcam frame with the dots (green used,
   orange rejected, blue not on the model, red not decoded), the landmarks (yellow, with a line from the
   click to the snapped corner) and the model wireframe from the solved webcam pose (magenta). A
   wireframe that doesn't sit on the real objects means wrong landmarks or wrong shapes.
-- `pm webcam --diff --crop x,y,w,h` returns projection-on minus projection-off, so only the projected
-  light remains. That makes it easy to read even on dark surfaces. `--gain 2` brightens it.
-- `pm pattern on` + `pm capture --max-width 800` shows the labelled test pattern on the real objects.
-  `pm webcam --crop x,y,w,h` keeps images small. `pm pattern off` afterwards.
+- `pm capture --max-width 800` saves a webcam frame and the projector output together.
 
 ### Projector image tools
 
@@ -304,44 +390,43 @@ real object; a gap between the line and the object's edge shows where the form i
   does the same for the webcam. Keep the fov limited (throw ratio, `--fov`, `--fov-range`), or a flat
   set of points lets it drift.
 
-### Manual fallback
+### Manual adjustments
 
-Only for tiny final touches: `pm nudge projector rotation.y=0.2`, `pm nudge <id> position.x=0.005`.
-The user can do the same in the config window (Projector panel: drag handles in the 3D view and nudge
-buttons with a step); the 3D view also shows the estimated webcam poses, a quick check that a
-calibration put the cameras where they really are.
-Keep steps small (0.2–1° rotation, 5 mm position). Rotation order is YXZ (yaw, pitch, roll), and the
-projector looks down −Z.
+These are the main tools, not a fallback: see "The visual loop". `pm nudge projector rotation.y=0.2`,
+`pm nudge <id> position.x=0.005`, `pm reshape <id> move <corner> px= py=`, `pm warp move ...`. The
+user can do the same in the config window (Projector panel: drag handles in the 3D view and nudge
+buttons with a step); the 3D view also shows the estimated webcam poses, a quick check that the
+cameras are where they really are.
 
 ## Mode: fast-agent
 
-The same 3D tools as max-effort, with simple shapes and a **hard budget**: `pm mode` shows it
-(default 15 minutes and 2 measure/fit rounds; the user sets it in the config window). When the budget
-is used up, stop and report, even if something is still off. A person fixes a 2 cm error by hand in
-seconds; an agent loop costs an hour. Don't eyeball and nudge in a loop: every step below runs once
-(steps 4 and 5 once per round).
+The same 3D tools as max-effort, with simple shapes, the visual loop and a **hard budget**: `pm mode`
+shows it (default 15 minutes and 2 rounds; the user sets it in the config window). A round is one
+pass of "The visual loop": look, fix in one batch, look. When the budget is used up, stop and report,
+even if something is still off. A person fixes a 2 cm error by hand in seconds; an agent loop costs
+an hour.
 
 1. `pm mode start`, then `pm mode` (budget). Check the time with `pm mode` after every step.
-2. **Look once**: `pm state`, `pm capture --max-width 1280`. List the surfaces that will get content.
+2. **Look once**: `pm state`, `pm capture --max-width 1280`, `pm photos`. List the surfaces that will
+   get content.
 3. **Model in one batch** with the simplest type that covers each object (cuboid, cylinder, panel; a
    cone or bevel only when it's obvious). Skip objects smaller than a few centimeters and things the
-   user didn't ask for. One `pm batch` file, sizes from the image or from the user.
-4. **Calibrate once**: skip landmarks if `pm landmarks` already lists 6+ and the camera hasn't moved,
-   otherwise mark 6–8 clear corners in one `pm landmarks set` call. `pm dots suggest --apply`,
-   `pm calibrate`. If the result is `poor`, don't iterate: go to step 7 with the worst landmark and
-   surface named.
-5. **Measure and fit, once per round**: `pm scan` (only in the first round, or if something moved),
-   `pm reconstruct`, `pm fit all`. In the next round: `pm calibrate`, `pm reconstruct`, `pm fit all`.
-   Stop after the budgeted rounds.
-6. **Verify once**: `pm measure` and one `pm capture --max-width 1280`.
+   user didn't ask for. One `pm batch` file, sizes from the image, the photos or the user.
+4. **Rough projector pose**: if `pm pattern on` already sits roughly on the objects, keep it.
+   Otherwise nudge the projector by eye, or run `pm calibrate` once if 6+ landmarks exist and the
+   camera hasn't moved (`pm dots suggest --apply` first). Don't loop on calibration.
+5. **Rounds** (as many as the budget): one overview and crops of the worst objects, then one batch of
+   fixes: projector first, then shapes and groups, then reshape corners.
+6. **Verify once**: one `pm capture --max-width 1280` with `pm pattern on`.
 7. **Stop and report** (also as soon as `pm mode` says the budget is used up): `pm save`,
-   `pm mode stop`, then tell the user in a short table what is done (per shape: rms mm or "not
-   measured") and what is still off, each with the next step for them: a measurement you need (e.g.
-   "height of the vase"), a shape to touch up by hand, or switching to `max-effort` for that object.
+   `pm mode stop`, then tell the user in a short table what is done (per shape: fits, or off by
+   roughly how much and where) and what is still off, each with the next step for them: a measurement
+   you need (e.g. "height of the vase"), a corner to drag (reshape dots or the touch-up warp), or
+   switching to `max-effort` for that object.
 
-Not allowed in this mode: more rounds than the budget, hand nudges in a loop (at most one
-`pm do ... --measure` per shape), `pm fit --profile` and `pm scanmesh` (they belong to max-effort),
-and looking at more than one or two images per round.
+Not allowed in this mode: more rounds than the budget, more than one overview and a handful of crops
+per round, `pm fit --profile` and `pm scanmesh` (they belong to max-effort). `pm scan` + `pm fit` at
+most once, and only if you can't see what is wrong.
 
 ## Mode: anchor
 
@@ -373,15 +458,17 @@ world origin is the middle of its lower front edge.
    bigger error means a corner is on the wrong spot or a measurement is off: `pm anchor edit <id>`,
    let the user fix it, solve again. With one face it keeps the fov: if the projector's throw ratio
    or zoom isn't set, add a second face.
-6. Check once: `pm pattern on` (the anchor shape's faces must sit exactly on the real object), then
-   `pm capture --max-width 1280` only if the user can't confirm it by eye.
+6. Check it yourself: `pm pattern on` and a webcam crop of the anchor (its faces must sit exactly on
+   the real object). If a corner is visibly off, `pm anchor edit <id>` and ask the user to fix it.
 7. The rest of the scene, relative to the anchor (the projector pose is now fixed; don't change it):
    - `pm scan`, then `pm anchor camera` (webcam pose from the scan and the anchor faces; needs the lens
      calibration or `--camera-fov`). Then `pm automap` (it uses these poses), and
      `pm automap apply obj1=Name ... --keep --drop <the anchor object's number>` (`--keep` keeps the
      anchor; drop the automap object that is the anchor itself).
    - Or model by hand relative to the anchor: positions in meters from the origin at the anchor's
-     lower front edge, then `pm reconstruct` / `pm fit` as in max-effort step 5.
+     lower front edge, sizes from the photos or the user.
+   - Either way, refine the shapes by eye ("The visual loop"), but leave the projector alone: the
+     anchor pins it. `pm reconstruct` / `pm fit` are optional helpers, as in max-effort step 5.
 8. Faces/content, `pm pattern off`, `pm save`, `pm mode stop`; report the anchor, its corner errors and
    what was mapped.
 
@@ -415,8 +502,9 @@ primitives: for detailed shapes (curved profiles, scanned meshes) the user shoul
 4. `pm automap apply obj1=Books obj2=Vase --drop obj3` (one undo step: the poses, and new shapes that
    replace all old ones; `--keep` keeps the old shapes). Each new shape is then fitted to the
    measurement (`fit a -> b mm`); `pm undo` reverts everything.
-5. Faces/content as usual (`pm face ...`). Check once: `pm pattern on`, `pm capture --max-width 1280`.
-   Leftover centimeters: suggest the touch-up warp ("Touch-up") instead of another round.
+5. Look and fix by eye: `pm pattern on`, one overview, crops of the objects that look off; fix them
+   with shape nudges and reshape corners ("The visual loop"), one or two rounds. Then faces/content as
+   usual (`pm face ...`). Leftover centimeters: the touch-up warp ("Touch-up").
 6. `pm pattern off`, `pm save`, `pm mode stop`, and report: objects with names and sizes, what was
    dropped, rays agreement, anything noted.
 
@@ -451,9 +539,9 @@ so and suggest max-effort if the user asks for those.
    - Small things are dropped below `--min-area` (default 0.4% of the scanned area); lower it if needed.
 5. Content: `pm surfaces face poster media cat.gif fit=cover`, `pm surfaces face s2 color #2040ff`,
    `pm surfaces face all off`, HTML with `pm surfaces face s3 html clock`.
-6. Check once: `pm pattern on` + `pm capture --max-width 1280` (the test pattern shows each surface's
-   id and an arrow for "up"). If an outline or the content corners are a bit off, the user can drag
-   them on the projector: `pm surfaces edit <id>` (round points = outline, squares = content
+6. Look: `pm pattern on` + `pm capture --max-width 1280` (the test pattern shows each surface's
+   id and an arrow for "up"), then crops where an outline looks off. If an outline or the content
+   corners are a bit off, the user can drag them on the projector: `pm surfaces edit <id>` (round points = outline, squares = content
    corners). The touch-up warp works too.
 7. `pm pattern off`, `pm save`, `pm mode stop`, and report the list.
 
@@ -533,8 +621,12 @@ mesh warp of VJ software. It fixes what is left after any mode in seconds.
   mapping. Recommend a second camera looking down from above (a phone works: `pm phone`) whenever
   items stand on top of something, and add it with `pm cameras add`. It also pins down the main webcam
   pose better than more landmarks on one camera do.
-- **Know the limits of eyeballed placement.** Shapes placed from blurry, angled webcam crops are
-  typically 1-2 cm off. Say so in the result, and measure (`pm scan` + `pm fit`) where it matters.
+- **Eyeballing well.** Judge edges of projected light (solo, `--diff`, test pattern), not the
+  object's own texture, and judge in crops at full resolution, not in a downscaled frame. A camera
+  close to the projector shows what the audience near it sees; a camera far to the side or above
+  shows depth errors it hides. If an object fits from one camera but not the other, it is off along
+  the first camera's view direction. When one view can't settle it, look from a second camera or ask
+  for a reference photo before you reach for `pm scan` + `pm fit`.
 
 ## Lens calibration (once per webcam, all modes)
 

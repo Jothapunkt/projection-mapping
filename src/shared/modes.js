@@ -14,12 +14,12 @@
     {
       id: 'max-effort',
       label: 'Max effort (full 3D model)',
-      summary: 'Model every object in 3D, calibrate the projector pose, measure with the Gray-code scan and refine every shape until it fits to millimeters. Most accurate and needed for 3D effects, but slow (an hour or more).',
+      summary: 'Model every object in 3D, get the projector pose roughly right, then refine every shape by eye on webcam images until it sits on the real object (calibration and the Gray-code scan as optional helpers). Most accurate and needed for 3D effects, but slow (an hour or more).',
     },
     {
       id: 'fast-agent',
       label: 'Fast agent (fixed budget)',
-      summary: 'The 3D workflow with simple shapes and a fixed budget of time and refinement rounds. The agent stops at the budget and hands the open points to you instead of looping.',
+      summary: 'The 3D workflow with simple shapes and a fixed budget of time and look-and-fix rounds. The agent stops at the budget and hands the open points to you instead of looping.',
       budget: true,
     },
     {
