@@ -37,6 +37,7 @@ saved with the workspace, and agents read it (`pm mode`) before a run and follow
 |---|---|
 | Max effort | Full 3D model of every object, calibrated and measured to millimeters. Most accurate, slow. |
 | Fast agent | The same tools with simple shapes and a fixed time / round budget (set next to the dropdown); then the agent hands over what is left. |
+| Anchor face | Drag four corners on the projector onto one real flat face and type in its measured size (`pm anchor`): the projector pose comes out exactly, with true scale. A second face (side or top) also fixes the zoom. The rest is mapped relative to it. |
 | Automap | One scan, and the app computes the webcam and projector poses, the floor, walls and a fitted box or cylinder per object (`pm automap`); the agent only names and approves. A few minutes, simple shapes. |
 | Projector space | One scan, then each surface becomes a pixel-exact outline in projector pixels with its own content (Projector-space surfaces panel, `pm surfaces`). No 3D model, about a minute. |
 | Manual | Drag the corners (corner pin) or a grid of the image directly on the projector. |

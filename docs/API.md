@@ -19,6 +19,22 @@ so it is saved with workspaces. Agents read it before a run and follow AGENTS.md
 
 `budget` is only reported for modes that have one. The run timer lives in the app (not saved).
 
+## Anchor faces
+
+Mode `anchor`. An anchor is a face of a cuboid shape whose real size was measured, plus four corners
+in projector space that the user drags onto the real face. It is stored as a surface
+(`id = <shape>-<face>`, `source.anchor = { shape, face }`, `corners` = TL, TR, BR, BL as seen from
+outside the face; for `top` the top edge is the back edge). Corners are 0..1 of the output; the
+outline follows them.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/anchors` | | `[{ id, shape, face, width, height, corners, visible, editing }]` |
+| POST | `/api/anchors` | `{ shape ('anchor'), face ('front'), width, height, depth (0.02), bottom (0), x, z, name }`: a new cuboid when `shape` doesn't exist (front face only; its front face is at `z`, lower edge at `bottom`), else that face of an existing cuboid (width/height update its size) | anchor; `settings.surfaceEdit` is set to it |
+| POST | `/api/anchors/edit` | `{ id }` or `{ id: null }` | edit that anchor's corners on the projector / stop |
+| POST | `/api/anchors/solve` | `{ fix (default ['lensShift.x']), apply (true), hide (true) }` | `/api/solve` result for the projector + `{ anchors, maxErrorPxPerAnchor, warnings }`. One face (4 points): pose only; 2+ faces: fov and vertical lens shift too |
+| POST | `/api/anchors/camera` | `{ cameraFov, apply (true) }` | webcam pose from the last scan: scan pixels inside an anchor are projector rays meeting the face's plane |
+
 ## Automap
 
 One-shot 3D model from a Gray-code scan (mode `automap`). Poses come from the existing calibration,

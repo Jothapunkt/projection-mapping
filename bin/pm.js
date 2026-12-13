@@ -187,6 +187,16 @@ Projector image tools
                                      or "point": "box1:top-front-left", "u", "v" (or "x","y" pixels) }]
 
 Measuring shapes (needs a scan and a calibrated projector and webcam)
+  anchor                             List anchor faces (mode anchor)
+  anchor add <shape> --width W --height H [--depth D] [--bottom B] [--x X] [--z Z]
+                                     New cuboid whose front face was measured (W x H m); its corners
+                                     appear on the projector for dragging onto the real face
+  anchor add <cuboid> --face front|top|left|right|back [--width W --height H]
+                                     Another face of an existing cuboid as an anchor
+  anchor edit <id> | anchor edit off Drag that anchor's corners again / stop
+  anchor solve [--fix fov,lensShift] [--keep] [--dry-run]
+                                     Projector pose from the dragged corners (2+ faces: fov, lens shift too)
+  anchor camera [--camera-fov DEG]   Webcam pose from the last scan and the anchor faces
   automap [--self] [--projector-height M | --camera-height M] [--camera-fov DEG] [--scan]
                                      One-shot model from the scan: poses (existing calibration, or
                                      self-calibrated from the scan with --self / when uncalibrated),
@@ -237,7 +247,7 @@ function formatRecent(list) {
 }
 
 // ---------- args ----------
-const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types'];
+const VALUE_OPTS = ['markup', 'selector', 'on', 'step', 'max-gap', 'tolerance', 'profile', 'image', 'shape', 'smooth', 'jump', 'url', 'token', 'max-width', 'quality', 'crop', 'cols', 'rows', 'size', 'color', 'background', 'settle', 'average', 'fix', 'snap', 'image-width', 'image-height', 'grid', 'debug', 'margin', 'fov-range', 'settle-ms', 'gain', 'width', 'radius', 'skip', 'points', 'fov', 'camera', 'cameras', 'device', 'stream', 'projector-height', 'camera-height', 'camera-fov', 'drop', 'types', 'face', 'depth', 'bottom', 'x', 'z', 'name'];
 const argv = process.argv.slice(2);
 const opts = {};
 const pos = [];
@@ -827,6 +837,57 @@ const commands = {
     const r = await api('POST', '/api/scan', body);
     if (opts.json) return out(r);
     out(`Scan done in ${r.seconds} s: ${r.frames} frames, ${Math.round(r.decodedFraction * 100)}% of webcam pixels (${r.webcam.width}x${r.webcam.height}) mapped to projector pixels (${r.projector.width}x${r.projector.height}).`);
+  },
+  anchor: async ([sub, ...args]) => {
+    const show = (a) => `  ${a.id.padEnd(16)} ${a.shape}.${a.face}  ${a.width} x ${a.height} m${a.editing ? '  (editing on the projector)' : ''}${a.missingShape ? '  ! shape missing' : ''}`;
+    if (!sub || sub === 'list') {
+      const r = await api('GET', '/api/anchors');
+      if (opts.json) return out(r);
+      if (!r.length) return out('No anchor faces. pm anchor add <shape> --width W --height H [--depth D] (new shape) or pm anchor add <cuboid> --face front|top|left|right');
+      return out(r.map(show).join('\n'));
+    }
+    if (sub === 'add') {
+      const body = { shape: args[0] || 'anchor' };
+      for (const k of ['face', 'name']) if (opts[k]) body[k] = opts[k];
+      for (const k of ['width', 'height', 'depth', 'bottom', 'x', 'z']) if (opts[k] !== undefined) body[k] = +opts[k];
+      const r = await api('POST', '/api/anchors', body);
+      if (opts.json) return out(r);
+      out(`Anchor ${r.id}: ${r.width} x ${r.height} m (${r.shape}.${r.face}). Its corners are on the projector now.`);
+      return out(r.next);
+    }
+    if (sub === 'edit') {
+      const id = args[0] === 'off' ? null : args[0];
+      const r = await api('POST', '/api/anchors/edit', { id });
+      if (opts.json) return out(r);
+      return out(id ? `Editing ${id} on the projector: drag the square corners onto the face's real corners.` : 'Anchor editing off.');
+    }
+    if (sub === 'solve') {
+      const body = {};
+      if (opts.fix) body.fix = String(opts.fix).split(',');
+      if (opts.keep) body.hide = false;
+      if (opts['dry-run']) body.apply = false;
+      const r = await api('POST', '/api/anchors/solve', body);
+      if (opts.json) return out(r);
+      const p = r.projector;
+      out(`Projector from ${r.anchors} anchor face(s)${r.applied ? '' : ' (not applied)'}: corners fit to ${r.error.rms} px rms, ${r.error.max} px max.`);
+      out(`  position (${p.position.x}, ${p.position.y}, ${p.position.z}) rotation (${p.rotation.x}, ${p.rotation.y}, ${p.rotation.z}) fov ${p.fov} lens shift ${p.lensShift.y}; solved ${r.solved.join(', ')}`);
+      for (const [id, e] of Object.entries(r.maxErrorPxPerAnchor)) out(`  ${id}: worst corner ${e} px`);
+      for (const w of r.warnings) out(`  ! ${w}`);
+      return;
+    }
+    if (sub === 'camera') {
+      const body = {};
+      if (opts['camera-fov']) body.cameraFov = +opts['camera-fov'];
+      if (opts['dry-run']) body.apply = false;
+      const r = await api('POST', '/api/anchors/camera', body);
+      if (opts.json) return out(r);
+      const c = r.webcam;
+      out(`Webcam pose from ${r.scanPoints} scan points on the anchor faces: ${r.error.median} px median${r.applied ? '' : ' (not applied)'}.`);
+      out(`  position (${c.position.x}, ${c.position.y}, ${c.position.z}) rotation (${c.rotation.x}, ${c.rotation.y}, ${c.rotation.z}) fov ${c.fov}`);
+      for (const w of r.warnings) out(`  ! ${w}`);
+      return;
+    }
+    throw new Error(`Unknown: anchor ${sub} (list, add, edit, solve, camera)`);
   },
   automap: async ([sub, ...args]) => {
     if (sub === 'image') return out(await saveImage('/api/automap/image', args[0] || path.join('captures', `automap-${stamp()}.png`), 'png', imgQuery()));
